@@ -130,6 +130,7 @@ sealtor-relay --hs-key-file <key file>     # mailboxes live in memory only; noth
 ```
 
 Keep `--state-dir` on a RAM-backed filesystem (tmpfs) in production.
+Memory: `--max-total-mib` (default 256) — half is reserved so that every mailbox can always hold `--mailbox-floor-kib` (default 32), which also sets how many mailboxes the relay accepts; one mailbox holds at most `--max-mailbox-mib` (default 32).
 
 ## How it works
 

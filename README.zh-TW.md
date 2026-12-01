@@ -129,6 +129,7 @@ sealtor-relay --hs-key-file <金鑰檔>       # 信箱只存在記憶體，不�
 ```
 
 正式環境請把 `--state-dir` 放在記憶體檔案系統（tmpfs）上。
+記憶體：`--max-total-mib`（預設 256），其中一半保留給每個信箱一定有的保底空間 `--mailbox-floor-kib`（預設 32），這也決定 relay 最多接受幾個信箱；單一信箱最多 `--max-mailbox-mib`（預設 32）。
 
 ## 運作方式
 

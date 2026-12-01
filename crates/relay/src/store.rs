@@ -9,6 +9,18 @@
 //! (which needs the fetch secret) renews a lease. Deposits into unregistered
 //! mailboxes are refused, so the relay cannot be used as free anonymous
 //! storage, and each mailbox has its own deposit rate limit.
+//!
+//! Memory is split so that nobody can fill the relay for everyone else:
+//! - every registered mailbox may always hold up to [`Limits::floor`] bytes
+//!   (the relay registers at most `max_mailboxes`, and keeps
+//!   `max_mailboxes × floor` bytes for these floors);
+//! - bytes beyond a mailbox's floor come from the shared rest of
+//!   `max_total_bytes`, and one mailbox holds at most `max_mailbox_bytes`.
+//!
+//! Someone opening many mailboxes can therefore use up the shared space and
+//! the free mailbox slots (new mailboxes are then refused), but every mailbox
+//! registered before keeps its floor: small messages still get through.
+//! Refused deposits stay in the sender's outbox and are retried.
 
 use sealtor_proto::limit::TokenBucket;
 use sealtor_proto::{MailboxId, MailboxItem};
@@ -20,7 +32,13 @@ pub struct Limits {
     pub ttl: Duration,
     pub max_blob: usize,
     pub max_per_mailbox: usize,
+    /// Bytes one mailbox may hold in total.
+    pub max_mailbox_bytes: usize,
+    /// Bytes every mailbox may hold even when the shared space is used up.
+    pub floor: usize,
     pub max_mailboxes: usize,
+    /// Memory for blobs: `max_mailboxes × floor` reserved for floors, the
+    /// rest shared.
     pub max_total_bytes: usize,
     /// How long a mailbox stays registered after its owner's last fetch.
     pub lease: Duration,
@@ -29,13 +47,28 @@ pub struct Limits {
     pub put_per_sec: f64,
 }
 
+impl Limits {
+    /// Bytes not reserved for floors.
+    fn shared_budget(&self) -> usize {
+        self.max_total_bytes
+            .saturating_sub(self.max_mailboxes.saturating_mul(self.floor))
+    }
+
+    /// The part of `bytes` (one mailbox's) that counts against the shared space.
+    fn excess(&self, bytes: usize) -> usize {
+        bytes.saturating_sub(self.floor)
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
             ttl: Duration::from_secs(7 * 24 * 3600),
             max_blob: 64 * 1024,
             max_per_mailbox: 1_000,
-            max_mailboxes: 100_000,
+            max_mailbox_bytes: 32 * 1024 * 1024,
+            floor: 32 * 1024,
+            max_mailboxes: 4096,
             max_total_bytes: 256 * 1024 * 1024,
             lease: Duration::from_secs(30 * 24 * 3600),
             put_burst: 300,
@@ -56,6 +89,8 @@ pub enum PutError {
 
 struct Mailbox {
     items: VecDeque<Item>,
+    /// Sum of the items' blob sizes.
+    bytes: usize,
     lease_until: Instant,
     puts: TokenBucket,
 }
@@ -70,6 +105,8 @@ pub struct MailboxStore {
     limits: Limits,
     boxes: HashMap<MailboxId, Mailbox>,
     total_bytes: usize,
+    /// Bytes beyond the mailboxes' floors, see [`Limits::shared_budget`].
+    shared_bytes: usize,
     /// Global, never reused (even when a mailbox is emptied and recreated),
     /// so a stale ack can never delete newer items.
     next_seq: u64,
@@ -81,6 +118,7 @@ impl MailboxStore {
             limits,
             boxes: HashMap::new(),
             total_bytes: 0,
+            shared_bytes: 0,
             next_seq: 1,
         }
     }
@@ -102,6 +140,7 @@ impl MailboxStore {
             id,
             Mailbox {
                 items: VecDeque::new(),
+                bytes: 0,
                 lease_until,
                 puts: TokenBucket::new(self.limits.put_burst, self.limits.put_per_sec, now),
             },
@@ -113,32 +152,48 @@ impl MailboxStore {
         if blob.len() > self.limits.max_blob {
             return Err(PutError::BlobTooLarge);
         }
-        if self.total_bytes + blob.len() > self.limits.max_total_bytes {
+        if self.admit(&id, blob.len(), now) == Err(PutError::RelayFull) {
             self.expire(now);
-            if self.total_bytes + blob.len() > self.limits.max_total_bytes {
-                return Err(PutError::RelayFull);
-            }
         }
-        let max_per_mailbox = self.limits.max_per_mailbox;
-        let Some(mb) = self.boxes.get_mut(&id).filter(|mb| mb.lease_until > now) else {
-            return Err(PutError::UnknownMailbox);
-        };
-        if mb.items.len() >= max_per_mailbox {
-            return Err(PutError::MailboxFull);
-        }
+        self.admit(&id, blob.len(), now)?;
+        let mb = self.boxes.get_mut(&id).expect("admitted");
         if !mb.puts.allow(now) {
             return Err(PutError::RateLimited);
         }
-        let q = &mut mb.items;
+        let grow = self.limits.excess(mb.bytes + blob.len()) - self.limits.excess(mb.bytes);
+        mb.bytes += blob.len();
+        self.shared_bytes += grow;
+        self.total_bytes += blob.len();
         let seq = self.next_seq;
         self.next_seq += 1;
-        self.total_bytes += blob.len();
-        q.push_back(Item {
+        mb.items.push_back(Item {
             seq,
             stored_at: now,
             blob,
         });
         Ok(seq)
+    }
+
+    /// Whether `len` more bytes fit into mailbox `id`.
+    fn admit(&self, id: &MailboxId, len: usize, now: Instant) -> Result<(), PutError> {
+        let l = &self.limits;
+        let Some(mb) = self.boxes.get(id).filter(|mb| mb.lease_until > now) else {
+            return Err(PutError::UnknownMailbox);
+        };
+        if mb.items.len() >= l.max_per_mailbox || mb.bytes + len > l.max_mailbox_bytes {
+            return Err(PutError::MailboxFull);
+        }
+        let grow = l.excess(mb.bytes + len) - l.excess(mb.bytes);
+        if self.shared_bytes + grow > l.shared_budget() {
+            return Err(PutError::RelayFull);
+        }
+        Ok(())
+    }
+
+    /// Accounts for `len` bytes leaving a mailbox that held `before`.
+    fn released(&mut self, before: usize, len: usize) {
+        self.shared_bytes -= self.limits.excess(before) - self.limits.excess(before - len);
+        self.total_bytes -= len;
     }
 
     /// Returns up to `max` oldest live items without removing them.
@@ -167,42 +222,49 @@ impl MailboxStore {
     /// Removes every item with `seq <= up_to`. Returns how many were removed.
     pub fn ack(&mut self, id: &MailboxId, up_to: u64) -> usize {
         let Some(mb) = self.boxes.get_mut(id) else { return 0 };
+        let before = mb.bytes;
         let mut removed = 0;
         while mb.items.front().is_some_and(|i| i.seq <= up_to) {
             let item = mb.items.pop_front().expect("checked");
-            self.total_bytes -= item.blob.len();
+            mb.bytes -= item.blob.len();
             removed += 1;
         }
+        let freed = before - mb.bytes;
+        self.released(before, freed);
         removed
     }
 
     /// Drops a mailbox and everything in it (owner request).
     pub fn close(&mut self, id: &MailboxId) {
         if let Some(mb) = self.boxes.remove(id) {
-            self.total_bytes -= mb.items.iter().map(|i| i.blob.len()).sum::<usize>();
+            self.released(mb.bytes, mb.bytes);
         }
     }
 
     /// Drops expired blobs, and mailboxes whose lease ran out (with their blobs).
     pub fn expire(&mut self, now: Instant) {
-        let ttl = self.limits.ttl;
-        let mut freed = 0;
+        let limits = &self.limits;
+        let (mut freed, mut freed_shared) = (0, 0);
         self.boxes.retain(|_, mb| {
-            if mb.lease_until <= now {
-                freed += mb.items.iter().map(|i| i.blob.len()).sum::<usize>();
-                return false;
-            }
-            while let Some(front) = mb.items.front() {
-                if now.duration_since(front.stored_at) >= ttl {
-                    freed += front.blob.len();
-                    mb.items.pop_front();
-                } else {
-                    break;
+            let before = mb.bytes;
+            let keep = mb.lease_until > now;
+            if keep {
+                while mb
+                    .items
+                    .front()
+                    .is_some_and(|i| now.duration_since(i.stored_at) >= limits.ttl)
+                {
+                    mb.bytes -= mb.items.pop_front().expect("checked").blob.len();
                 }
+            } else {
+                mb.bytes = 0;
             }
-            true
+            freed += before - mb.bytes;
+            freed_shared += limits.excess(before) - limits.excess(mb.bytes);
+            keep
         });
         self.total_bytes -= freed;
+        self.shared_bytes -= freed_shared;
     }
 
     pub fn stats(&self) -> (usize, usize) {
@@ -214,11 +276,104 @@ impl MailboxStore {
 mod tests {
     use super::*;
 
+    impl MailboxStore {
+        /// Recomputes the byte counters from the items.
+        fn assert_consistent(&self) {
+            let mut total = 0;
+            let mut shared = 0;
+            for mb in self.boxes.values() {
+                let b: usize = mb.items.iter().map(|i| i.blob.len()).sum();
+                assert_eq!(mb.bytes, b);
+                total += b;
+                shared += self.limits.excess(b);
+            }
+            assert_eq!((self.total_bytes, self.shared_bytes), (total, shared));
+            assert!(self.shared_bytes <= self.limits.shared_budget());
+            assert!(self.total_bytes <= self.limits.max_total_bytes);
+        }
+    }
+
+    /// 4 mailboxes with a 10-byte floor each (40 bytes), 20 bytes shared.
+    fn floors() -> Limits {
+        Limits {
+            max_blob: 10,
+            max_per_mailbox: 100,
+            max_mailbox_bytes: 25,
+            floor: 10,
+            max_mailboxes: 4,
+            max_total_bytes: 60,
+            ..small()
+        }
+    }
+
+    #[test]
+    fn a_flood_cannot_take_the_floor_of_existing_mailboxes() {
+        let t0 = Instant::now();
+        let mut s = MailboxStore::new(floors());
+        let victim = [9; 16];
+        s.register(victim, t0);
+        // The attacker opens every free mailbox and fills the shared space.
+        for b in 1..=3 {
+            assert!(s.register([b; 16], t0));
+        }
+        assert!(!s.register([4; 16], t0), "no slot left for new mailboxes");
+        for _ in 0..2 {
+            s.put([1; 16], vec![0; 10], t0).unwrap();
+        }
+        s.put([1; 16], vec![0; 5], t0).unwrap();
+        assert_eq!(
+            s.put([1; 16], vec![0; 1], t0),
+            Err(PutError::MailboxFull),
+            "per-mailbox cap"
+        );
+        s.put([2; 16], vec![0; 10], t0).unwrap();
+        s.put([2; 16], vec![0; 5], t0).unwrap();
+        assert_eq!(
+            s.put([2; 16], vec![0; 1], t0),
+            Err(PutError::RelayFull),
+            "shared space used up"
+        );
+        s.assert_consistent();
+
+        // The victim still gets up to its floor, not more.
+        s.put(victim, vec![1; 6], t0).unwrap();
+        s.put(victim, vec![2; 4], t0).unwrap();
+        assert_eq!(s.put(victim, vec![3; 1], t0), Err(PutError::RelayFull));
+        s.assert_consistent();
+
+        // Space comes back as items leave.
+        s.ack(&[1; 16], u64::MAX);
+        s.put(victim, vec![3; 10], t0).unwrap();
+        s.close(&[2; 16]);
+        s.assert_consistent();
+        assert!(s.register([4; 16], t0));
+        s.expire(t0 + Duration::from_secs(11));
+        s.assert_consistent();
+        assert_eq!(s.stats(), (4, 0));
+    }
+
+    #[test]
+    fn byte_accounting_survives_expiry_and_leases() {
+        let t0 = Instant::now();
+        let mut s = MailboxStore::new(floors());
+        s.register([1; 16], t0);
+        s.put([1; 16], vec![0; 10], t0).unwrap();
+        s.put([1; 16], vec![0; 8], t0 + Duration::from_secs(5)).unwrap();
+        s.expire(t0 + Duration::from_secs(10));
+        s.assert_consistent();
+        assert_eq!(s.stats(), (1, 8));
+        s.expire(t0 + Duration::from_secs(101));
+        s.assert_consistent();
+        assert_eq!(s.stats(), (0, 0));
+    }
+
     fn small() -> Limits {
         Limits {
             ttl: Duration::from_secs(10),
             max_blob: 8,
             max_per_mailbox: 2,
+            max_mailbox_bytes: 100,
+            floor: 0,
             max_mailboxes: 2,
             max_total_bytes: 20,
             lease: Duration::from_secs(100),

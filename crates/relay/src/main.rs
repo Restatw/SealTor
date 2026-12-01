@@ -56,6 +56,35 @@ struct Args {
     /// Total memory budget for stored blobs, in MiB.
     #[arg(long, default_value_t = 256)]
     max_total_mib: usize,
+    /// Most one mailbox may hold, in MiB.
+    #[arg(long, default_value_t = 32)]
+    max_mailbox_mib: usize,
+    /// Space every mailbox keeps even when others fill the relay, in KiB.
+    /// Half of --max-total-mib is reserved for these, which sets how many
+    /// mailboxes the relay accepts.
+    #[arg(long, default_value_t = 32)]
+    mailbox_floor_kib: usize,
+}
+
+/// Store limits from the command line: half the memory goes to mailbox floors.
+fn limits(args: &Args) -> anyhow::Result<Limits> {
+    let total = args.max_total_mib * 1024 * 1024;
+    let floor = args.mailbox_floor_kib * 1024;
+    if floor == 0 || total == 0 {
+        bail!("--max-total-mib and --mailbox-floor-kib must be above 0");
+    }
+    let max_mailboxes = (total / 2 / floor).min(100_000);
+    if max_mailboxes == 0 {
+        bail!("--mailbox-floor-kib is too large for --max-total-mib");
+    }
+    Ok(Limits {
+        ttl: Duration::from_secs(args.ttl_secs),
+        max_total_bytes: total,
+        max_mailbox_bytes: args.max_mailbox_mib * 1024 * 1024,
+        floor,
+        max_mailboxes,
+        ..Limits::default()
+    })
 }
 
 fn parse_key(hex_key: &str) -> anyhow::Result<Zeroizing<ServiceKey>> {
@@ -131,11 +160,15 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("hardening step failed: {step}");
     }
 
-    let store = new_store(Limits {
-        ttl: Duration::from_secs(args.ttl_secs),
-        max_total_bytes: args.max_total_mib * 1024 * 1024,
-        ..Limits::default()
-    });
+    let limits = limits(&args)?;
+    tracing::info!(
+        max_mailboxes = limits.max_mailboxes,
+        floor_kib = args.mailbox_floor_kib,
+        max_mailbox_mib = args.max_mailbox_mib,
+        max_total_mib = args.max_total_mib,
+        "relay limits"
+    );
+    let store = new_store(limits);
     tokio::spawn(housekeeping(store.clone(), Duration::from_secs(60)));
 
     let (transport, key): (Arc<dyn Transport>, Zeroizing<ServiceKey>) = match args.transport {

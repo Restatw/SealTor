@@ -246,9 +246,18 @@ Content restrictions:
 | Single blob | 64 KiB |
 | One fetch reply | 100 items, 192 KiB of blobs (at least one item) |
 | Items per mailbox | 1000 |
-| Total memory | 256 MiB |
+| Bytes per mailbox | 32 MiB |
+| Total memory | 256 MiB: half reserved for mailbox floors, half shared |
+| Floor per mailbox (always available) | 32 KiB |
+| Mailboxes | half the total memory / floor (4096 by default), at most 100,000 |
 | Item lifetime | 7 days |
 | Mailbox lease | 30 days |
+
+Bytes beyond a mailbox's floor come from the shared half. Whoever registers many
+mailboxes can use up the shared half and the free mailbox slots, but not the
+floors of mailboxes registered before. The relay replies `mailbox full` or
+`relay full`; the sender keeps the item in its outbox and retries. Operators set
+`--max-total-mib`, `--max-mailbox-mib` and `--mailbox-floor-kib`.
 
 Client onion listener: 32 concurrent connections; per connection burst 200, 20 envelopes/s.
 

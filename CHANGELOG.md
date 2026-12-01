@@ -7,6 +7,16 @@ break compatibility).
 
 ## [Unreleased]
 
+### Fixed
+
+- A few mailboxes could fill a relay's whole memory (each could hold up to 1000 × 64 KiB), after which every deposit to every mailbox was refused. Each mailbox now keeps a reserved floor (32 KiB by default; half the memory is set aside for floors) and may hold at most 32 MiB; only the rest is shared. Someone opening many mailboxes can still use up the shared space and the free mailbox slots, but small messages to mailboxes registered before still get through.
+
+### Changed
+
+- Relay: new options `--max-mailbox-mib` (default 32) and `--mailbox-floor-kib` (default 32). The number of mailboxes now follows from the memory budget: half of `--max-total-mib` divided by the floor (4096 with the defaults, previously 100,000).
+
+## [0.2.0] - 2026-12-01
+
 ### Added
 
 - `sealtor daemon`: keeps the account online in the background and serves it to front ends through a local socket (Unix: `<data dir>/sealtor.sock`, mode 0600, peer uid checked; Windows: a named pipe for the current user only).
@@ -48,5 +58,6 @@ First public release. Not yet audited — do not use for sensitive communication
   end-to-end tests on a private Tor network (chutney); per-rule refusal tests; cargo-deny.
 - Documentation in English and 繁體中文: protocol, threat model, audit preparation.
 
-[Unreleased]: https://github.com/Restatw/SealTor/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Restatw/SealTor/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Restatw/SealTor/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Restatw/SealTor/releases/tag/v0.1.0

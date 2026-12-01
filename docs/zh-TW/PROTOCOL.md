@@ -226,9 +226,16 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
 | 單一 blob | 64 KiB |
 | 單次 fetch 回應 | 100 項、blob 合計 192 KiB（至少一項） |
 | 每信箱項目數 | 1000 |
-| 總記憶體 | 256 MiB |
+| 每信箱容量 | 32 MiB |
+| 總記憶體 | 256 MiB：一半保留給各信箱的保底，一半共用 |
+| 每信箱保底（一定有） | 32 KiB |
+| 信箱數 | 總記憶體的一半 ÷ 保底（預設 4096），最多 100,000 |
 | 項目存活 | 7 天 |
 | 信箱租約 | 30 天 |
+
+信箱超出保底的部分使用共用的那一半。大量註冊信箱的人可以用光共用空間和剩下的信箱名額，
+但用不到先前已註冊信箱的保底。relay 會回 `mailbox full` 或 `relay full`，寄件端把項目留在
+待送佇列並重試。管理者可用 `--max-total-mib`、`--max-mailbox-mib`、`--mailbox-floor-kib` 調整。
 
 Client 端 onion listener：同時 32 條連線；每連線突發 200、每秒 20 個信封。
 

@@ -107,6 +107,16 @@ An invite contains: your bundle, device list, a one-time token, relay mailbox id
   - harmful content: SealTor does not inspect files. Opening one is up to you and the program you open it with;
   - a saved copy is an ordinary file, no longer protected by the database encryption.
 
+### K. Someone flooding a relay
+Opening mailboxes is free and anonymous (any random fetch secret registers one), so a relay cannot tell an attacker's many mailboxes from many users.
+- **Protected**:
+  - every mailbox registered before the flood keeps its floor (32 KiB by default; half the relay's memory is reserved for floors), so small messages to existing users still get through;
+  - one mailbox holds at most 32 MiB, and connections, frames and deposits are rate limited;
+  - refused deposits are not lost: they stay in the sender's outbox and are retried, and clients deposit to every relay of the recipient.
+- **Not protected**:
+  - the shared space and the free mailbox slots: during a flood, new mailboxes are refused and large items (files) may wait until it ends;
+  - no proof of work or invitation is required to open a mailbox yet; a private relay is the way to avoid strangers entirely.
+
 ## 4. What contacts and your own other devices can see
 
 | Who | Sees |
@@ -135,6 +145,6 @@ An invite contains: your bundle, device list, a one-time token, relay mailbox id
 | `crates/core/src/files.rs` | file chunking, checks and completion |
 | `crates/core/src/lib.rs` | linking, revocation, rotation flows |
 | `crates/storage/src/lib.rs` | transaction boundaries, token redemption, list versions |
-| `crates/relay/src/` | mailbox registration, limits |
+| `crates/relay/src/` | mailbox registration, limits, floor and shared-space accounting |
 
 About 5,500 lines in total (including tests).
