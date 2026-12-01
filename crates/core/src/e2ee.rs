@@ -203,9 +203,51 @@ pub(crate) fn apply_device_list(
     Ok(Some(gone))
 }
 
-/// Encrypts one outbox item for its device and caches the result.
-/// Returns the sealed-sender envelope: the frame payload and the relay blob alike.
-pub(crate) fn seal(s: &mut Store, inner: &Inner, item: &OutboxItem, now: u64) -> Result<Vec<u8>> {
+/// One outbox item, encrypted for its device and ready to go out.
+pub(crate) enum Ready {
+    /// The Olm-encrypted inner message and the recipient device key. Every
+    /// call to [`Ready::envelope`] wraps it in a fresh sealed-sender envelope.
+    Inner { inner: Vec<u8>, recipient: [u8; 32] },
+    /// An envelope cached before schema v11, sent unchanged.
+    Envelope(Vec<u8>),
+}
+
+impl Ready {
+    /// A sealed-sender envelope: the frame payload and the relay blob alike.
+    /// Each call uses a new ephemeral key, so the copies of one message in
+    /// several mailboxes (or several attempts) share no bytes.
+    pub(crate) fn envelope(&self) -> Result<Vec<u8>> {
+        match self {
+            Ready::Inner { inner, recipient } => Ok(sealtor_crypto::seal_envelope(recipient, inner)?),
+            Ready::Envelope(e) => Ok(e.clone()),
+        }
+    }
+}
+
+/// The ready form of an outbox item: the cached Olm ciphertext if there is
+/// one (so retries never advance the ratchet), otherwise encrypts it now.
+pub(crate) fn prepare(s: &mut Store, inner: &Inner, item: &OutboxItem, now: u64) -> Result<Ready> {
+    if let Some(olm_inner) = &item.olm_inner {
+        return Ok(Ready::Inner {
+            inner: olm_inner.clone(),
+            recipient: recipient_key(s, &item.target_device)?,
+        });
+    }
+    if let Some(envelope) = &item.sealed {
+        return Ok(Ready::Envelope(envelope.clone()));
+    }
+    s.atomic(|s| seal(s, inner, item, now))
+}
+
+fn recipient_key(s: &Store, dev_id: &[u8; 16]) -> Result<[u8; 32]> {
+    let (_, dev) = s
+        .contact_device(dev_id)?
+        .ok_or_else(|| CoreError::Internal("outbox target vanished".into()))?;
+    Ok(DeviceCert::from_bytes(&dev.device_cert)?.device_pub)
+}
+
+/// Encrypts one outbox item for its device and caches the Olm ciphertext.
+pub(crate) fn seal(s: &mut Store, inner: &Inner, item: &OutboxItem, now: u64) -> Result<Ready> {
     let me = inner.me();
     let dev_id = item.target_device;
     let (dev_account, dev) = s
@@ -301,10 +343,15 @@ pub(crate) fn seal(s: &mut Store, inner: &Inner, item: &OutboxItem, now: u64) ->
         kind,
         ciphertext,
     })?;
-    let recipient_pub = DeviceCert::from_bytes(&dev.device_cert)?.device_pub;
-    let envelope = sealtor_crypto::seal_envelope(&recipient_pub, &inner_bytes)?;
-    s.set_outbox_sealed(&m.message_id, &dev_id, &envelope)?;
-    Ok(envelope)
+    let recipient = DeviceCert::from_bytes(&dev.device_cert)?.device_pub;
+    if inner_bytes.len() > sealtor_crypto::MAX_SEALED_PLAINTEXT {
+        return Err(sealtor_crypto::CryptoError::TooLarge.into());
+    }
+    s.set_outbox_inner(&m.message_id, &dev_id, &inner_bytes)?;
+    Ok(Ready::Inner {
+        inner: inner_bytes,
+        recipient,
+    })
 }
 
 fn file_id_of(body: &[u8]) -> Result<[u8; 16]> {

@@ -105,7 +105,11 @@ impl Harness {
             due.into_iter()
                 .filter(|i| i.target_device == target)
                 .map(|item| {
-                    let env = s.atomic(|s| e2ee::seal(s, &from.inner, &item, now_ms())).unwrap();
+                    let env = s
+                        .atomic(|s| e2ee::seal(s, &from.inner, &item, now_ms()))
+                        .unwrap()
+                        .envelope()
+                        .unwrap();
                     s.mark_delivered(&item.message.message_id, &item.target_device).unwrap();
                     env
                 })

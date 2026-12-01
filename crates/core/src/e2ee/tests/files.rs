@@ -136,7 +136,7 @@ async fn chunks_and_description_in_any_order() {
             let due = s.due_outbox(u64::MAX / 2, 100)?;
             due.into_iter()
                 .filter(|i| i.target_device == target)
-                .map(|item| s.atomic(|s| seal(s, &bi, &item, 1)))
+                .map(|item| s.atomic(|s| seal(s, &bi, &item, 1))?.envelope())
                 .collect()
         })
         .await

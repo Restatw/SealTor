@@ -48,7 +48,7 @@ async fn deliver(from: &Core, to: &Core) -> Vec<Opening> {
             let due = s.due_outbox(u64::MAX / 2, 100)?;
             let mut out = Vec::new();
             for item in due.into_iter().filter(|i| i.target_device == target) {
-                out.push(s.atomic(|s| seal(s, &fi, &item, 1))?);
+                out.push(s.atomic(|s| seal(s, &fi, &item, 1))?.envelope()?);
                 s.mark_delivered(&item.message.message_id, &item.target_device)?;
             }
             Ok(out)
@@ -79,10 +79,7 @@ async fn pump(cores: &[&Core]) -> Vec<Opening> {
                 .db_core(move |s| {
                     let mut out = Vec::new();
                     for item in s.due_outbox(u64::MAX / 2, 1000)? {
-                        let bytes = match &item.sealed {
-                            Some(b) => b.clone(),
-                            None => s.atomic(|s| seal(s, &fi, &item, 1))?,
-                        };
+                        let bytes = prepare(s, &fi, &item, 1)?.envelope()?;
                         out.push((item.message.message_id, item.target_device, bytes));
                     }
                     Ok(out)
@@ -171,6 +168,64 @@ async fn handshake_then_conversation() {
         alice.safety_number("bob").await.unwrap(),
         bob.safety_number("alice").await.unwrap()
     );
+}
+
+/// The copies of one message in several mailboxes, and its retries, are
+/// separate envelopes with no bytes in common, yet carry the same Olm message
+/// (so the ratchet advanced once) and are de-duplicated by the receiver.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_copy_of_a_message_gets_its_own_envelope() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (alice, bob) = (core(da.path(), "alice"), core(db.path(), "bob"));
+    bob.add_contact(&invite(&alice).await, "alice").await.unwrap();
+    deliver(&bob, &alice).await;
+    deliver(&alice, &bob).await;
+    bob.send("alice", "hello").await.unwrap();
+
+    let target = alice.inner.me().device_id;
+    let bi = bob.inner.clone();
+    let copies: Vec<Vec<u8>> = bob
+        .inner
+        .db_core(move |s| {
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                // As a retry sees it: due again, with the cached Olm message.
+                let item = s
+                    .due_outbox(u64::MAX / 2, 100)?
+                    .into_iter()
+                    .find(|i| i.target_device == target)
+                    .unwrap();
+                let ready = prepare(s, &bi, &item, 1)?;
+                out.push(ready.envelope()?);
+                out.push(ready.envelope()?);
+            }
+            Ok(out)
+        })
+        .await
+        .unwrap();
+
+    for (i, a) in copies.iter().enumerate() {
+        for b in &copies[i + 1..] {
+            assert_eq!(a.len(), b.len(), "same size bucket");
+            assert_ne!(a[..32], b[..32], "a new ephemeral key each time");
+            let same = a.iter().zip(b.iter()).filter(|(x, y)| x == y).count();
+            assert!(same < a.len() / 32, "no shared ciphertext ({same} equal bytes)");
+        }
+    }
+    let ai = alice.inner.clone();
+    let opened: Vec<Sealed> = copies.iter().map(|c| unseal(&ai, c).unwrap()).collect();
+    assert!(
+        opened
+            .windows(2)
+            .all(|w| w[0].ciphertext == w[1].ciphertext && w[0].message_id == w[1].message_id)
+    );
+    let r: Vec<Opening> = alice
+        .inner
+        .db_core(move |s| opened.iter().map(|o| s.atomic(|s| open(s, &ai, o, 2))).collect())
+        .await
+        .unwrap();
+    assert_eq!(texts(&r), ["hello"]);
+    assert!(r[1..].iter().all(|o| matches!(o, Ok(Opened::Duplicate))));
 }
 
 #[tokio::test(flavor = "multi_thread")]

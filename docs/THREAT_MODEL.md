@@ -43,6 +43,7 @@ A relay sees: mailbox ids, deposit and fetch times, the envelope size class (1/4
   - the approximate size of a file: it arrives as a burst of full 64 KiB envelopes, one per 48 KiB chunk;
   - per-mailbox traffic statistics by mailbox id;
   - several relays colluding to compare timings.
+- **Not linkable by content:** the copies of one message deposited to a recipient's mailboxes on different relays (and its retries) are separate envelopes with fresh ephemeral keys, so colluding relays cannot match mailboxes by identical bytes. Only timing and size class remain.
 
 ### C. A stranger who obtained your invite
 An invite contains: your bundle, device list, a one-time token, relay mailbox ids (and no onion address when you have a mailbox).

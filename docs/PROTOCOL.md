@@ -1,4 +1,4 @@
-# SealTor Protocol Specification (protocol v6, database schema v9)
+# SealTor Protocol Specification (protocol v6, database schema v11)
 
 **English** | [繁體中文](zh-TW/PROTOCOL.md)
 
@@ -99,7 +99,8 @@ length field, or non-zero padding → discard. The private side uses
 - The fallback key rotates every 7 days: the bundle is re-signed and every known device is marked as needing a re-introduction, so the new bundle goes out with the next message.
   The replaced key is kept for one more period (covering 7-day invites and messages in flight) and then deleted, so any fallback private key is usable for at most 14 days.
 - `kind` 0 = pre-key message (creates a session), 1 = normal message.
-- Each message is encrypted exactly once: the ciphertext (envelope) is stored in the outbox and resent unchanged, so retries never advance the ratchet.
+- Each message is Olm-encrypted exactly once: the inner message (`postcard(Sealed)`) is stored in the outbox and reused on retries, so retries never advance the ratchet.
+- The sealed-sender envelope around it (§2.1) is made anew for **every** send: each direct attempt, each retry and each relay mailbox gets its own ephemeral key. Relays that compare what they hold therefore find no common bytes between the copies of one message. (Outbox entries written before schema v11 hold a whole envelope and are sent unchanged.)
 
 ### 2.3 Payload (Olm plaintext)
 ```

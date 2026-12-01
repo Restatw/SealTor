@@ -1,4 +1,4 @@
-# SealTor 協定規格（協定 v6、資料庫 schema v9）
+# SealTor 協定規格（協定 v6、資料庫 schema v11）
 
 [English](../PROTOCOL.md) | **繁體中文**
 
@@ -93,7 +93,8 @@ envelope   = E ‖ ChaCha20-Poly1305(key, nonce, aad = "sealtor-sealed-sender-v1
 - Fallback key 每 7 天輪換：重新簽 bundle，並把所有已知裝置標記為需要重新介紹，讓新 bundle 隨下一則訊息送出。
   被取代的 key 再保留一個週期（涵蓋 7 天有效的邀請與途中的訊息），之後刪除，因此任何 fallback 私鑰最多可用 14 天。
 - `kind` 0 = pre-key 訊息（建 session），1 = 一般訊息。
-- 每則訊息只加密一次：密文（信封）存在 outbox，重試原樣重送，棘輪不會因重試前進。
+- 每則訊息只做一次 Olm 加密：內層訊息（`postcard(Sealed)`）存在 outbox，重試時沿用，棘輪不會因重試前進。
+- 外層的 sealed-sender 信封（§2.1）**每次送出都重新產生**：每次直連、每次重試、每個 relay 信箱都用新的臨時金鑰。因此 relay 互相比對手上的資料時，同一則訊息的各份副本沒有任何相同的位元組。（schema v11 之前寫入 outbox 的項目存的是整個信封，會原樣送出。）
 
 ### 2.3 Payload（Olm 明文）
 ```

@@ -25,6 +25,7 @@ break compatibility).
 
 - Every restart logged several `ERROR … bug: missing previous key` lines from Arti: its saved onion-service state referred to keys that only lived in the previous run's memory. That state is now cleared at start (clients and relays).
 - A few mailboxes could fill a relay's whole memory (each could hold up to 1000 × 64 KiB), after which every deposit to every mailbox was refused. Each mailbox now keeps a reserved floor (32 KiB by default; half the memory is set aside for floors) and may hold at most 32 MiB; only the rest is shared. Someone opening many mailboxes can still use up the shared space and the free mailbox slots, but small messages to mailboxes registered before still get through.
+- A message for a device with mailboxes on several relays was deposited as the same envelope on each, so relays comparing what they hold could tell those mailboxes belong to one device. Every deposit, retry and direct attempt now gets its own sealed-sender envelope (a fresh ephemeral key around the same Olm message; the ratchet still advances once). Receivers need no change. Database schema v11.
 
 ### Changed
 

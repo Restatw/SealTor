@@ -229,8 +229,11 @@ pub struct OutboxItem {
     /// Relay mailboxes of the device (fallback, or the only route in mobile mode).
     pub mailboxes: Vec<ContactMailbox>,
     pub attempts: u32,
-    /// Ciphertext from an earlier attempt. Retries resend it unchanged so the
-    /// ratchet only advances once per message.
+    /// The Olm-encrypted inner message (postcard `Sealed`) from an earlier
+    /// attempt. Retries reuse it so the ratchet only advances once per message;
+    /// only the sealed-sender envelope around it is made anew each time.
+    pub olm_inner: Option<Vec<u8>>,
+    /// A whole envelope cached by a version before schema v11; sent as is.
     pub sealed: Option<Vec<u8>>,
     /// The target is one of our own devices (a sync copy, not the recipient).
     pub own_device: bool,
@@ -1503,7 +1506,7 @@ impl Store {
     /// Outbox entries whose retry time has come and whose device has a known address.
     pub fn due_outbox(&self, now_ms: u64, limit: u32) -> Result<Vec<OutboxItem>> {
         let sql = format!(
-            "SELECT {}, o.target_device, d.address, o.attempts, o.sealed, c.is_self
+            "SELECT {}, o.target_device, d.address, o.attempts, o.sealed, c.is_self, o.olm_inner
              FROM outbox o
              JOIN messages m ON m.message_id = o.message_id
              JOIN contact_devices d ON d.device_id = o.target_device
@@ -1524,10 +1527,11 @@ impl Store {
                 r.get::<_, u32>(14)?,
                 r.get::<_, Option<Vec<u8>>>(15)?,
                 r.get::<_, bool>(16)?,
+                r.get::<_, Option<Vec<u8>>>(17)?,
             ))
         })?;
         rows.map(|row| {
-            let (raw, target, address, attempts, sealed, own_device) = row?;
+            let (raw, target, address, attempts, sealed, own_device, olm_inner) = row?;
             let target_device = id16(target)?;
             Ok(OutboxItem {
                 message: raw.into_message()?,
@@ -1535,6 +1539,7 @@ impl Store {
                 address,
                 mailboxes: Self::load_contact_mailboxes(&self.conn, &target_device)?,
                 attempts,
+                olm_inner,
                 sealed,
                 own_device,
             })
@@ -1573,11 +1578,11 @@ impl Store {
         Ok(())
     }
 
-    /// Caches the ciphertext of a (message, device) pair for retries.
-    pub fn set_outbox_sealed(&self, message_id: &Uuid, target_device: &Id16, sealed: &[u8]) -> Result<()> {
+    /// Caches the Olm ciphertext of a (message, device) pair for retries.
+    pub fn set_outbox_inner(&self, message_id: &Uuid, target_device: &Id16, olm_inner: &[u8]) -> Result<()> {
         self.conn.execute(
-            "UPDATE outbox SET sealed = ?3 WHERE message_id = ?1 AND target_device = ?2",
-            params![&message_id.as_bytes()[..], &target_device[..], sealed],
+            "UPDATE outbox SET olm_inner = ?3 WHERE message_id = ?1 AND target_device = ?2",
+            params![&message_id.as_bytes()[..], &target_device[..], olm_inner],
         )?;
         Ok(())
     }

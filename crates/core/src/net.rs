@@ -370,8 +370,8 @@ struct Outgoing {
     message_id: Uuid,
     kind: MessageKind,
     attempts: u32,
-    /// Sealed-sender envelope.
-    sealed: Vec<u8>,
+    /// Wrapped in a new sealed-sender envelope for every send.
+    ready: e2ee::Ready,
 }
 
 /// Encrypts whatever is not encrypted yet (once per message and device; retries
@@ -383,15 +383,12 @@ async fn seal_batch(inner: &Arc<Inner>, items: Vec<OutboxItem>) -> Result<Vec<Ou
             items
                 .into_iter()
                 .map(|item| {
-                    let sealed = match &item.sealed {
-                        Some(b) => b.clone(),
-                        None => s.atomic(|s| e2ee::seal(s, &i, &item, now_ms()))?,
-                    };
+                    let ready = e2ee::prepare(s, &i, &item, now_ms())?;
                     Ok(Outgoing {
                         message_id: item.message.message_id,
                         kind: item.message.kind,
                         attempts: item.attempts,
-                        sealed,
+                        ready,
                     })
                 })
                 .collect()
@@ -524,9 +521,8 @@ async fn exchange(mut s: BoxStream, batch: &[Outgoing]) -> NetResult<Vec<(Uuid, 
     )
     .await?;
     for o in batch {
-        let frame = Frame::Envelope {
-            envelope: o.sealed.clone(),
-        };
+        let envelope = o.ready.envelope().map_err(|e| e.to_string())?;
+        let frame = Frame::Envelope { envelope };
         write_frame(&mut s, &frame).await?;
     }
     let mut answered = Vec::new();
@@ -562,9 +558,12 @@ async fn put_all(inner: &Arc<Inner>, mb: &ContactMailbox, msgs: &[&Outgoing]) ->
     let mut s = timeout(CONNECT_TIMEOUT, inner.transport.connect(&mb.relay_address)).await??;
     let mut ok = Vec::new();
     for o in msgs {
+        // A fresh envelope per mailbox: relays that compare what they hold
+        // cannot tell that two mailboxes received the same message.
+        let blob = o.ready.envelope().map_err(|e| e.to_string())?;
         let put = Frame::MailboxPut {
             mailbox_id: mb.mailbox_id,
-            blob: o.sealed.clone(),
+            blob,
         };
         write_frame(&mut s, &put).await?;
         match timeout(REPLY_TIMEOUT, read_frame(&mut s)).await?? {

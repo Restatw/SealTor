@@ -197,4 +197,10 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (account_id, name)
     );
     "#,
+    // v11 — the outbox keeps the Olm-encrypted inner message instead of the
+    // sealed-sender envelope, so every deposit gets a fresh envelope and two
+    // relays never hold the same bytes. Rows from before keep `sealed`.
+    r#"
+    ALTER TABLE outbox ADD COLUMN olm_inner BLOB;
+    "#,
 ];
