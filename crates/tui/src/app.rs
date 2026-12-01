@@ -97,6 +97,10 @@ pub struct App {
     pub popup_sel: usize,
     /// Text to put on the clipboard on the next draw.
     pub clipboard: Option<String>,
+    /// Screen rows of the transcript that a click copies, as drawn last.
+    pub copy_rows: Vec<(u16, String)>,
+    /// A short notice in the footer, and since when.
+    pub flash: Option<(String, std::time::Instant)>,
     history: Vec<String>,
     history_pos: Option<usize>,
     /// Statuses that arrived before the message entry did.
@@ -124,6 +128,8 @@ impl App {
             tick: 0,
             popup_sel: 0,
             clipboard: None,
+            copy_rows: Vec::new(),
+            flash: None,
             history: Vec::new(),
             history_pos: None,
             early_status: HashMap::new(),
@@ -210,21 +216,28 @@ impl App {
             AppEvent::TorProgress { pct, what } => self.net.tor = Tor::Starting(pct, what),
             AppEvent::TorReady => {
                 self.net.tor = Tor::Ready;
-                self.note("Tor 已就緒，正在發布 onion 服務（約 30–60 秒後別人才連得到）");
+                self.note(trs!(
+                    "Tor 已就緒，正在發布 onion 服務（約 30–60 秒後別人才連得到）",
+                    "Tor is ready; publishing the onion service (others can reach you in about 30–60 s)"
+                ));
             }
-            AppEvent::MailboxCreated { relay } => self.note(format!("已在 relay {} 建立信箱", clean(&relay))),
+            AppEvent::MailboxCreated { relay } => {
+                let relay = clean(&relay);
+                self.note(tr!("已在 relay {relay} 建立信箱", "created a mailbox on relay {relay}"))
+            }
             AppEvent::Started => {
                 self.net.started = true;
-                self.note(format!(
-                    "網路已啟動（{}模式）",
-                    if self.mobile { "行動" } else { "完整" }
-                ));
+                self.note(if self.mobile {
+                    trs!("網路已啟動（行動模式）", "network started (mobile mode)")
+                } else {
+                    trs!("網路已啟動（完整模式）", "network started (full mode)")
+                });
             }
             AppEvent::NetFailed(e) => {
                 if matches!(self.net.tor, Tor::Starting(..)) {
                     self.net.tor = Tor::Failed(e.clone());
                 }
-                self.error(format!("網路啟動失敗：{e}"));
+                self.error(tr!("網路啟動失敗：{e}", "network failed to start: {e}"));
             }
         }
         false
@@ -244,7 +257,7 @@ impl App {
             started: s.started,
         };
         if let Some(e) = s.error {
-            self.error(format!("網路啟動失敗：{e}"));
+            self.error(tr!("網路啟動失敗：{e}", "network failed to start: {e}"));
         }
     }
 
@@ -253,7 +266,7 @@ impl App {
         let mut contacts_changed = false;
         match ev {
             Event::Listening { address } => {
-                self.note(format!("開始接受連線：{address}"));
+                self.note(tr!("開始接受連線：{address}", "accepting connections at {address}"));
                 self.net.listening = Some(address);
             }
             Event::MessageReceived {
@@ -278,16 +291,17 @@ impl App {
             Event::MessageRelayed { message_id, .. } => self.set_status(message_id, Status::Relayed),
             Event::RelayStatus { relay, reachable } => {
                 if reachable {
-                    self.note(format!("relay {relay} 可連線"));
+                    self.note(tr!("relay {relay} 可連線", "relay {relay} is reachable"));
                 } else {
-                    self.warn(format!("relay {relay} 無法連線"));
+                    self.warn(tr!("relay {relay} 無法連線", "relay {relay} is unreachable"));
                 }
                 self.net.relays.insert(relay, reachable);
             }
             Event::ContactAutoAdded { name } => {
                 let name = clean(&name);
-                self.note(format!(
-                    "{name} 接受了你的邀請，已加為聯絡人（尚未驗證：/verify {name}）"
+                self.note(tr!(
+                    "{name} 接受了你的邀請，已加為聯絡人（尚未驗證：/verify {name}）",
+                    "{name} accepted your invite and is now a contact (not verified yet: /verify {name})"
                 ));
                 contacts_changed = true;
             }
@@ -305,19 +319,29 @@ impl App {
                 id: Some(message_id),
             }),
             Event::ContactSynced { name } => {
-                self.note(format!("聯絡人 {} 已從你的其他裝置同步過來", clean(&name)));
+                let name = clean(&name);
+                self.note(tr!(
+                    "聯絡人 {name} 已從你的其他裝置同步過來",
+                    "contact {name} synced from your other device"
+                ));
                 contacts_changed = true;
             }
             Event::ContactRemoved { name } => {
                 let name = clean(&name);
-                self.note(format!("聯絡人 {name} 已在你的其他裝置上刪除"));
+                self.note(tr!(
+                    "聯絡人 {name} 已在你的其他裝置上刪除",
+                    "contact {name} was removed on your other device"
+                ));
                 if self.chat.as_deref() == Some(name.as_str()) {
                     self.chat = None;
                 }
                 contacts_changed = true;
             }
             Event::Linked { account } => {
-                self.note(format!("本機已加入帳號 {account}，聯絡人與裝置同步中"));
+                self.note(tr!(
+                    "本機已加入帳號 {account}，聯絡人與裝置同步中",
+                    "this device joined account {account}; contacts and devices are syncing"
+                ));
                 self.primary = false;
                 contacts_changed = true;
             }
@@ -361,14 +385,16 @@ impl App {
                     .incoming_files
                     .remove(&message_id)
                     .map(|(f, n)| (f, clean(&n)))
-                    .unwrap_or_else(|| ("對方".into(), "檔案".into()));
+                    .unwrap_or_else(|| (tr!("對方", "your contact"), tr!("檔案", "a file")));
                 if ok {
-                    self.note(format!(
-                        "📎 {name}（來自 {from}）已收齊：/files 看編號，/save <編號> 儲存"
+                    self.note(tr!(
+                        "📎 {name}（來自 {from}）已收齊：/files 看編號，/save <編號> 儲存",
+                        "📎 {name} (from {from}) has fully arrived: /files for its number, /save <n> to save it"
                     ));
                 } else {
-                    self.warn(format!(
-                        "{name}（來自 {from}）收到的內容與雜湊不符，已標記為損壞，無法儲存"
+                    self.warn(tr!(
+                        "{name}（來自 {from}）收到的內容與雜湊不符，已標記為損壞，無法儲存",
+                        "{name} (from {from}) does not match its hash; marked as damaged and cannot be saved"
                     ));
                 }
             }
@@ -378,6 +404,16 @@ impl App {
     }
 
     // ── input ────────────────────────────────────────────────────────────
+
+    /// A click on screen row `y`: copies what is there, if anything.
+    pub fn click(&mut self, y: u16) {
+        let Some(text) = self.copy_rows.iter().find(|(r, _)| *r == y).map(|(_, t)| t.clone()) else {
+            return;
+        };
+        let n = text.chars().count();
+        self.flash = Some((tr!("已複製（{n} 字）", "copied ({n} chars)"), std::time::Instant::now()));
+        self.clipboard = Some(text);
+    }
 
     pub fn input_string(&self) -> String {
         self.input.iter().collect()
@@ -393,7 +429,7 @@ impl App {
             None => COMMANDS
                 .iter()
                 .filter(|c| c.name.starts_with(&text))
-                .map(|c| (c.name.to_owned(), c.usage.to_owned(), c.help.to_owned()))
+                .map(|c| (c.name.to_owned(), c.usage().to_owned(), c.help().to_owned()))
                 .collect(),
             Some((cmd, arg)) if !arg.contains(' ') => {
                 let Some(c) = commands::find(cmd) else {
@@ -406,7 +442,11 @@ impl App {
                     .iter()
                     .filter(|n| n.starts_with(arg) && n.as_str() != arg)
                     .map(|n| {
-                        let unread = self.unread.get(n).map(|u| format!("{u} 則未讀")).unwrap_or_default();
+                        let unread = self
+                            .unread
+                            .get(n)
+                            .map(|u| tr!("{u} 則未讀", "{u} unread"))
+                            .unwrap_or_default();
                         (format!("{cmd} {n}"), n.clone(), unread)
                     })
                     .collect()
@@ -499,7 +539,7 @@ impl App {
                     Some(repl) if !text.contains(' ') => {
                         if commands::find(&text).is_some() {
                             text
-                        } else if commands::find(&repl).is_some_and(|c| c.usage.contains('<')) {
+                        } else if commands::find(&repl).is_some_and(|c| c.usage().contains('<')) {
                             self.set_input(&format!("{repl} "));
                             return Action::None;
                         } else {
@@ -560,7 +600,10 @@ impl App {
             return match self.chat.clone() {
                 Some(to) => Action::Send { to, text: line },
                 None => {
-                    self.error("還沒選擇對話對象：先 /chat <名字>，或用 /msg <名字> <文字>");
+                    self.error(trs!(
+                        "還沒選擇對話對象：先 /chat <名字>，或用 /msg <名字> <文字>",
+                        "no conversation selected: /chat <name> first, or /msg <name> <text>"
+                    ));
                     Action::None
                 }
             };
@@ -584,13 +627,23 @@ impl App {
             }
             "/chat" if line.trim() == "/chat" => {
                 match self.chat.take() {
-                    Some(n) => self.note(format!("已離開與 {n} 的對話")),
-                    None => self.note("用法：/chat <名字>"),
+                    Some(n) => self.note(tr!("已離開與 {n} 的對話", "left the conversation with {n}")),
+                    None => self.note(trs!("用法：/chat <名字>", "usage: /chat <name>")),
                 }
                 Action::None
             }
             "/status" => {
                 self.status();
+                Action::None
+            }
+            "/lang" => {
+                match line.split_whitespace().nth(1).and_then(crate::i18n::parse) {
+                    Some(l) => {
+                        crate::i18n::set(l);
+                        self.note(trs!("介面語言：中文", "interface language: English"));
+                    }
+                    None => self.note(trs!("用法：/lang <en|zh>", "usage: /lang <en|zh>")),
+                }
                 Action::None
             }
             _ => Action::Run(line),
@@ -600,27 +653,34 @@ impl App {
     fn status(&mut self) {
         use commands::kv;
         let tor = match &self.net.tor {
-            Tor::Off => "未使用（TCP 開發模式）".to_owned(),
-            Tor::Starting(p, what) => format!("啟動中 {p}%：{what}"),
-            Tor::Ready => "已就緒".to_owned(),
-            Tor::Failed(e) => format!("失敗：{e}"),
+            Tor::Off => tr!("未使用（TCP 開發模式）", "not used (TCP development mode)"),
+            Tor::Starting(p, what) => tr!("啟動中 {p}%：{what}", "starting {p}%: {what}"),
+            Tor::Ready => tr!("已就緒", "ready"),
+            Tor::Failed(e) => tr!("失敗：{e}", "failed: {e}"),
         };
         let mut lines = vec![
             kv(
-                "裝置",
+                trs!("裝置", "device"),
                 format!(
-                    "{}（{}）",
+                    "{} ({})",
                     self.device,
-                    if self.primary { "主裝置" } else { "已連結裝置" }
+                    if self.primary {
+                        trs!("主裝置", "primary")
+                    } else {
+                        trs!("已連結裝置", "linked device")
+                    }
                 ),
                 8,
             ),
             kv(
-                "模式",
+                trs!("模式", "mode"),
                 if self.mobile {
-                    "行動（不接受直連，只用 relay）"
+                    trs!(
+                        "行動（不接受直連，只用 relay）",
+                        "mobile (no direct connections, relays only)"
+                    )
                 } else {
-                    "完整（onion 直連 + relay）"
+                    trs!("完整（onion 直連 + relay）", "full (direct onion + relays)")
                 },
                 8,
             ),
@@ -629,16 +689,20 @@ impl App {
                 "onion",
                 self.net.listening.clone().unwrap_or_else(|| {
                     if self.mobile {
-                        "無（行動模式）".into()
+                        tr!("無（行動模式）", "none (mobile mode)")
                     } else {
-                        "發布中…".into()
+                        tr!("發布中…", "publishing…")
                     }
                 }),
                 8,
             ),
         ];
         if self.net.relays.is_empty() {
-            lines.push(kv("relay", "尚無狀態（/relay 列出設定）", 8));
+            lines.push(kv(
+                "relay",
+                trs!("尚無狀態（/relay 列出設定）", "no status yet (/relay lists them)"),
+                8,
+            ));
         }
         for (r, ok) in &self.net.relays {
             lines.push(Line::from(vec![
@@ -660,7 +724,8 @@ fn shorten_codes(line: &str) -> String {
         .map(|w| {
             let n = w.chars().count();
             if n > 48 {
-                format!("{}…（{n} 字）", w.chars().take(20).collect::<String>())
+                let head: String = w.chars().take(20).collect();
+                tr!("{head}…（{n} 字）", "{head}… ({n} chars)")
             } else {
                 w.to_owned()
             }

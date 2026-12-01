@@ -59,14 +59,16 @@ sealtor-tui --relay <relay.onion:7100>   # first run asks for a device name and 
 ╰──────────────────────────────────────────╯
 ```
 
-1. Bob: `/invite` → a one-time invite (copied to the clipboard). Send it to Alice over a channel you trust.
+1. Bob: `/invite` → a one-time invite (copied to the clipboard; click the underlined text to copy it again). Send it to Alice over a channel you trust.
 2. Alice: `/add <invite> bob`.
 3. Both: `/verify bob` (or `alice`) and compare the safety numbers in person or by call; if equal, `/verify bob ok`.
 4. `/chat bob`, then just type. Press `/` for the command menu.
 5. Files: `/file <path>` (or drop a file onto the window) sends one to the open chat; `/files` lists the conversation's files and `/save <n> [dest]` saves one (to `~/Downloads` by default, never overwriting).
 
 Delivery marks: `◌ sending`, `✓ delivered`, `✉ in relay` (recipient offline), `✗ refused`.
-The TUI's own text is in Traditional Chinese for now. The TUI and the CLI share the same data directory. Logs go to `sealtor-tui.log` in the data directory.
+Underlined text (invites, link codes, safety numbers, ids) is copied with a click; the mouse wheel scrolls, and selecting text needs Shift in most terminals.
+The interface is in English or Traditional Chinese: `--lang en|zh-TW` (or `SEALTOR_LANG`), otherwise taken from the locale; `/lang` switches while running.
+The TUI and the CLI share the same data directory. Logs go to `sealtor-tui.log` in the data directory.
 
 ### Or use the command line
 

@@ -13,6 +13,8 @@ break compatibility).
   `sealtor-tui` attaches to it automatically (no passphrase, no Tor start-up, the device stays reachable after the UI closes); `--attach` / `--no-attach` force either way.
   The protocol is one JSON object per line, so other front ends and scripts can use it.
 - New crate `sealtor-api`: the client API shared by every front end, in process or through the daemon.
+- TUI in English as well as Traditional Chinese: `--lang en|zh-TW` / `SEALTOR_LANG`, otherwise from the locale; `/lang` switches while running.
+- TUI: a click on underlined text (invites, link codes, safety numbers, ids) copies it; the mouse wheel scrolls. The recovery phrase is never copyable.
 
 - File transfer, up to 16 MiB per file: sent as 48 KiB chunks in ordinary end-to-end encrypted messages (direct or through relays, retried like text), checked against the file's SHA-256, and kept in the encrypted database until saved.
   TUI: `/file <path>` (or drop a file onto the window), `/files`, `/save <n> [dest]`; CLI: `/file`, `/files`, `/save`. Copies reach your other devices. Database schema v9.

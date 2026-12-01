@@ -3,6 +3,7 @@
 //! scrolling, and so wide (CJK) characters wrap and place the cursor correctly.
 
 use crate::app::{App, Entry, Status, Tor, Who};
+use crate::commands::copy_text;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -47,23 +48,32 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         Span::raw("  "),
         Span::styled(app.device.clone(), Style::new().add_modifier(Modifier::BOLD)),
         Span::styled(
-            if app.primary { " · 主裝置" } else { " · 已連結" },
+            if app.primary {
+                trs!(" · 主裝置", " · primary")
+            } else {
+                trs!(" · 已連結", " · linked")
+            },
             Style::new().fg(Color::DarkGray),
         ),
     ];
     match app.daemon {
         Some(true) => spans.push(Span::styled(" · daemon", Style::new().fg(Color::DarkGray))),
-        Some(false) => spans.push(Span::styled(" · daemon 已斷線", Style::new().fg(Color::Red))),
+        Some(false) => spans.push(Span::styled(
+            trs!(" · daemon 已斷線", " · daemon lost"),
+            Style::new().fg(Color::Red),
+        )),
         None => {}
     }
     spans.push(sep.clone());
     let (dot, label) = match &app.net.tor {
-        Tor::Off => (Color::Blue, "TCP（開發用）".to_owned()),
+        Tor::Off => (Color::Blue, tr!("TCP（開發用）", "TCP (development)")),
         Tor::Starting(p, _) => (Color::Yellow, format!("Tor {p}%")),
-        Tor::Ready if !app.net.started => (Color::Yellow, "Tor 啟動服務中".to_owned()),
-        Tor::Ready if app.net.listening.is_none() && !app.mobile => (Color::Yellow, "Tor 發布中".to_owned()),
+        Tor::Ready if !app.net.started => (Color::Yellow, tr!("Tor 啟動服務中", "Tor starting services")),
+        Tor::Ready if app.net.listening.is_none() && !app.mobile => {
+            (Color::Yellow, tr!("Tor 發布中", "Tor publishing"))
+        }
         Tor::Ready => (Color::Green, "Tor".to_owned()),
-        Tor::Failed(_) => (Color::Red, "Tor 失敗".to_owned()),
+        Tor::Failed(_) => (Color::Red, tr!("Tor 失敗", "Tor failed")),
     };
     spans.push(Span::styled("● ", Style::new().fg(dot)));
     spans.push(Span::raw(label));
@@ -81,8 +91,9 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     if !app.unread.is_empty() {
         spans.push(sep.clone());
         let list: Vec<String> = app.unread.iter().map(|(n, c)| format!("{n}({c})")).collect();
+        let list = list.join(" ");
         spans.push(Span::styled(
-            format!("未讀 {}", list.join(" ")),
+            tr!("未讀 {list}", "unread {list}"),
             Style::new().fg(Color::Yellow),
         ));
     }
@@ -92,15 +103,21 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect) {
     let width = area.width.saturating_sub(2).max(1) as usize;
     let mut rows: Vec<Line<'static>> = Vec::new();
+    // What a click on each row copies (every row of a wrapped line copies all of it).
+    let mut copies: Vec<Option<std::rc::Rc<str>>> = Vec::new();
     for (i, e) in app.entries.iter().enumerate() {
         // A blank row before each command echo groups output by command.
         if i > 0 && matches!(e, Entry::Input(_)) {
             rows.push(Line::raw(""));
+            copies.push(None);
         }
         // Continuation rows line up under the text, not under the margin.
         let indent = if matches!(e, Entry::Msg { .. }) { 6 } else { 2 };
         for line in entry_lines(e, app.chat.as_deref()) {
-            rows.extend(wrap(line, width, indent));
+            let copy: Option<std::rc::Rc<str>> = copy_text(&line).map(Into::into);
+            let wrapped = wrap(line, width, indent);
+            copies.extend(std::iter::repeat_n(copy, wrapped.len()));
+            rows.extend(wrapped);
         }
     }
     let h = area.height as usize;
@@ -117,10 +134,18 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect) {
         width: area.width.saturating_sub(2),
         height: area.height - pad,
     };
+    app.copy_rows = (start..end)
+        .zip(inner.y..)
+        .filter_map(|(i, y)| copies[i].as_ref().map(|t| (y, t.to_string())))
+        .collect();
     f.render_widget(Paragraph::new(visible), inner);
     if app.scroll > 0 {
-        let tag = format!(" ↑ 已往上捲 {} 行 · End 回到最新 ", app.scroll);
-        let w = tag.chars().count() as u16 + 4;
+        let n = app.scroll;
+        let tag = tr!(
+            " ↑ 已往上捲 {n} 行 · End 回到最新 ",
+            " ↑ scrolled up {n} rows · End for the latest "
+        );
+        let w = str_width(&tag) as u16;
         let r = Rect {
             x: area.right().saturating_sub(w + 1),
             y: area.y,
@@ -134,21 +159,38 @@ fn draw_transcript(f: &mut Frame, app: &mut App, area: Rect) {
 pub fn welcome(device: &str) -> Vec<Line<'static>> {
     let d = Style::new().fg(Color::DarkGray);
     let c = Style::new().fg(Color::Cyan);
+    let row = |cmd: &'static str, text: &'static str| Line::from(vec![Span::styled(pad(cmd, 13), c), Span::raw(text)]);
     vec![
         Line::styled("SealTor", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
-        Line::styled(format!("端對端加密 · Tor onion · 裝置「{device}」"), d),
+        Line::styled(
+            tr!(
+                "端對端加密 · Tor onion · 裝置「{device}」",
+                "end-to-end encrypted · Tor onion · device \"{device}\""
+            ),
+            d,
+        ),
         Line::raw(""),
-        Line::from(vec![Span::styled("/invite      ", c), Span::raw("產生邀請碼給朋友")]),
-        Line::from(vec![Span::styled("/add         ", c), Span::raw("用朋友的邀請碼加他")]),
-        Line::from(vec![
-            Span::styled("/chat 名字   ", c),
-            Span::raw("開始對話，之後直接打字就會傳送"),
-        ]),
-        Line::from(vec![
-            Span::styled("/file 路徑   ", c),
-            Span::raw("在對話中傳檔案（或直接把檔案拖進視窗）"),
-        ]),
-        Line::from(vec![Span::styled("/            ", c), Span::raw("看所有指令")]),
+        row("/invite", trs!("產生邀請碼給朋友", "make an invite for a friend")),
+        row("/add", trs!("用朋友的邀請碼加他", "add a friend from their invite")),
+        row(
+            trs!("/chat 名字", "/chat name"),
+            trs!(
+                "開始對話，之後直接打字就會傳送",
+                "open a conversation, then just type to send"
+            ),
+        ),
+        row(
+            trs!("/file 路徑", "/file path"),
+            trs!(
+                "在對話中傳檔案（或直接把檔案拖進視窗）",
+                "send a file in the conversation (or drop it onto the window)"
+            ),
+        ),
+        row("/", trs!("看所有指令", "all commands")),
+        row(
+            trs!("點底線文字", "click underlined"),
+            trs!("複製邀請碼等代碼", "copy an invite or other code"),
+        ),
         Line::raw(""),
     ]
 }
@@ -182,22 +224,28 @@ fn entry_lines(e: &Entry, chat: Option<&str>) -> Vec<Line<'static>> {
                     format!("{peer} "),
                     Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 ),
-                Who::Me if in_chat => Span::styled("我 ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Who::Me if in_chat => {
+                    Span::styled(trs!("我 ", "me "), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))
+                }
                 Who::Me => Span::styled(
-                    format!("我 → {peer} "),
+                    tr!("我 → {peer} ", "me → {peer} "),
                     Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ),
                 Who::MyOtherDevice => Span::styled(
-                    format!("我（其他裝置）→ {peer} "),
+                    tr!("我（其他裝置）→ {peer} ", "me (other device) → {peer} "),
                     Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ),
             };
             let mark = match status {
                 None => Span::raw(""),
-                Some(Status::Pending) => Span::styled("  ◌ 傳送中", Style::new().fg(Color::DarkGray)),
+                Some(Status::Pending) => {
+                    Span::styled(trs!("  ◌ 傳送中", "  ◌ sending"), Style::new().fg(Color::DarkGray))
+                }
                 Some(Status::Delivered) => Span::styled("  ✓", Style::new().fg(Color::Green)),
-                Some(Status::Relayed) => Span::styled("  ✉ 存在 relay", Style::new().fg(Color::Blue)),
-                Some(Status::Failed) => Span::styled("  ✗ 被拒收", Style::new().fg(Color::Red)),
+                Some(Status::Relayed) => {
+                    Span::styled(trs!("  ✉ 存在 relay", "  ✉ at relay"), Style::new().fg(Color::Blue))
+                }
+                Some(Status::Failed) => Span::styled(trs!("  ✗ 被拒收", "  ✗ refused"), Style::new().fg(Color::Red)),
             };
             vec![Line::from(vec![t, name, Span::raw(body.clone()), mark])]
         }
@@ -207,11 +255,11 @@ fn entry_lines(e: &Entry, chat: Option<&str>) -> Vec<Line<'static>> {
 fn draw_input(f: &mut Frame, app: &App, area: Rect, rows: Vec<Line<'static>>, cursor: (usize, usize)) {
     let title = match &app.chat {
         Some(c) => Line::from(vec![
-            Span::raw(" 對話："),
+            Span::raw(trs!(" 對話：", " chat: ")),
             Span::styled(c.clone(), Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
             Span::raw(" "),
         ]),
-        None => Line::styled(" 指令 ", Style::new().fg(Color::DarkGray)),
+        None => Line::styled(trs!(" 指令 ", " commands "), Style::new().fg(Color::DarkGray)),
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -241,8 +289,11 @@ fn wrap_input(app: &App, width: usize) -> (Vec<Line<'static>>, (usize, usize)) {
     let prompt = Span::styled("› ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
     if app.input.is_empty() {
         let hint = match &app.chat {
-            Some(c) => format!("傳訊息給 {c}…（/ 開啟指令）"),
-            None => "輸入 / 查看指令，或 /chat <名字> 開始對話".to_owned(),
+            Some(c) => tr!("傳訊息給 {c}…（/ 開啟指令）", "message {c}… (/ for commands)"),
+            None => tr!(
+                "輸入 / 查看指令，或 /chat <名字> 開始對話",
+                "type / for commands, or /chat <name> to start a conversation"
+            ),
         };
         return (
             vec![Line::from(vec![
@@ -290,20 +341,32 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let d = Style::new().fg(Color::DarkGray);
     let mut spans = Vec::new();
     if app.busy > 0 {
+        let spin = SPINNER[app.tick % SPINNER.len()];
         spans.push(Span::styled(
-            format!(" {} 處理中… ", SPINNER[app.tick % SPINNER.len()]),
+            tr!(" {spin} 處理中… ", " {spin} working… "),
             Style::new().fg(ACCENT),
         ));
     } else if let Tor::Starting(p, what) = &app.net.tor {
+        let spin = SPINNER[app.tick % SPINNER.len()];
         spans.push(Span::styled(
-            format!(" {} 連線 Tor {p}%：{what} ", SPINNER[app.tick % SPINNER.len()]),
+            tr!(
+                " {spin} 連線 Tor {p}%：{what} ",
+                " {spin} connecting to Tor {p}%: {what} "
+            ),
             Style::new().fg(Color::Yellow),
         ));
+    } else if let Some((msg, at)) = &app.flash
+        && at.elapsed() < std::time::Duration::from_secs(2)
+    {
+        spans.push(Span::styled(format!(" ✓ {msg} "), Style::new().fg(Color::Green)));
     } else {
         spans.push(Span::raw(" "));
     }
     spans.push(Span::styled(
-        "/ 指令 · Tab 補完 · ↑↓ 歷史 · PgUp/PgDn 捲動 · Ctrl+C 離開",
+        trs!(
+            "/ 指令 · Tab 補完 · ↑↓ 歷史 · PgUp/PgDn 捲動 · Ctrl+C 離開",
+            "/ commands · Tab complete · ↑↓ history · PgUp/PgDn scroll · Ctrl+C quit"
+        ),
         d,
     ));
     f.render_widget(Line::from(spans), area);
@@ -425,6 +488,33 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].spans[0].style.fg, Some(Color::Red));
         assert_eq!(wrap(Line::raw(""), 10, 2).len(), 1);
+    }
+
+    #[test]
+    fn clicks_find_copyable_rows() {
+        use crate::commands::{code, copy_kv};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut app = App::new("me".into(), true, false);
+        let invite = "A".repeat(50);
+        app.lines(vec![
+            Line::raw("plain"),
+            code(invite.clone()),
+            copy_kv("id", "abcd", 4),
+            // Yellow but not underlined (the recovery phrase): not copyable.
+            Line::styled("secret words", Style::new().fg(Color::Yellow)),
+        ]);
+        let mut term = Terminal::new(TestBackend::new(30, 20)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        // The 50-char invite wraps over two rows; both copy all of it.
+        let texts: Vec<&str> = app.copy_rows.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(texts, [invite.as_str(), invite.as_str(), "abcd"]);
+        let (y, _) = app.copy_rows[1];
+        app.click(y);
+        assert_eq!(app.clipboard.as_deref(), Some(invite.as_str()));
+        app.clipboard = None;
+        app.click(0);
+        assert_eq!(app.clipboard, None, "the header copies nothing");
     }
 
     #[test]

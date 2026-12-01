@@ -24,165 +24,251 @@ pub enum Arg {
 
 pub struct Command {
     pub name: &'static str,
-    pub usage: &'static str,
-    pub help: &'static str,
+    /// Chinese, English.
+    usage: [&'static str; 2],
+    help: [&'static str; 2],
     pub arg: Arg,
+}
+
+impl Command {
+    pub fn usage(&self) -> &'static str {
+        self.usage[lang_index()]
+    }
+
+    pub fn help(&self) -> &'static str {
+        self.help[lang_index()]
+    }
+}
+
+fn lang_index() -> usize {
+    match crate::i18n::lang() {
+        crate::i18n::Lang::Zh => 0,
+        crate::i18n::Lang::En => 1,
+    }
 }
 
 pub const COMMANDS: &[Command] = &[
     Command {
         name: "/chat",
-        usage: "/chat <名字>",
-        help: "切換對話對象，之後直接打字就會傳給他（不加名字則離開）",
+        usage: ["/chat <名字>", "/chat <name>"],
+        help: [
+            "切換對話對象，之後直接打字就會傳給他（不加名字則離開）",
+            "switch conversation; then just type to send (no name: leave it)",
+        ],
         arg: Arg::Contact,
     },
     Command {
         name: "/contacts",
-        usage: "/contacts",
-        help: "聯絡人列表、驗證狀態、裝置數",
+        usage: ["/contacts", "/contacts"],
+        help: [
+            "聯絡人列表、驗證狀態、裝置數",
+            "contacts, verification state, device count",
+        ],
         arg: Arg::None,
     },
     Command {
         name: "/info",
-        usage: "/info <名字>",
-        help: "聯絡人詳細資訊：帳號、安全碼、裝置與路由",
+        usage: ["/info <名字>", "/info <name>"],
+        help: [
+            "聯絡人詳細資訊：帳號、安全碼、裝置與路由",
+            "contact details: account, safety number, devices and routes",
+        ],
         arg: Arg::Contact,
     },
     Command {
         name: "/history",
-        usage: "/history [名字] [n]",
-        help: "顯示最近 n 則訊息（預設目前對話、20 則）",
+        usage: ["/history [名字] [n]", "/history [name] [n]"],
+        help: [
+            "顯示最近 n 則訊息（預設目前對話、20 則）",
+            "last n messages (default: this conversation, 20)",
+        ],
         arg: Arg::Contact,
     },
     Command {
         name: "/msg",
-        usage: "/msg <名字> <文字>",
-        help: "傳訊息給某人（不切換對話）",
+        usage: ["/msg <名字> <文字>", "/msg <name> <text>"],
+        help: [
+            "傳訊息給某人（不切換對話）",
+            "send a message without switching conversation",
+        ],
         arg: Arg::Contact,
     },
     Command {
         name: "/file",
-        usage: "/file <路徑>",
-        help: "傳檔案給目前對話對象（最大 16 MiB；也可把檔案拖進視窗）",
+        usage: ["/file <路徑>", "/file <path>"],
+        help: [
+            "傳檔案給目前對話對象（最大 16 MiB；也可把檔案拖進視窗）",
+            "send a file to this conversation (up to 16 MiB; or drop it onto the window)",
+        ],
         arg: Arg::Other,
     },
     Command {
         name: "/files",
-        usage: "/files [名字]",
-        help: "對話中的檔案、編號與接收進度",
+        usage: ["/files [名字]", "/files [name]"],
+        help: [
+            "對話中的檔案、編號與接收進度",
+            "files in a conversation, numbered, with progress",
+        ],
         arg: Arg::Contact,
     },
     Command {
         name: "/save",
-        usage: "/save <編號> [目的地]",
-        help: "儲存 /files 列出的檔案（預設 ~/Downloads，不覆蓋同名檔）",
+        usage: ["/save <編號> [目的地]", "/save <n> [dest]"],
+        help: [
+            "儲存 /files 列出的檔案（預設 ~/Downloads，不覆蓋同名檔）",
+            "save a file listed by /files (default ~/Downloads, never overwrites)",
+        ],
         arg: Arg::Other,
     },
     Command {
         name: "/invite",
-        usage: "/invite",
-        help: "產生一次性邀請碼（7 天內有效，只給一個人）",
+        usage: ["/invite", "/invite"],
+        help: [
+            "產生一次性邀請碼（7 天內有效，只給一個人）",
+            "make a one-time invite (valid 7 days, for one person)",
+        ],
         arg: Arg::None,
     },
     Command {
         name: "/add",
-        usage: "/add <邀請碼> <名字>",
-        help: "用對方的邀請碼加好友",
+        usage: ["/add <邀請碼> <名字>", "/add <invite> <name>"],
+        help: ["用對方的邀請碼加好友", "add a contact from their invite"],
         arg: Arg::Other,
     },
     Command {
         name: "/verify",
-        usage: "/verify <名字> [ok|reset]",
-        help: "顯示安全碼；當面比對一致後加 ok",
+        usage: ["/verify <名字> [ok|reset]", "/verify <name> [ok|reset]"],
+        help: [
+            "顯示安全碼；當面比對一致後加 ok",
+            "show the safety number; add ok once it matches in person",
+        ],
         arg: Arg::Contact,
     },
     Command {
         name: "/remove",
-        usage: "/remove <名字>",
-        help: "刪除聯絡人與對話（同時更換你的位址與信箱）",
+        usage: ["/remove <名字>", "/remove <name>"],
+        help: [
+            "刪除聯絡人與對話（同時更換你的位址與信箱）",
+            "delete a contact and the conversation (also changes your address and mailboxes)",
+        ],
         arg: Arg::Contact,
     },
     Command {
         name: "/status",
-        usage: "/status",
-        help: "連線狀態：Tor、onion 位址、relay、模式",
+        usage: ["/status", "/status"],
+        help: [
+            "連線狀態：Tor、onion 位址、relay、模式",
+            "connection state: Tor, onion address, relays, mode",
+        ],
         arg: Arg::None,
     },
     Command {
         name: "/me",
-        usage: "/me",
-        help: "你的帳號 id、裝置 id 與裝置名稱",
+        usage: ["/me", "/me"],
+        help: [
+            "你的帳號 id、裝置 id 與裝置名稱",
+            "your account id, device id and device name",
+        ],
         arg: Arg::None,
     },
     Command {
         name: "/devices",
-        usage: "/devices",
-        help: "你帳號下的所有裝置",
+        usage: ["/devices", "/devices"],
+        help: ["你帳號下的所有裝置", "all devices of your account"],
         arg: Arg::None,
     },
     Command {
         name: "/link",
-        usage: "/link [連結碼]",
-        help: "新裝置：顯示連結碼；主裝置：輸入連結碼加入新裝置",
+        usage: ["/link [連結碼]", "/link [code]"],
+        help: [
+            "新裝置：顯示連結碼；主裝置：輸入連結碼加入新裝置",
+            "new device: show a link code; primary: enter one to add the device",
+        ],
         arg: Arg::Other,
     },
     Command {
         name: "/revoke",
-        usage: "/revoke <裝置名或 id>",
-        help: "（主裝置）移除一台裝置",
+        usage: ["/revoke <裝置名或 id>", "/revoke <device name or id>"],
+        help: ["（主裝置）移除一台裝置", "(primary) remove a device"],
         arg: Arg::Other,
     },
     Command {
         name: "/recovery",
-        usage: "/recovery",
-        help: "（主裝置）顯示 24 字救援詞",
+        usage: ["/recovery", "/recovery"],
+        help: [
+            "（主裝置）顯示 24 字救援詞",
+            "(primary) show the 24-word recovery phrase",
+        ],
         arg: Arg::None,
     },
     Command {
         name: "/recover",
-        usage: "/recover <24 個字>",
-        help: "（已連結裝置）主裝置遺失時接手成為主裝置",
+        usage: ["/recover <24 個字>", "/recover <24 words>"],
+        help: [
+            "（已連結裝置）主裝置遺失時接手成為主裝置",
+            "(linked device) take over as primary if the primary is lost",
+        ],
         arg: Arg::Other,
     },
     Command {
         name: "/relay",
-        usage: "/relay [add|rm <位址>]",
-        help: "列出或管理 relay 信箱",
+        usage: ["/relay [add|rm <位址>]", "/relay [add|rm <addr>]"],
+        help: ["列出或管理 relay 信箱", "list or manage relay mailboxes"],
         arg: Arg::Other,
     },
     Command {
         name: "/rotate",
-        usage: "/rotate",
-        help: "換新的 onion 位址與信箱（加密通知聯絡人）",
+        usage: ["/rotate", "/rotate"],
+        help: [
+            "換新的 onion 位址與信箱（加密通知聯絡人）",
+            "new onion address and mailboxes (contacts are told, encrypted)",
+        ],
         arg: Arg::None,
     },
     Command {
         name: "/fetch",
-        usage: "/fetch",
-        help: "立刻去 relay 收信",
+        usage: ["/fetch", "/fetch"],
+        help: ["立刻去 relay 收信", "collect mail from relays now"],
         arg: Arg::None,
     },
     Command {
+        name: "/lang",
+        usage: ["/lang <en|zh>", "/lang <en|zh>"],
+        help: [
+            "切換介面語言（English / 中文）",
+            "switch the interface language (English / 中文)",
+        ],
+        arg: Arg::Other,
+    },
+    Command {
         name: "/clear",
-        usage: "/clear",
-        help: "清除畫面（不影響已存的訊息）",
+        usage: ["/clear", "/clear"],
+        help: [
+            "清除畫面（不影響已存的訊息）",
+            "clear the screen (stored messages stay)",
+        ],
         arg: Arg::None,
     },
     Command {
         name: "/help",
-        usage: "/help",
-        help: "所有指令與快捷鍵",
+        usage: ["/help", "/help"],
+        help: ["所有指令與快捷鍵", "all commands and keys"],
         arg: Arg::None,
     },
     Command {
         name: "/quit",
-        usage: "/quit",
-        help: "離開",
+        usage: ["/quit", "/quit"],
+        help: ["離開", "quit"],
         arg: Arg::None,
     },
 ];
 
-const COPIED: &str = "已嘗試複製到剪貼簿（終端機需支援 OSC 52）；手動選取也可以，換行與空白會自動忽略";
+fn copied() -> &'static str {
+    trs!(
+        "已複製到剪貼簿（終端機需支援 OSC 52）；也可以再點一下黃色底線文字複製",
+        "copied to the clipboard (needs a terminal with OSC 52); click the underlined text to copy it again"
+    )
+}
 
 pub fn find(name: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.name == name)
@@ -223,9 +309,32 @@ pub fn kv(k: &str, v: impl Into<String>, w: usize) -> Line<'static> {
     ])
 }
 
+/// Text that a click copies (invites, codes, ids). The transcript finds it
+/// by this style, so use it for nothing else.
+pub const COPYABLE: Style = Style::new().fg(Color::Yellow).add_modifier(Modifier::UNDERLINED);
+
 /// A highlighted value meant to be copied (invite, link code).
 pub fn code(s: impl Into<String>) -> Line<'static> {
-    Line::styled(s.into(), Style::new().fg(Color::Yellow))
+    Line::from(Span::styled(s.into(), COPYABLE))
+}
+
+/// [`kv`] whose value a click copies.
+pub fn copy_kv(k: &str, v: impl Into<String>, w: usize) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{}  ", pad(k, w)), Style::new().fg(Color::DarkGray)),
+        Span::styled(v.into(), COPYABLE),
+    ])
+}
+
+/// What a click on `line` copies: its [`COPYABLE`] text, if any.
+pub fn copy_text(line: &Line) -> Option<String> {
+    let s: String = line
+        .spans
+        .iter()
+        .filter(|s| s.style == COPYABLE)
+        .map(|s| s.content.as_ref())
+        .collect();
+    (!s.is_empty()).then_some(s)
 }
 
 pub fn status_of(m: &MessageInfo) -> Option<Status> {
@@ -239,15 +348,19 @@ pub fn status_of(m: &MessageInfo) -> Option<Status> {
 
 /// How a file shows in the transcript.
 pub fn file_label(name: &str, size: u64) -> String {
-    format!("📎 {}（{}）", clean(name), human_size(size))
+    let (name, size) = (clean(name), human_size(size));
+    tr!("📎 {name}（{size}）", "📎 {name} ({size})")
 }
 
 fn file_state(f: &FileInfo) -> String {
     match f.status {
-        FileStatus::Complete if f.outgoing => "已傳送".into(),
-        FileStatus::Complete => "已收齊".into(),
-        FileStatus::Corrupt => "損壞".into(),
-        FileStatus::Incomplete => format!("接收中 {}/{}", f.received, f.chunks),
+        FileStatus::Complete if f.outgoing => tr!("已傳送", "sent"),
+        FileStatus::Complete => tr!("已收齊", "received"),
+        FileStatus::Corrupt => tr!("損壞", "damaged"),
+        FileStatus::Incomplete => {
+            let (got, all) = (f.received, f.chunks);
+            tr!("接收中 {got}/{all}", "receiving {got}/{all}")
+        }
     }
 }
 
@@ -257,7 +370,7 @@ pub fn history_entries(name: &str, msgs: Vec<MessageInfo>, files: &[FileInfo]) -
         .map(|m| {
             let body = match (m.kind, files.get(&m.message_id)) {
                 (MessageKind::File, Some(f)) => file_label(&f.name, f.size),
-                (MessageKind::File, None) => "📎（檔案）".into(),
+                (MessageKind::File, None) => tr!("📎（檔案）", "📎 (file)"),
                 _ => clean(&m.body),
             };
             Entry::Msg {
@@ -289,14 +402,24 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
     let mut lines = Vec::new();
     match cmd {
         "/chat" => {
-            let name = rest.split_whitespace().next().context("用法：/chat <名字>")?;
+            let name = rest
+                .split_whitespace()
+                .next()
+                .context(trs!("用法：/chat <名字>", "usage: /chat <name>"))?;
             let msgs = api.history(name, 20).await?;
             let files = api.files(name).await?;
             out.push(Out::Chat(name.to_owned()));
             if msgs.is_empty() {
-                lines.push(dim(format!("（和 {name} 還沒有訊息，直接輸入文字開始聊天）")));
+                lines.push(dim(tr!(
+                    "（和 {name} 還沒有訊息，直接輸入文字開始聊天）",
+                    "(no messages with {name} yet; just type to start)"
+                )));
             } else {
-                lines.push(dim(format!("── 與 {name} 的最近 {} 則訊息 ──", msgs.len())));
+                let n = msgs.len();
+                lines.push(dim(tr!(
+                    "── 與 {name} 的最近 {n} 則訊息 ──",
+                    "── last {n} messages with {name} ──"
+                )));
                 out.push(Out::Lines(std::mem::take(&mut lines)));
                 out.push(Out::Entries(history_entries(name, msgs, &files)));
             }
@@ -306,40 +429,63 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
             let first = parts.next();
             // `/history 50` in a conversation means "50 of the current one".
             let (name, n) = match (first, first.and_then(|f| f.parse::<u32>().ok())) {
-                (_, Some(n)) => (chat.clone().context("用法：/history <名字> [n]")?, n),
+                (_, Some(n)) => (
+                    chat.clone()
+                        .context(trs!("用法：/history <名字> [n]", "usage: /history <name> [n]"))?,
+                    n,
+                ),
                 (Some(name), None) => (name.to_owned(), parts.next().map(str::parse).transpose()?.unwrap_or(20)),
-                (None, _) => (chat.clone().context("用法：/history <名字> [n]")?, 20),
+                (None, _) => (
+                    chat.clone()
+                        .context(trs!("用法：/history <名字> [n]", "usage: /history <name> [n]"))?,
+                    20,
+                ),
             };
             let msgs = api.history(&name, n).await?;
             let files = api.files(&name).await?;
-            lines.push(dim(format!("── 與 {name} 的最近 {} 則訊息 ──", msgs.len())));
+            let count = msgs.len();
+            lines.push(dim(tr!(
+                "── 與 {name} 的最近 {count} 則訊息 ──",
+                "── last {count} messages with {name} ──"
+            )));
             out.push(Out::Lines(std::mem::take(&mut lines)));
             out.push(Out::Entries(history_entries(&name, msgs, &files)));
         }
         "/msg" => {
-            let (name, text) = rest.split_once(' ').context("用法：/msg <名字> <文字>")?;
+            let (name, text) = rest
+                .split_once(' ')
+                .context(trs!("用法：/msg <名字> <文字>", "usage: /msg <name> <text>"))?;
             out.push(send(api.as_ref(), name, text.trim()).await?);
         }
         "/file" => {
-            let to = chat.context("先用 /chat <名字> 選擇對話對象，再 /file <路徑>")?;
+            let to = chat.context(trs!(
+                "先用 /chat <名字> 選擇對話對象，再 /file <路徑>",
+                "pick a conversation with /chat <name> first, then /file <path>"
+            ))?;
             if rest.is_empty() {
-                bail!("用法：/file <路徑>");
+                bail!(trs!("用法：/file <路徑>", "usage: /file <path>"));
             }
             let path = sealtor_app::user_path(rest);
             let size = std::fs::metadata(&path)
-                .with_context(|| format!("讀不到 {}", path.display()))?
+                .with_context(|| {
+                    let p = path.display();
+                    tr!("讀不到 {p}", "cannot read {p}")
+                })?
                 .len();
             if size > sealtor_core::MAX_FILE_BYTES as u64 {
-                bail!(
-                    "檔案太大：{}（上限 {}）",
-                    human_size(size),
-                    human_size(sealtor_core::MAX_FILE_BYTES as u64)
-                );
+                let (size, max) = (human_size(size), human_size(sealtor_core::MAX_FILE_BYTES as u64));
+                bail!(tr!(
+                    "檔案太大：{size}（上限 {max}）",
+                    "file too large: {size} (limit {max})"
+                ));
             }
             let p = path.clone();
             let data = tokio::task::spawn_blocking(move || std::fs::read(p))
                 .await?
-                .with_context(|| format!("讀不到 {}", path.display()))?;
+                .with_context(|| {
+                    let p = path.display();
+                    tr!("讀不到 {p}", "cannot read {p}")
+                })?;
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -360,10 +506,10 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                 .next()
                 .map(str::to_owned)
                 .or(chat)
-                .context("用法：/files <名字>")?;
+                .context(trs!("用法：/files <名字>", "usage: /files <name>"))?;
             let files = api.files(&name).await?;
             if files.is_empty() {
-                lines.push(dim(format!("（和 {name} 之間還沒有檔案）")));
+                lines.push(dim(tr!("（和 {name} 之間還沒有檔案）", "(no files with {name} yet)")));
             }
             for (i, f) in files.iter().enumerate() {
                 let color = match f.status {
@@ -379,46 +525,61 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                 ]));
             }
             if !files.is_empty() {
-                lines.push(dim("儲存：/save <編號> [目的地]（在與對方的對話中）"));
+                lines.push(dim(trs!(
+                    "儲存：/save <編號> [目的地]（在與對方的對話中）",
+                    "save: /save <n> [dest] (in the conversation with them)"
+                )));
             }
         }
         "/save" => {
-            let peer = chat.context("先用 /chat <名字> 進入對話，再 /save <編號>")?;
+            let peer = chat.context(trs!(
+                "先用 /chat <名字> 進入對話，再 /save <編號>",
+                "open the conversation with /chat <name> first, then /save <n>"
+            ))?;
             let (n, dest) = match rest.split_once(' ') {
                 Some((n, d)) => (n, Some(d.trim())),
                 None => (rest, None),
             };
-            let n: usize = n
-                .parse()
-                .ok()
-                .filter(|n| *n > 0)
-                .context("用法：/save <編號> [目的地]（編號見 /files）")?;
+            let n: usize = n.parse().ok().filter(|n| *n > 0).context(trs!(
+                "用法：/save <編號> [目的地]（編號見 /files）",
+                "usage: /save <n> [dest] (numbers from /files)"
+            ))?;
             let files = api.files(&peer).await?;
             let f = files
                 .get(n - 1)
-                .with_context(|| format!("沒有第 {n} 個檔案（/files 查看）"))?;
+                .with_context(|| tr!("沒有第 {n} 個檔案（/files 查看）", "there is no file {n} (see /files)"))?;
             let FileData { name, data } = api.file_data(f.message_id).await?;
             let dest = dest.filter(|d| !d.is_empty()).map(sealtor_app::user_path);
             let path = tokio::task::spawn_blocking(move || sealtor_app::save_file(dest.as_deref(), &name, &data))
                 .await?
-                .context("無法寫入檔案")?;
-            lines.push(ok(format!("已儲存到 {}", path.display())));
+                .context(trs!("無法寫入檔案", "cannot write the file"))?;
+            let p = path.display();
+            lines.push(ok(tr!("已儲存到 {p}", "saved to {p}")));
         }
         "/contacts" => {
             let cs = api.contacts().await?;
             if cs.is_empty() {
-                lines.push(dim("（還沒有聯絡人：用 /invite 產生邀請碼，或 /add 對方的邀請碼）"));
+                lines.push(dim(trs!(
+                    "（還沒有聯絡人：用 /invite 產生邀請碼，或 /add 對方的邀請碼）",
+                    "(no contacts yet: make an invite with /invite, or /add theirs)"
+                )));
             }
             for c in &cs {
                 let (mark, color) = if c.verified {
-                    ("✓ 已驗證", Color::Green)
+                    (trs!("✓ 已驗證", "✓ verified"), Color::Green)
                 } else {
-                    ("! 未驗證", Color::Yellow)
+                    (trs!("! 未驗證", "! not verified"), Color::Yellow)
                 };
                 lines.push(Line::from(vec![
                     Span::styled(pad(&clean(&c.name), 16), Style::new().add_modifier(Modifier::BOLD)),
                     Span::styled(format!("{mark}  "), Style::new().fg(color)),
-                    Span::styled(format!("{} 台裝置", c.devices.len()), Style::new().fg(Color::DarkGray)),
+                    Span::styled(
+                        {
+                            let n = c.devices.len();
+                            tr!("{n} 台裝置", "{n} device(s)")
+                        },
+                        Style::new().fg(Color::DarkGray),
+                    ),
                 ]));
             }
             out.push(Out::Contacts(cs.into_iter().map(|c| c.name).collect()));
@@ -428,110 +589,147 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                 .split_whitespace()
                 .next()
                 .or(chat.as_deref())
-                .context("用法：/info <名字>")?;
+                .context(trs!("用法：/info <名字>", "usage: /info <name>"))?;
             let c = api
                 .contacts()
                 .await?
                 .into_iter()
                 .find(|c| c.name == name)
-                .with_context(|| format!("沒有名為 {name} 的聯絡人"))?;
+                .with_context(|| tr!("沒有名為 {name} 的聯絡人", "no contact named {name}"))?;
             lines.push(title(clean(&c.name)));
-            lines.push(kv("帳號", c.account_id.clone(), 8));
+            lines.push(copy_kv(trs!("帳號", "account"), c.account_id.clone(), 8));
             lines.push(kv(
-                "驗證",
+                trs!("驗證", "verified"),
                 if c.verified {
-                    "已驗證".to_owned()
+                    tr!("已驗證", "yes")
                 } else {
-                    format!("未驗證（/verify {name}）")
+                    tr!("未驗證（/verify {name}）", "no (/verify {name})")
                 },
                 8,
             ));
             if let Ok(sn) = api.safety_number(name).await {
-                lines.push(kv("安全碼", sn, 8));
+                lines.push(copy_kv(trs!("安全碼", "safety no."), sn, 8));
             }
-            lines.push(kv("裝置清單", format!("第 {} 版", c.device_list_version), 8));
+            let v = c.device_list_version;
+            lines.push(kv(trs!("裝置清單", "dev. list"), tr!("第 {v} 版", "version {v}"), 8));
             for d in &c.devices {
-                lines.push(kv("裝置", d.device_id.chars().take(8).collect::<String>(), 8));
                 lines.push(kv(
-                    "  直連",
+                    trs!("裝置", "device"),
+                    d.device_id.chars().take(8).collect::<String>(),
+                    8,
+                ));
+                lines.push(kv(
+                    trs!("  直連", "  direct"),
                     d.address
                         .as_deref()
                         .map(clean)
-                        .unwrap_or_else(|| "無（離線或行動模式）".into()),
+                        .unwrap_or_else(|| tr!("無（離線或行動模式）", "none (offline or mobile)")),
                     8,
                 ));
                 if d.relays.is_empty() {
-                    lines.push(kv("  信箱", "無", 8));
+                    lines.push(kv(trs!("  信箱", "  mailbox"), trs!("無", "none"), 8));
                 }
                 for relay in &d.relays {
-                    lines.push(kv("  信箱", format!("relay {}", clean(relay)), 8));
+                    lines.push(kv(trs!("  信箱", "  mailbox"), format!("relay {}", clean(relay)), 8));
                 }
             }
         }
         "/invite" | "/id" => {
             let invite = api.invite().await?;
-            lines.push(title("一次性邀請碼（7 天內有效，只交給一個人）"));
+            lines.push(title(trs!(
+                "一次性邀請碼（7 天內有效，只交給一個人）",
+                "one-time invite (valid 7 days, give it to one person only)"
+            )));
             lines.push(code(invite.clone()));
-            lines.push(dim("對方輸入：/add <這串邀請碼> <幫你取的名字>"));
-            lines.push(dim(COPIED));
+            lines.push(dim(trs!(
+                "對方輸入：/add <這串邀請碼> <幫你取的名字>",
+                "they enter: /add <this invite> <a name for you>"
+            )));
+            lines.push(dim(copied()));
             out.push(Out::Copy(invite));
             if !api.info().await?.primary {
-                lines.push(dim("（在連結裝置產生的邀請碼對整個帳號有效）"));
+                lines.push(dim(trs!(
+                    "（在連結裝置產生的邀請碼對整個帳號有效）",
+                    "(an invite made on a linked device is valid for the whole account)"
+                )));
             }
         }
         "/add" => {
             // The name is the last word; everything before it is the invite.
-            let (invite, name) = rest.rsplit_once(' ').context("用法：/add <邀請碼> <名字>")?;
+            let (invite, name) = rest
+                .rsplit_once(' ')
+                .context(trs!("用法：/add <邀請碼> <名字>", "usage: /add <invite> <name>"))?;
             let stored = api.add_contact(&squash(invite), name.trim()).await?;
-            lines.push(ok(format!("已加入 {stored}，對方上線後就會收到請求")));
-            lines.push(dim(format!("記得當面比對安全碼：/verify {stored}")));
+            lines.push(ok(tr!(
+                "已加入 {stored}，對方上線後就會收到請求",
+                "added {stored}; they get your request once they are online"
+            )));
+            lines.push(dim(tr!(
+                "記得當面比對安全碼：/verify {stored}",
+                "remember to compare safety numbers in person: /verify {stored}"
+            )));
             out.push(Out::Contacts(contact_names(api.as_ref()).await?));
         }
         "/verify" => {
             let mut parts = rest.split_whitespace();
-            let name = parts
-                .next()
-                .or(chat.as_deref())
-                .context("用法：/verify <名字> [ok|reset]")?;
+            let name = parts.next().or(chat.as_deref()).context(trs!(
+                "用法：/verify <名字> [ok|reset]",
+                "usage: /verify <name> [ok|reset]"
+            ))?;
             match parts.next() {
                 None => {
-                    lines.push(title(format!("與 {name} 的安全碼")));
+                    lines.push(title(tr!("與 {name} 的安全碼", "safety number with {name}")));
                     lines.push(code(api.safety_number(name).await?));
-                    lines.push(dim(format!("當面或電話比對，雙方完全一致才確認：/verify {name} ok")));
+                    lines.push(dim(tr!(
+                        "當面或電話比對，雙方完全一致才確認：/verify {name} ok",
+                        "compare in person or by phone; only if both match exactly: /verify {name} ok"
+                    )));
                 }
                 Some("ok") => {
                     api.set_verified(name, true).await?;
-                    lines.push(ok(format!("{name} 已標記為已驗證")));
+                    lines.push(ok(tr!("{name} 已標記為已驗證", "{name} is marked as verified")));
                 }
                 Some("reset") => {
                     api.set_verified(name, false).await?;
-                    lines.push(ok(format!("{name} 已改回未驗證")));
+                    lines.push(ok(tr!("{name} 已改回未驗證", "{name} is no longer verified")));
                 }
-                Some(_) => bail!("用法：/verify <名字> [ok|reset]"),
+                Some(_) => bail!(trs!(
+                    "用法：/verify <名字> [ok|reset]",
+                    "usage: /verify <name> [ok|reset]"
+                )),
             }
         }
         "/remove" => {
-            let name = rest.split_whitespace().next().context("用法：/remove <名字>")?;
+            let name = rest
+                .split_whitespace()
+                .next()
+                .context(trs!("用法：/remove <名字>", "usage: /remove <name>"))?;
             api.remove_contact(name).await?;
-            lines.push(ok(format!("已刪除 {name} 與對話紀錄")));
-            lines.push(dim("你的位址與信箱已更換，其他聯絡人會收到加密的新位址"));
+            lines.push(ok(tr!(
+                "已刪除 {name} 與對話紀錄",
+                "deleted {name} and the conversation"
+            )));
+            lines.push(dim(trs!(
+                "你的位址與信箱已更換，其他聯絡人會收到加密的新位址",
+                "your address and mailboxes changed; other contacts get the new ones, encrypted"
+            )));
             out.push(Out::Contacts(contact_names(api.as_ref()).await?));
         }
         "/me" => {
             let info = api.info().await?;
-            lines.push(kv("裝置名稱", clean(&info.device_name), 8));
-            lines.push(kv("裝置 id", info.device_id, 8));
-            lines.push(kv("帳號 id", info.account_id, 8));
+            lines.push(kv(trs!("裝置名稱", "device"), clean(&info.device_name), 8));
+            lines.push(copy_kv(trs!("裝置 id", "device id"), info.device_id, 8));
+            lines.push(copy_kv(trs!("帳號 id", "account id"), info.account_id, 8));
             lines.push(kv(
-                "角色",
+                trs!("角色", "role"),
                 if info.primary {
-                    "主裝置（持有帳號金鑰）"
+                    trs!("主裝置（持有帳號金鑰）", "primary (holds the account key)")
                 } else {
-                    "已連結裝置"
+                    trs!("已連結裝置", "linked device")
                 },
                 8,
             ));
-            lines.push(kv("模式", format!("{:?}", info.mode), 8));
+            lines.push(kv(trs!("模式", "mode"), format!("{:?}", info.mode), 8));
         }
         "/devices" => {
             for d in api.devices().await? {
@@ -540,39 +738,68 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                     Span::styled(clean(&d.name), Style::new().add_modifier(Modifier::BOLD)),
                 ];
                 if d.this_device {
-                    spans.push(Span::styled("  （本機）", Style::new().fg(Color::Cyan)));
+                    spans.push(Span::styled(
+                        trs!("  （本機）", "  (this device)"),
+                        Style::new().fg(Color::Cyan),
+                    ));
                 }
                 if !d.reachable {
-                    spans.push(Span::styled("  （尚無路由）", Style::new().fg(Color::Yellow)));
+                    spans.push(Span::styled(
+                        trs!("  （尚無路由）", "  (no route yet)"),
+                        Style::new().fg(Color::Yellow),
+                    ));
                 }
                 lines.push(Line::from(spans));
             }
             lines.push(dim(if api.info().await?.primary {
-                "本機是主裝置：可用 /link <碼> 加入、/revoke 移除裝置"
+                trs!(
+                    "本機是主裝置：可用 /link <碼> 加入、/revoke 移除裝置",
+                    "this is the primary: add devices with /link <code>, remove them with /revoke"
+                )
             } else {
-                "本機是已連結裝置：由主裝置管理裝置"
+                trs!(
+                    "本機是已連結裝置：由主裝置管理裝置",
+                    "this is a linked device: the primary manages devices"
+                )
             }));
         }
         "/link" if rest.is_empty() => {
             let code_s = api.link_code().await?;
-            lines.push(title("連結碼（10 分鐘內有效）"));
+            lines.push(title(trs!("連結碼（10 分鐘內有效）", "link code (valid 10 minutes)")));
             lines.push(code(code_s.clone()));
-            lines.push(dim("在主裝置輸入：/link <這串連結碼>；完成後這裡會顯示「已加入帳號」"));
-            lines.push(dim(COPIED));
+            lines.push(dim(trs!(
+                "在主裝置輸入：/link <這串連結碼>；完成後這裡會顯示「已加入帳號」",
+                "on the primary, enter: /link <this code>; this screen says so once the device joined"
+            )));
+            lines.push(dim(copied()));
             out.push(Out::Copy(code_s));
         }
         "/link" => {
             let name = api.link_device(&squash(rest)).await?;
-            lines.push(ok(format!("正在連結「{}」，對方連上後會收到你的聯絡人", clean(&name))));
+            let name = clean(&name);
+            lines.push(ok(tr!(
+                "正在連結「{name}」，對方連上後會收到你的聯絡人",
+                "linking \"{name}\"; it receives your contacts once it connects"
+            )));
         }
         "/revoke" => {
-            let which = rest.split_whitespace().next().context("用法：/revoke <裝置名或 id>")?;
+            let which = rest.split_whitespace().next().context(trs!(
+                "用法：/revoke <裝置名或 id>",
+                "usage: /revoke <device name or id>"
+            ))?;
             let name = api.revoke_device(which).await?;
-            lines.push(ok(format!("已移除裝置 {}，聯絡人會收到新的簽章裝置清單", clean(&name))));
+            let name = clean(&name);
+            lines.push(ok(tr!(
+                "已移除裝置 {name}，聯絡人會收到新的簽章裝置清單",
+                "removed device {name}; contacts get the new signed device list"
+            )));
         }
         "/recovery" => {
             let phrase = api.recovery_phrase().await?;
-            lines.push(title("救援詞：抄在紙上離線保存，不要輸入到任何其他地方"));
+            lines.push(title(trs!(
+                "救援詞：抄在紙上離線保存，不要輸入到任何其他地方",
+                "recovery phrase: write it on paper, keep it offline, never type it anywhere else"
+            )));
             let words: Vec<&str> = phrase.split(' ').collect();
             for (row, chunk) in words.chunks(6).enumerate() {
                 let s: String = chunk
@@ -580,13 +807,20 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                     .enumerate()
                     .map(|(i, w)| format!("{:>2}. {w:<10}", row * 6 + i + 1))
                     .collect();
-                lines.push(code(s));
+                // Highlighted but never clickable: no clipboard for this one.
+                lines.push(Line::styled(s, Style::new().fg(Color::Yellow)));
             }
-            lines.push(dim("擁有這些字的人就能控制你的帳號。看完建議 /clear"));
+            lines.push(dim(trs!(
+                "擁有這些字的人就能控制你的帳號。看完建議 /clear",
+                "whoever has these words controls your account. /clear when you are done"
+            )));
         }
         "/recover" => {
             api.promote_to_primary(rest).await?;
-            lines.push(ok("本機已成為主裝置；用 /revoke <名字> 移除遺失的裝置"));
+            lines.push(ok(trs!(
+                "本機已成為主裝置；用 /revoke <名字> 移除遺失的裝置",
+                "this device is now the primary; remove the lost one with /revoke <name>"
+            )));
         }
         "/relay" => {
             let mut parts = rest.split_whitespace();
@@ -594,34 +828,46 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                 (None, _) => {
                     let relays = api.relays().await?;
                     if relays.is_empty() {
-                        lines.push(dim("（沒有 relay：別人只能在你在線時直連）"));
+                        lines.push(dim(trs!(
+                            "（沒有 relay：別人只能在你在線時直連）",
+                            "(no relays: others can reach you only while you are online)"
+                        )));
                     }
                     for r in relays {
                         lines.push(Line::raw(r));
                     }
                 }
                 (Some("add"), Some(addr)) => lines.push(if api.add_relay(addr).await? {
-                    ok(format!("已在 {addr} 建立信箱，聯絡人會收到加密通知"))
+                    ok(tr!(
+                        "已在 {addr} 建立信箱，聯絡人會收到加密通知",
+                        "created a mailbox on {addr}; contacts are told, encrypted"
+                    ))
                 } else {
-                    dim(format!("已經在使用 {addr}"))
+                    dim(tr!("已經在使用 {addr}", "already using {addr}"))
                 }),
                 (Some("rm"), Some(addr)) => lines.push(if api.remove_relay(addr).await? {
-                    ok(format!("已移除 {addr}"))
+                    ok(tr!("已移除 {addr}", "removed {addr}"))
                 } else {
-                    dim(format!("沒有使用 {addr}"))
+                    dim(tr!("沒有使用 {addr}", "not using {addr}"))
                 }),
-                _ => bail!("用法：/relay [add|rm <位址>]"),
+                _ => bail!(trs!("用法：/relay [add|rm <位址>]", "usage: /relay [add|rm <addr>]")),
             }
         }
         "/rotate" => {
             api.rotate_routes().await?;
-            lines.push(ok("已換上新的位址與信箱，正在加密通知聯絡人"));
+            lines.push(ok(trs!(
+                "已換上新的位址與信箱，正在加密通知聯絡人",
+                "switched to a new address and mailboxes; telling contacts, encrypted"
+            )));
         }
         "/fetch" => {
             let n = api.fetch_once(std::time::Duration::from_secs(60)).await?;
-            lines.push(ok(format!("從 relay 收到 {n} 則新訊息")));
+            lines.push(ok(tr!("從 relay 收到 {n} 則新訊息", "{n} new message(s) from relays")));
         }
-        _ => bail!("未知指令 {cmd}，輸入 /help 查看所有指令"),
+        _ => bail!(tr!(
+            "未知指令 {cmd}，輸入 /help 查看所有指令",
+            "unknown command {cmd}; /help lists them all"
+        )),
     }
     if !lines.is_empty() {
         out.push(Out::Lines(lines));
@@ -632,7 +878,7 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
 /// Sends `text` to `name` and returns the entry to show (status: pending).
 pub async fn send(api: &dyn Api, name: &str, text: &str) -> Result<Out> {
     if text.is_empty() {
-        bail!("訊息是空的");
+        bail!(trs!("訊息是空的", "the message is empty"));
     }
     let id: Uuid = api.send(name, text).await?;
     Ok(Out::Entries(vec![Entry::Msg {
@@ -654,24 +900,52 @@ pub fn now_ms() -> u64 {
 
 /// The `/help` text.
 pub fn help() -> Vec<Line<'static>> {
-    let mut lines = vec![title("指令")];
+    let mut lines = vec![title(trs!("指令", "Commands"))];
     for c in COMMANDS {
         lines.push(Line::from(vec![
-            Span::styled(format!("  {}", pad(c.usage, 26)), Style::new().fg(Color::Cyan)),
-            Span::raw(c.help),
+            Span::styled(format!("  {}", pad(c.usage(), 26)), Style::new().fg(Color::Cyan)),
+            Span::raw(c.help()),
         ]));
     }
     lines.push(Line::raw(""));
-    lines.push(title("快捷鍵"));
+    lines.push(title(trs!("快捷鍵", "Keys")));
     for (k, v) in [
-        ("/", "開啟指令選單；↑↓ 選擇、Tab 補完、Enter 執行"),
-        ("直接打字 + Enter", "傳給目前對話對象（先 /chat <名字>）"),
-        ("拖放檔案", "在對話中把檔案拖進視窗，會帶出 /file <路徑>，按 Enter 傳送"),
-        ("↑ ↓", "輸入歷史"),
-        ("PgUp PgDn", "捲動畫面（End 回到最底）"),
-        ("Esc", "關閉選單／清空輸入"),
-        ("Ctrl+L", "清除畫面"),
-        ("Ctrl+C", "離開"),
+        (
+            "/",
+            trs!(
+                "開啟指令選單；↑↓ 選擇、Tab 補完、Enter 執行",
+                "open the command menu; ↑↓ select, Tab complete, Enter run"
+            ),
+        ),
+        (
+            trs!("直接打字 + Enter", "type + Enter"),
+            trs!(
+                "傳給目前對話對象（先 /chat <名字>）",
+                "send to the current conversation (/chat <name> first)"
+            ),
+        ),
+        (
+            trs!("拖放檔案", "drop a file"),
+            trs!(
+                "在對話中把檔案拖進視窗，會帶出 /file <路徑>，按 Enter 傳送",
+                "in a conversation, drop a file onto the window to get /file <path>; Enter sends it"
+            ),
+        ),
+        (
+            trs!("點一下底線文字", "click underlined text"),
+            trs!(
+                "複製邀請碼、連結碼、安全碼、id（選取文字請按住 Shift 拖曳）",
+                "copy an invite, link code, safety number or id (hold Shift to select text)"
+            ),
+        ),
+        ("↑ ↓", trs!("輸入歷史", "input history")),
+        (
+            trs!("PgUp PgDn / 滾輪", "PgUp PgDn / wheel"),
+            trs!("捲動畫面（End 回到最底）", "scroll (End for the latest)"),
+        ),
+        ("Esc", trs!("關閉選單／清空輸入", "close the menu / clear the input")),
+        ("Ctrl+L", trs!("清除畫面", "clear the screen")),
+        ("Ctrl+C", trs!("離開", "quit")),
     ] {
         lines.push(Line::from(vec![
             Span::styled(format!("  {}", pad(k, 20)), Style::new().fg(Color::Cyan)),

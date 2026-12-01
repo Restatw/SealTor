@@ -9,6 +9,8 @@
 //! it (no passphrase, no Tor start-up, and the device stays online after the
 //! UI closes); otherwise it runs the account in this process.
 
+#[macro_use]
+mod i18n;
 mod app;
 mod commands;
 mod ui;
@@ -17,7 +19,10 @@ use anyhow::{Context, Result, bail};
 use app::{Action, App, Tor};
 use clap::{Parser, ValueEnum};
 use commands::Out;
-use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as TermEvent,
+    KeyEventKind, MouseButton, MouseEventKind,
+};
 use ratatui::crossterm::execute;
 use sealtor_api::{Api, AppEvent, Local, RemoteClient, ipc};
 use sealtor_core::{Core, CoreConfig, Mode};
@@ -69,6 +74,10 @@ struct Args {
     /// then fails: one data directory, one process).
     #[arg(long)]
     no_attach: bool,
+    /// Interface language: `en` or `zh-TW` (default: from the locale; English
+    /// unless it is Chinese). `/lang` switches while running.
+    #[arg(long, env = "SEALTOR_LANG")]
+    lang: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -91,6 +100,12 @@ enum Msg {
 fn main() -> Result<()> {
     sealtor_platform::harden_process();
     let args = Args::parse();
+    if let Some(l) = &args.lang
+        && i18n::parse(l).is_none()
+    {
+        bail!("unknown language {l:?}: use `en` or `zh-TW`");
+    }
+    i18n::set(i18n::detect(args.lang.as_deref()));
     let data_dir = match &args.data_dir {
         Some(d) => d.clone(),
         None => sealtor_platform::default_data_dir()?,
@@ -104,11 +119,17 @@ fn main() -> Result<()> {
                 return rt.block_on(attached(remote, events));
             }
             Err(e) if ipc::no_daemon(&e) && !args.attach => {}
-            Err(e) if ipc::no_daemon(&e) => bail!(
-                "沒有在執行的 daemon（{}）：先用 `sealtor daemon` 啟動",
-                ipc::endpoint(&data_dir)
-            ),
-            Err(e) => return Err(e).context(format!("無法連上 daemon（{}）", ipc::endpoint(&data_dir))),
+            Err(e) if ipc::no_daemon(&e) => {
+                let at = ipc::endpoint(&data_dir);
+                bail!(tr!(
+                    "沒有在執行的 daemon（{at}）：先用 `sealtor daemon` 啟動",
+                    "no daemon is running ({at}); start one with `sealtor daemon`"
+                ))
+            }
+            Err(e) => {
+                let at = ipc::endpoint(&data_dir);
+                return Err(e).context(tr!("無法連上 daemon（{at}）", "cannot reach the daemon ({at})"));
+            }
         }
     }
 
@@ -146,7 +167,10 @@ async fn attached(remote: RemoteClient, events: mpsc::UnboundedReceiver<AppEvent
     let mut app = App::new(info.device_name, info.primary, info.mode == Mode::Mobile);
     app.daemon = Some(true);
     app.lines(ui::welcome(&app.device));
-    app.note(format!("已連到背景執行的 daemon（{server}）：關閉介面後裝置仍保持在線"));
+    app.note(tr!(
+        "已連到背景執行的 daemon（{server}）：關閉介面後裝置仍保持在線",
+        "attached to the background daemon ({server}): the device stays online after you quit"
+    ));
     let net = api.net_status().await?;
     app.set_net(net);
     ui(&mut app, api, events).await
@@ -155,11 +179,18 @@ async fn attached(remote: RemoteClient, events: mpsc::UnboundedReceiver<AppEvent
 /// First start in this data dir: create the account (asks for a name and
 /// passphrase on the plain terminal).
 fn create(args: &Args, data_dir: &std::path::Path) -> Result<()> {
-    println!("SealTor：{} 還沒有帳號，現在建立一個。", data_dir.display());
+    let dir = data_dir.display();
+    println!(
+        "{}",
+        tr!(
+            "SealTor：{dir} 還沒有帳號，現在建立一個。",
+            "SealTor: no account in {dir} yet; let's create one."
+        )
+    );
     let name = match &args.name {
         Some(n) => n.clone(),
         None => {
-            print!("裝置名稱（例如 laptop）：");
+            print!("{}", trs!("裝置名稱（例如 laptop）：", "Device name (e.g. laptop): "));
             std::io::stdout().flush()?;
             let mut s = String::new();
             std::io::stdin().read_line(&mut s)?;
@@ -167,19 +198,25 @@ fn create(args: &Args, data_dir: &std::path::Path) -> Result<()> {
         }
     };
     if name.is_empty() {
-        bail!("需要裝置名稱");
+        bail!(trs!("需要裝置名稱", "a device name is required"));
     }
     let secret = if args.keystore {
         sealtor_app::new_keystore_secret(data_dir)?
     } else {
         sealtor_core::DbSecret::passphrase(sealtor_app::prompt_passphrase(
             args.passphrase.as_ref(),
-            "設定資料庫密碼",
+            trs!("設定資料庫密碼", "Set a database passphrase"),
             true,
         )?)
     };
-    Core::init(data_dir, &secret, &name).context("建立帳號失敗")?;
-    println!("已建立裝置「{name}」。進入介面後請先用 /recovery 抄下救援詞。");
+    Core::init(data_dir, &secret, &name).context(trs!("建立帳號失敗", "could not create the account"))?;
+    println!(
+        "{}",
+        tr!(
+            "已建立裝置「{name}」。進入介面後請先用 /recovery 抄下救援詞。",
+            "Created device \"{name}\". First thing inside: write down your recovery phrase with /recovery."
+        )
+    );
     Ok(())
 }
 
@@ -202,9 +239,12 @@ async fn run(args: Args, data_dir: PathBuf, secret: sealtor_core::DbSecret) -> R
     app.lines(ui::welcome(&app.device));
     let tor = args.transport == TransportKind::Tor;
     if tor {
-        app.net.tor = Tor::Starting(0, "啟動中".into());
+        app.net.tor = Tor::Starting(0, tr!("啟動中", "starting"));
     } else {
-        app.warn("TCP 開發模式：不匿名，只能用在本機測試");
+        app.warn(trs!(
+            "TCP 開發模式：不匿名，只能用在本機測試",
+            "TCP development mode: NOT anonymous, for local testing only"
+        ));
     }
     // Network: Tor (or TCP), then the relay, then start. Progress arrives as events.
     {
@@ -258,9 +298,11 @@ async fn ui(app: &mut App, api: Arc<dyn Api>, mut events: mpsc::UnboundedReceive
     }
 
     let mut term = ratatui::init();
-    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    // Mouse: a click copies underlined text, the wheel scrolls. (Selecting
+    // text then needs Shift in most terminals.)
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture);
     let result = ui_loop(&mut term, app, &api, &tx, &mut rx).await;
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -297,6 +339,12 @@ async fn ui_loop(
                 Action::Send { to, text } => spawn(app, api, tx, text, Some(to)),
             },
             Msg::Term(TermEvent::Paste(s)) => app.paste(&s),
+            Msg::Term(TermEvent::Mouse(m)) => match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => app.click(m.row),
+                MouseEventKind::ScrollUp => app.scroll += 3,
+                MouseEventKind::ScrollDown => app.scroll = app.scroll.saturating_sub(3),
+                _ => {}
+            },
             Msg::Term(_) => {}
             Msg::App(ev) => {
                 if app.app_event(ev) {
@@ -315,7 +363,10 @@ async fn ui_loop(
                 if app.daemon == Some(true) {
                     app.daemon = Some(false);
                     app.net.started = false;
-                    app.error("與 daemon 的連線中斷：daemon 已停止。重新啟動 daemon 後再開一次介面");
+                    app.error(trs!(
+                        "與 daemon 的連線中斷：daemon 已停止。重新啟動 daemon 後再開一次介面",
+                        "lost the connection to the daemon (it stopped); restart it, then open the UI again"
+                    ));
                 }
             }
         }
