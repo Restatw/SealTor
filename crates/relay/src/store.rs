@@ -331,6 +331,13 @@ impl MailboxStore {
     pub fn limits(&self) -> &Limits {
         &self.limits
     }
+
+    /// Applies new limits. Stored items stay; anything now over a limit is
+    /// only refused new deposits until it drains.
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.shared_bytes = self.boxes.values().map(|mb| limits.excess(mb.bytes)).sum();
+        self.limits = limits;
+    }
 }
 
 #[cfg(test)]
@@ -411,9 +418,23 @@ mod tests {
         s.expire(t0 + Duration::from_secs(11));
         s.assert_consistent();
         assert_eq!(s.stats(), (4, 0));
+        // A larger floor moves bytes out of the shared space.
+        s.put(victim, vec![1; 10], t0).unwrap();
+        s.put(victim, vec![1; 5], t0).unwrap();
+        assert_eq!(s.snapshot().shared_bytes, 5);
+        s.set_limits(Limits {
+            floor: 20,
+            max_total_bytes: 100,
+            ..floors()
+        });
+        s.assert_consistent();
+        assert_eq!(s.snapshot().shared_bytes, 0);
+        s.set_limits(floors());
+        s.assert_consistent();
+        assert_eq!(s.snapshot().shared_bytes, 5);
         let c = s.snapshot().counters;
         assert_eq!((c.mailbox_full, c.relay_full, c.new_mailbox_refused), (1, 2, 1));
-        assert_eq!((c.deposits, c.fetches), (8, 6));
+        assert_eq!((c.deposits, c.fetches), (10, 6));
     }
 
     #[test]

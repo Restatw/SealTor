@@ -127,6 +127,8 @@ WantedBy=default.target
 ```sh
 sudo sealtor-relay init        # onion key, /etc/sealtor-relay/relay.toml, and a hardened systemd service
 sudo sealtor-relay status      # address, mailboxes, memory use, refusals
+sudo sealtor-relay monitor     # live dashboard (r: reload config, q: quit)
+sudo sealtor-relay reload      # apply edited limits in relay.toml without a restart (or: systemctl reload sealtor-relay)
 journalctl -u sealtor-relay -f
 ```
 
@@ -137,6 +139,7 @@ Without root it only writes the key and config to `~/.config/sealtor-relay`; sta
 Mailboxes live in memory only; nothing is written to disk. Settings are in `relay.toml` (the command line wins, see `sealtor-relay run --help`):
 `max_total_mib` (default 256) — half is reserved so that every mailbox can always hold `mailbox_floor_kib` (default 32), which also sets how many mailboxes the relay accepts; one mailbox holds at most `max_mailbox_mib` (default 32).
 Without a subcommand the relay runs with the given options, as before (used by the Docker image).
+`status`, `monitor` and `reload` talk to the running relay through `admin.sock` in its state directory: a Unix socket only the relay's user and root can open, never reachable over the network, answering with aggregate numbers only (never a mailbox id).
 
 ## How it works
 

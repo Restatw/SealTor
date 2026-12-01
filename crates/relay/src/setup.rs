@@ -95,6 +95,7 @@ LoadCredential=hs_key:{key}
 DynamicUser=yes
 RuntimeDirectory=sealtor-relay
 RuntimeDirectoryMode=0700
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 # Nothing may reach the disk: no core dumps, no swap.
@@ -261,6 +262,7 @@ pub fn init(a: InitArgs) -> anyhow::Result<()> {
     run("systemctl", &["enable", "--now", "sealtor-relay"])?;
     println!("✓ service started. Useful commands:");
     println!("  sudo sealtor-relay status            # state, use, refusals");
+    println!("  sudo sealtor-relay monitor           # live dashboard");
     println!("  journalctl -u sealtor-relay -f       # logs");
     println!(
         "  sudo systemctl restart sealtor-relay # after editing {}",

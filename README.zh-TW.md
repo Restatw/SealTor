@@ -126,6 +126,8 @@ WantedBy=default.target
 ```sh
 sudo sealtor-relay init        # onion 金鑰、/etc/sealtor-relay/relay.toml，以及強化過的 systemd 服務
 sudo sealtor-relay status      # 位址、信箱數、記憶體用量、拒絕次數
+sudo sealtor-relay monitor     # 即時儀表板（r：重新載入設定，q：離開）
+sudo sealtor-relay reload      # 改完 relay.toml 的容量設定後免重啟套用（或 systemctl reload sealtor-relay）
 journalctl -u sealtor-relay -f
 ```
 
@@ -136,6 +138,7 @@ journalctl -u sealtor-relay -f
 信箱只存在記憶體，不寫入硬碟。設定在 `relay.toml`（命令列優先，見 `sealtor-relay run --help`）：
 `max_total_mib`（預設 256），其中一半保留給每個信箱一定有的保底空間 `mailbox_floor_kib`（預設 32），這也決定 relay 最多接受幾個信箱；單一信箱最多 `max_mailbox_mib`（預設 32）。
 不加子命令時照舊依參數執行（Docker 映像檔用的就是這種方式）。
+`status`、`monitor`、`reload` 透過狀態目錄裡的 `admin.sock` 和執行中的 relay 溝通：這是只有 relay 的使用者和 root 能開啟的 Unix socket，不會開放到網路上，回應也只有統計數字，不含任何信箱 ID。
 
 ## 運作方式
 

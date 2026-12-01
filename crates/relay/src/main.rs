@@ -8,12 +8,14 @@
 //! Quick start: `sealtor-relay init` (key, config file, systemd service),
 //! then `sealtor-relay status`.
 
+mod admin;
 mod config;
+mod monitor;
 mod setup;
 mod status;
 
 use anyhow::{Context, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use config::{RunArgs, Settings, TransportKind, on_ram_fs};
 use sealtor_relay::{housekeeping, new_store, serve};
 use sealtor_transport::{ServiceKey, TcpTransport, Transport};
@@ -51,16 +53,36 @@ enum Cmd {
     /// Run the relay.
     Run(RunArgs),
     /// Show the state of the running relay.
-    Status {
-        /// Config file (to find the state directory).
-        #[arg(long, short = 'c', env = "SEALTOR_RELAY_CONFIG")]
-        config: Option<PathBuf>,
-        /// State directory of the relay (overrides the config file).
-        #[arg(long, env = "SEALTOR_RELAY_STATE_DIR")]
-        state_dir: Option<PathBuf>,
-    },
+    Status(Target),
+    /// Live dashboard of the running relay.
+    Monitor(Target),
+    /// Make the running relay re-read its config file (limits only; other
+    /// settings need a restart). Same as SIGHUP / `systemctl reload`.
+    Reload(Target),
     /// Print a new onion identity key (hex) on stdout and its address on stderr.
     Keygen,
+}
+
+/// Which running relay to talk to (through `<state dir>/admin.sock`).
+#[derive(Args, Debug)]
+struct Target {
+    /// Config file (to find the state directory).
+    #[arg(long, short = 'c', env = "SEALTOR_RELAY_CONFIG")]
+    config: Option<PathBuf>,
+    /// State directory of the relay (overrides the config file).
+    #[arg(long, env = "SEALTOR_RELAY_STATE_DIR")]
+    state_dir: Option<PathBuf>,
+}
+
+impl Target {
+    fn state_dir(self) -> anyhow::Result<PathBuf> {
+        Ok(Settings::resolve(&RunArgs {
+            config: self.config,
+            state_dir: self.state_dir,
+            ..Default::default()
+        })?
+        .state_dir)
+    }
 }
 
 fn parse_key(hex_key: &str) -> anyhow::Result<Zeroizing<ServiceKey>> {
@@ -171,6 +193,7 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     let store = new_store(limits);
     tokio::spawn(housekeeping(store.clone(), Duration::from_secs(60)));
 
+    let state_dir = s.state_dir.clone();
     let (transport, key): (Arc<dyn Transport>, Zeroizing<ServiceKey>) = match s.transport {
         TransportKind::Tcp => (
             Arc::new(TcpTransport::new(s.listen.clone(), None)),
@@ -183,27 +206,75 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     };
     let listener = transport.listen(&key).await?;
     drop(key);
+    let reload = reloader(args, s, store.clone());
     let address = listener.public_address().to_string();
     tracing::info!("relay listening on {address}");
-    std::fs::create_dir_all(&s.state_dir)?;
-    tokio::spawn(status::writer(store.clone(), s.state_dir.clone(), address));
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(&state_dir)?;
+        let admin = admin::bind(&state_dir)?;
+        tokio::spawn(admin::serve(admin, store.clone(), address, reload.clone()));
+        tokio::spawn(reload_on_sighup(reload));
+    }
+    #[cfg(not(unix))]
+    let _ = (reload, address, state_dir);
     serve(listener, store).await?;
     Ok(())
 }
 
-fn show_status(config: Option<PathBuf>, state_dir: Option<PathBuf>) -> anyhow::Result<()> {
-    let s = Settings::resolve(&RunArgs {
-        config,
-        state_dir,
-        ..Default::default()
-    })?;
-    let st = status::read(&s.state_dir)?;
-    let (text, alive) = status::report(&st);
-    print!("{text}");
-    if !alive {
-        std::process::exit(1);
+/// Re-reads the settings, applies the limits, and says what changed.
+fn reloader(args: RunArgs, current: Settings, store: sealtor_relay::Shared) -> admin::Reload {
+    let current = std::sync::Mutex::new(current);
+    Arc::new(move || {
+        let new = Settings::resolve(&args)?;
+        let limits = new.limits()?;
+        let mut old = current.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changes = Vec::new();
+        for (name, a, b) in [
+            ("max_total_mib", old.max_total_mib, new.max_total_mib),
+            ("max_mailbox_mib", old.max_mailbox_mib, new.max_mailbox_mib),
+            ("mailbox_floor_kib", old.mailbox_floor_kib, new.mailbox_floor_kib),
+            ("ttl_secs", old.ttl_secs as usize, new.ttl_secs as usize),
+        ] {
+            if a != b {
+                changes.push(format!("{name} {a} → {b}"));
+            }
+        }
+        for (name, differs) in [
+            ("transport", old.transport != new.transport),
+            ("listen", old.listen != new.listen),
+            ("hs_key_file", old.hs_key_file != new.hs_key_file),
+            ("state_dir", old.state_dir != new.state_dir),
+            ("arti_config", old.arti_config != new.arti_config),
+        ] {
+            if differs {
+                changes.push(format!("{name} changed but needs a restart"));
+            }
+        }
+        let max_mailboxes = limits.max_mailboxes;
+        store.blocking_lock().set_limits(limits);
+        *old = new;
+        let summary = if changes.is_empty() {
+            "no changes".to_string()
+        } else {
+            changes.join(", ")
+        };
+        tracing::info!(max_mailboxes, "config reloaded: {summary}");
+        Ok(summary)
+    })
+}
+
+#[cfg(unix)]
+async fn reload_on_sighup(reload: admin::Reload) {
+    let Ok(mut hup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) else {
+        return;
+    };
+    while hup.recv().await.is_some() {
+        let r = reload.clone();
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || r()).await {
+            tracing::warn!("reload failed: {e:#}");
+        }
     }
-    Ok(())
 }
 
 #[tokio::main]
@@ -216,7 +287,15 @@ async fn main() -> anyhow::Result<()> {
         None => run(cli.run).await,
         Some(Cmd::Run(a)) => run(a).await,
         Some(Cmd::Init(a)) => setup::init(a),
-        Some(Cmd::Status { config, state_dir }) => show_status(config, state_dir),
+        Some(Cmd::Status(t)) => {
+            print!("{}", status::report(&admin::status(&t.state_dir()?).await?));
+            Ok(())
+        }
+        Some(Cmd::Monitor(t)) => monitor::run(&t.state_dir()?).await,
+        Some(Cmd::Reload(t)) => {
+            println!("{}", admin::reload(&t.state_dir()?).await?);
+            Ok(())
+        }
         Some(Cmd::Keygen) => keygen(),
     }
 }

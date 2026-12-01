@@ -9,7 +9,8 @@ break compatibility).
 
 ### Added
 
-- Relay: `sealtor-relay init` sets up a relay in one step — onion key, config file `relay.toml`, and (as root with systemd) a hardened `sealtor-relay.service` (key as a credential, state in tmpfs, throw-away user, no swap, no core dumps). `sealtor-relay run` reads the config file (the command line still wins); `sealtor-relay status` shows the address, mailboxes, memory use, connections and refusals from a status file the running relay keeps in its state directory (aggregate numbers only). Running without a subcommand works as before.
+- Relay: `sealtor-relay init` sets up a relay in one step — onion key, config file `relay.toml`, and (as root with systemd) a hardened `sealtor-relay.service` (key as a credential, state in tmpfs, throw-away user, no swap, no core dumps). `sealtor-relay run` reads the config file (the command line still wins); `sealtor-relay status` shows the address, mailboxes, memory use, connections and refusals. Running without a subcommand works as before.
+- Relay: `sealtor-relay monitor`, a live dashboard (gauges, activity per minute, refusals), and `sealtor-relay reload` (also SIGHUP / `systemctl reload`) to apply changed limits without a restart. Both, and `status`, use a local admin socket `admin.sock` in the state directory (Unix only, owner-only, aggregate numbers only).
 - Relay: a warning when the state directory is not on a RAM-backed filesystem; logs without colour codes when not on a terminal (journald).
 
 ### Fixed
