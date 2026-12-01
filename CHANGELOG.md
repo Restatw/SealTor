@@ -7,7 +7,14 @@ break compatibility).
 
 ## [Unreleased]
 
+### Added
+
+- Relay: `sealtor-relay init` sets up a relay in one step — onion key, config file `relay.toml`, and (as root with systemd) a hardened `sealtor-relay.service` (key as a credential, state in tmpfs, throw-away user, no swap, no core dumps). `sealtor-relay run` reads the config file (the command line still wins); `sealtor-relay status` shows the address, mailboxes, memory use, connections and refusals from a status file the running relay keeps in its state directory (aggregate numbers only). Running without a subcommand works as before.
+- Relay: a warning when the state directory is not on a RAM-backed filesystem; logs without colour codes when not on a terminal (journald).
+
 ### Fixed
+
+- Every restart logged several `ERROR … bug: missing previous key` lines from Arti: its saved onion-service state referred to keys that only lived in the previous run's memory. That state is now cleared at start (clients and relays).
 
 - A few mailboxes could fill a relay's whole memory (each could hold up to 1000 × 64 KiB), after which every deposit to every mailbox was refused. Each mailbox now keeps a reserved floor (32 KiB by default; half the memory is set aside for floors) and may hold at most 32 MiB; only the rest is shared. Someone opening many mailboxes can still use up the shared space and the free mailbox slots, but small messages to mailboxes registered before still get through.
 

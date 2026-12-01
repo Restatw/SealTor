@@ -5,86 +5,62 @@
 //! - the onion identity key is injected (file or env), never generated into storage,
 //! - logs go to stdout only and never contain mailbox ids.
 //!
-//! Generate a key once:  `sealtor-relay --keygen > relay_hs_key`
-//! (prints the hex key on stdout and the resulting .onion address on stderr).
+//! Quick start: `sealtor-relay init` (key, config file, systemd service),
+//! then `sealtor-relay status`.
+
+mod config;
+mod setup;
+mod status;
 
 use anyhow::{Context, bail};
-use clap::{Parser, ValueEnum};
-use sealtor_relay::{Limits, housekeeping, new_store, serve};
+use clap::{Parser, Subcommand};
+use config::{RunArgs, Settings, TransportKind, on_ram_fs};
+use sealtor_relay::{housekeeping, new_store, serve};
 use sealtor_transport::{ServiceKey, TcpTransport, Transport};
-use std::path::PathBuf;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// Virtual port of the relay onion service.
-const ONION_PORT: u16 = 7100;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum TransportKind {
-    Tor,
-    /// Plain TCP — development only.
-    Tcp,
-}
+pub const ONION_PORT: u16 = 7100;
 
 #[derive(Parser, Debug)]
-#[command(version, about = "SealTor memory-only mailbox relay")]
-struct Args {
-    /// Print a new onion identity key (hex) and its address, then exit.
+#[command(
+    version,
+    about = "SealTor memory-only mailbox relay",
+    args_conflicts_with_subcommands = true,
+    after_help = "Without a subcommand, runs the relay (same options as `run`).\n\
+                  First time: `sealtor-relay init`."
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+    /// Print a new onion identity key (hex) and its address, then exit (same as `keygen`).
     #[arg(long)]
     keygen: bool,
-    #[arg(long, env = "SEALTOR_RELAY_TRANSPORT", value_enum, default_value_t = TransportKind::Tor)]
-    transport: TransportKind,
-    /// TCP bind address (tcp transport only).
-    #[arg(long, env = "SEALTOR_RELAY_LISTEN", default_value = "0.0.0.0:7100")]
-    listen: String,
-    /// File holding the hex onion identity key (tor transport).
-    #[arg(long, env = "SEALTOR_RELAY_HS_KEY_FILE")]
-    hs_key_file: Option<PathBuf>,
-    /// Hex onion identity key; prefer --hs-key-file (env vars show up in `docker inspect`).
-    #[arg(long, env = "SEALTOR_RELAY_HS_KEY", hide_env_values = true)]
-    hs_key: Option<String>,
-    /// Tor state/cache directory. Must be RAM-backed (tmpfs) in production.
-    #[arg(long, env = "SEALTOR_RELAY_STATE_DIR", default_value = "/var/lib/sealtor-relay")]
-    state_dir: PathBuf,
-    /// Extra Arti config (TOML), e.g. a private test network's `arti.toml`.
-    #[arg(long, env = "SEALTOR_ARTI_CONFIG")]
-    arti_config: Option<PathBuf>,
-    /// Blob time-to-live in seconds.
-    #[arg(long, default_value_t = 7 * 24 * 3600)]
-    ttl_secs: u64,
-    /// Total memory budget for stored blobs, in MiB.
-    #[arg(long, default_value_t = 256)]
-    max_total_mib: usize,
-    /// Most one mailbox may hold, in MiB.
-    #[arg(long, default_value_t = 32)]
-    max_mailbox_mib: usize,
-    /// Space every mailbox keeps even when others fill the relay, in KiB.
-    /// Half of --max-total-mib is reserved for these, which sets how many
-    /// mailboxes the relay accepts.
-    #[arg(long, default_value_t = 32)]
-    mailbox_floor_kib: usize,
+    #[command(flatten)]
+    run: RunArgs,
 }
 
-/// Store limits from the command line: half the memory goes to mailbox floors.
-fn limits(args: &Args) -> anyhow::Result<Limits> {
-    let total = args.max_total_mib * 1024 * 1024;
-    let floor = args.mailbox_floor_kib * 1024;
-    if floor == 0 || total == 0 {
-        bail!("--max-total-mib and --mailbox-floor-kib must be above 0");
-    }
-    let max_mailboxes = (total / 2 / floor).min(100_000);
-    if max_mailboxes == 0 {
-        bail!("--mailbox-floor-kib is too large for --max-total-mib");
-    }
-    Ok(Limits {
-        ttl: Duration::from_secs(args.ttl_secs),
-        max_total_bytes: total,
-        max_mailbox_bytes: args.max_mailbox_mib * 1024 * 1024,
-        floor,
-        max_mailboxes,
-        ..Limits::default()
-    })
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Set up a relay: onion key, config file and (as root) a systemd service.
+    Init(setup::InitArgs),
+    /// Run the relay.
+    Run(RunArgs),
+    /// Show the state of the running relay.
+    Status {
+        /// Config file (to find the state directory).
+        #[arg(long, short = 'c', env = "SEALTOR_RELAY_CONFIG")]
+        config: Option<PathBuf>,
+        /// State directory of the relay (overrides the config file).
+        #[arg(long, env = "SEALTOR_RELAY_STATE_DIR")]
+        state_dir: Option<PathBuf>,
+    },
+    /// Print a new onion identity key (hex) on stdout and its address on stderr.
+    Keygen,
 }
 
 fn parse_key(hex_key: &str) -> anyhow::Result<Zeroizing<ServiceKey>> {
@@ -96,28 +72,62 @@ fn parse_key(hex_key: &str) -> anyhow::Result<Zeroizing<ServiceKey>> {
     Ok(Zeroizing::new(key))
 }
 
-fn load_key(args: &Args) -> anyhow::Result<Zeroizing<ServiceKey>> {
-    if let Some(path) = &args.hs_key_file {
-        let text =
-            Zeroizing::new(std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?);
-        return parse_key(&text);
+pub(crate) fn read_key_file(path: &Path) -> anyhow::Result<Zeroizing<ServiceKey>> {
+    let text =
+        Zeroizing::new(std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?);
+    parse_key(&text)
+}
+
+fn load_key(s: &Settings) -> anyhow::Result<Zeroizing<ServiceKey>> {
+    if let Some(path) = &s.hs_key_file {
+        return read_key_file(path);
     }
-    if let Some(k) = &args.hs_key {
+    if let Some(k) = &s.hs_key {
         return parse_key(k);
     }
-    bail!("tor transport needs a fixed identity: pass --hs-key-file (generate one with --keygen)")
+    bail!("tor transport needs a fixed identity: run `sealtor-relay init`, or pass --hs-key-file")
 }
 
 #[cfg(feature = "tor")]
-async fn tor_transport(args: &Args) -> anyhow::Result<Arc<dyn Transport>> {
+pub(crate) fn new_key() -> anyhow::Result<Zeroizing<ServiceKey>> {
+    use rand_core::RngCore;
+    let mut key = Zeroizing::new([0u8; 32]);
+    rand_core::OsRng.fill_bytes(key.as_mut());
+    Ok(key)
+}
+
+#[cfg(feature = "tor")]
+pub(crate) fn onion_address(key: &ServiceKey) -> anyhow::Result<String> {
+    Ok(sealtor_transport::arti::onion_hostname(key))
+}
+
+#[cfg(not(feature = "tor"))]
+pub(crate) fn new_key() -> anyhow::Result<Zeroizing<ServiceKey>> {
+    bail!("built without Tor support")
+}
+
+#[cfg(not(feature = "tor"))]
+pub(crate) fn onion_address(_key: &ServiceKey) -> anyhow::Result<String> {
+    bail!("built without Tor support")
+}
+
+fn keygen() -> anyhow::Result<()> {
+    let key = new_key()?;
+    println!("{}", hex::encode(key.as_ref()));
+    eprintln!("{}:{ONION_PORT}", onion_address(&key)?);
+    Ok(())
+}
+
+#[cfg(feature = "tor")]
+async fn tor_transport(s: &Settings) -> anyhow::Result<Arc<dyn Transport>> {
     use sealtor_transport::arti::{ArtiConfig, ArtiTransport};
     let t = ArtiTransport::bootstrap(
         ArtiConfig {
-            state_dir: args.state_dir.join("state"),
-            cache_dir: args.state_dir.join("cache"),
+            state_dir: s.state_dir.join("state"),
+            cache_dir: s.state_dir.join("cache"),
             nickname: "sealtor-relay".into(),
             port: ONION_PORT,
-            extra_config: args.arti_config.clone(),
+            extra_config: s.arti_config.clone(),
         },
         |pct, what| tracing::info!("tor {pct}%: {what}"),
     )
@@ -127,63 +137,86 @@ async fn tor_transport(args: &Args) -> anyhow::Result<Arc<dyn Transport>> {
 }
 
 #[cfg(not(feature = "tor"))]
-async fn tor_transport(_args: &Args) -> anyhow::Result<Arc<dyn Transport>> {
+async fn tor_transport(_s: &Settings) -> anyhow::Result<Arc<dyn Transport>> {
     bail!("built without Tor support; use --transport tcp")
 }
 
-#[cfg(feature = "tor")]
-fn keygen() -> anyhow::Result<()> {
-    use rand_core::RngCore;
-    let mut key = Zeroizing::new([0u8; 32]);
-    rand_core::OsRng.fill_bytes(key.as_mut());
-    println!("{}", hex::encode(key.as_ref()));
-    eprintln!("{}:{ONION_PORT}", sealtor_transport::arti::onion_hostname(&key));
-    Ok(())
-}
-
-#[cfg(not(feature = "tor"))]
-fn keygen() -> anyhow::Result<()> {
-    bail!("built without Tor support")
-}
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
-    if args.keygen {
-        return keygen();
-    }
-
+async fn run(args: RunArgs) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_ansi(std::io::stdout().is_terminal())
         .init();
     for step in sealtor_platform::harden_process() {
         tracing::warn!("hardening step failed: {step}");
     }
 
-    let limits = limits(&args)?;
+    let s = Settings::resolve(&args)?;
+    if let Some(f) = &s.config_file {
+        tracing::info!("config {}", f.display());
+    }
+    let limits = s.limits()?;
     tracing::info!(
         max_mailboxes = limits.max_mailboxes,
-        floor_kib = args.mailbox_floor_kib,
-        max_mailbox_mib = args.max_mailbox_mib,
-        max_total_mib = args.max_total_mib,
+        floor_kib = s.mailbox_floor_kib,
+        max_mailbox_mib = s.max_mailbox_mib,
+        max_total_mib = s.max_total_mib,
         "relay limits"
     );
+    if on_ram_fs(&s.state_dir) == Some(false) {
+        tracing::warn!(
+            "state dir {} is not on a RAM-backed filesystem (tmpfs): Tor state reaches the disk",
+            s.state_dir.display()
+        );
+    }
     let store = new_store(limits);
     tokio::spawn(housekeeping(store.clone(), Duration::from_secs(60)));
 
-    let (transport, key): (Arc<dyn Transport>, Zeroizing<ServiceKey>) = match args.transport {
+    let (transport, key): (Arc<dyn Transport>, Zeroizing<ServiceKey>) = match s.transport {
         TransportKind::Tcp => (
-            Arc::new(TcpTransport::new(args.listen.clone(), None)),
+            Arc::new(TcpTransport::new(s.listen.clone(), None)),
             Zeroizing::new([0; 32]),
         ),
         TransportKind::Tor => {
-            let key = load_key(&args)?;
-            (tor_transport(&args).await?, key)
+            let key = load_key(&s)?;
+            (tor_transport(&s).await?, key)
         }
     };
     let listener = transport.listen(&key).await?;
     drop(key);
-    tracing::info!("relay listening on {}", listener.public_address());
+    let address = listener.public_address().to_string();
+    tracing::info!("relay listening on {address}");
+    std::fs::create_dir_all(&s.state_dir)?;
+    tokio::spawn(status::writer(store.clone(), s.state_dir.clone(), address));
     serve(listener, store).await?;
     Ok(())
+}
+
+fn show_status(config: Option<PathBuf>, state_dir: Option<PathBuf>) -> anyhow::Result<()> {
+    let s = Settings::resolve(&RunArgs {
+        config,
+        state_dir,
+        ..Default::default()
+    })?;
+    let st = status::read(&s.state_dir)?;
+    let (text, alive) = status::report(&st);
+    print!("{text}");
+    if !alive {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    if cli.keygen {
+        return keygen();
+    }
+    match cli.cmd {
+        None => run(cli.run).await,
+        Some(Cmd::Run(a)) => run(a).await,
+        Some(Cmd::Init(a)) => setup::init(a),
+        Some(Cmd::Status { config, state_dir }) => show_status(config, state_dir),
+        Some(Cmd::Keygen) => keygen(),
+    }
 }

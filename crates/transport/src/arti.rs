@@ -111,6 +111,14 @@ impl ArtiTransport {
     fn client_config(cfg: &ArtiConfig) -> io::Result<TorClientConfig> {
         private_dir(&cfg.state_dir)?;
         private_dir(&cfg.cache_dir)?;
+        // Onion-service state from earlier runs (introduction points and
+        // their replay logs) refers to keys that lived only in the previous
+        // process's ephemeral keystore. Arti would log a "bug: missing
+        // previous key" error for each one and make new ones anyway.
+        match std::fs::remove_dir_all(cfg.state_dir.join("hss")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         let mut b = match &cfg.extra_config {
             Some(path) => {
                 let text = std::fs::read_to_string(path)?;

@@ -31,3 +31,11 @@ anyhow.workspace = true
 hex.workspace = true
 zeroize.workspace = true
 rand_core.workspace = true
+serde.workspace = true
+toml = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

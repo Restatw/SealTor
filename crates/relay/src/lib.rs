@@ -22,13 +22,27 @@ use sealtor_proto::limit::TokenBucket;
 use sealtor_proto::{Frame, MAX_FETCH_BYTES, MAX_FETCH_ITEMS, mailbox_id_for, read_frame, write_frame};
 use sealtor_transport::{BoxStream, Listener};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use store::{MailboxStore, PutError};
 use tokio::sync::Mutex;
 
-pub use store::Limits;
+pub use store::{Counters, Limits, Snapshot};
 
 pub type Shared = Arc<Mutex<MailboxStore>>;
+
+/// Connections being served, and connections dropped at the limit.
+static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+static DROPPED_CONNS: AtomicU64 = AtomicU64::new(0);
+
+/// (connections being served, connections dropped since start, limit).
+pub fn connections() -> (usize, u64, usize) {
+    (
+        ACTIVE_CONNS.load(Ordering::Relaxed),
+        DROPPED_CONNS.load(Ordering::Relaxed),
+        MAX_CONNS,
+    )
+}
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Connections served at once; more are dropped right away.
@@ -48,14 +62,17 @@ pub async fn serve(listener: Box<dyn Listener>, store: Shared) -> std::io::Resul
         let stream = listener.accept().await?;
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             tracing::warn!("connection limit reached; dropping a connection");
+            DROPPED_CONNS.fetch_add(1, Ordering::Relaxed);
             continue;
         };
         let store = store.clone();
+        ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
             let _slot = slot;
             if let Err(e) = serve_conn(stream, store).await {
                 tracing::debug!("connection ended: {e}");
             }
+            ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
         });
     }
 }

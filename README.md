@@ -125,12 +125,18 @@ WantedBy=default.target
 ### Run a relay
 
 ```sh
-sealtor-relay --keygen                     # prints a new onion key (hex) and its address; keep the key secret
-sealtor-relay --hs-key-file <key file>     # mailboxes live in memory only; nothing is written to disk
+sudo sealtor-relay init        # onion key, /etc/sealtor-relay/relay.toml, and a hardened systemd service
+sudo sealtor-relay status      # address, mailboxes, memory use, refusals
+journalctl -u sealtor-relay -f
 ```
 
-Keep `--state-dir` on a RAM-backed filesystem (tmpfs) in production.
-Memory: `--max-total-mib` (default 256) — half is reserved so that every mailbox can always hold `--mailbox-floor-kib` (default 32), which also sets how many mailboxes the relay accepts; one mailbox holds at most `--max-mailbox-mib` (default 32).
+`init` asks two questions (directory, memory) and prints the relay address to give your users; `-y` accepts the defaults.
+As root on a systemd machine it installs `sealtor-relay.service`: the key is passed as a credential, state lives in `/run/sealtor-relay` (tmpfs), the service runs as a throw-away user without swap or core dumps.
+Without root it only writes the key and config to `~/.config/sealtor-relay`; start the relay with `sealtor-relay run`.
+
+Mailboxes live in memory only; nothing is written to disk. Settings are in `relay.toml` (the command line wins, see `sealtor-relay run --help`):
+`max_total_mib` (default 256) — half is reserved so that every mailbox can always hold `mailbox_floor_kib` (default 32), which also sets how many mailboxes the relay accepts; one mailbox holds at most `max_mailbox_mib` (default 32).
+Without a subcommand the relay runs with the given options, as before (used by the Docker image).
 
 ## How it works
 

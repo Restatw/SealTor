@@ -124,12 +124,18 @@ WantedBy=default.target
 ### 架設 relay
 
 ```sh
-sealtor-relay --keygen                     # 印出新的 onion 金鑰（hex）與位址；金鑰請保密
-sealtor-relay --hs-key-file <金鑰檔>       # 信箱只存在記憶體，不寫入硬碟
+sudo sealtor-relay init        # onion 金鑰、/etc/sealtor-relay/relay.toml，以及強化過的 systemd 服務
+sudo sealtor-relay status      # 位址、信箱數、記憶體用量、拒絕次數
+journalctl -u sealtor-relay -f
 ```
 
-正式環境請把 `--state-dir` 放在記憶體檔案系統（tmpfs）上。
-記憶體：`--max-total-mib`（預設 256），其中一半保留給每個信箱一定有的保底空間 `--mailbox-floor-kib`（預設 32），這也決定 relay 最多接受幾個信箱；單一信箱最多 `--max-mailbox-mib`（預設 32）。
+`init` 只問兩個問題（目錄、記憶體），最後印出要給使用者的 relay 位址；加 `-y` 全部用預設值。
+在有 systemd 的機器上以 root 執行時，會安裝 `sealtor-relay.service`：金鑰以 credential 傳入，狀態放在 `/run/sealtor-relay`（tmpfs），服務以臨時使用者執行，不用 swap、不產生 core dump。
+不是 root 時只把金鑰和設定寫到 `~/.config/sealtor-relay`，再用 `sealtor-relay run` 啟動。
+
+信箱只存在記憶體，不寫入硬碟。設定在 `relay.toml`（命令列優先，見 `sealtor-relay run --help`）：
+`max_total_mib`（預設 256），其中一半保留給每個信箱一定有的保底空間 `mailbox_floor_kib`（預設 32），這也決定 relay 最多接受幾個信箱；單一信箱最多 `max_mailbox_mib`（預設 32）。
+不加子命令時照舊依參數執行（Docker 映像檔用的就是這種方式）。
 
 ## 運作方式
 

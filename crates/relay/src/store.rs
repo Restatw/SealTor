@@ -49,7 +49,7 @@ pub struct Limits {
 
 impl Limits {
     /// Bytes not reserved for floors.
-    fn shared_budget(&self) -> usize {
+    pub fn shared_budget(&self) -> usize {
         self.max_total_bytes
             .saturating_sub(self.max_mailboxes.saturating_mul(self.floor))
     }
@@ -75,6 +75,29 @@ impl Default for Limits {
             put_per_sec: 2.0,
         }
     }
+}
+
+/// What happened since start (no identifiers).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Counters {
+    pub deposits: u64,
+    pub fetches: u64,
+    pub too_large: u64,
+    pub mailbox_full: u64,
+    pub relay_full: u64,
+    pub unknown_mailbox: u64,
+    pub rate_limited: u64,
+    /// Fetches refused because no mailbox slot was left.
+    pub new_mailbox_refused: u64,
+}
+
+/// Current use of the store.
+#[derive(Debug, Clone, Copy)]
+pub struct Snapshot {
+    pub mailboxes: usize,
+    pub bytes: usize,
+    pub shared_bytes: usize,
+    pub counters: Counters,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -107,6 +130,7 @@ pub struct MailboxStore {
     total_bytes: usize,
     /// Bytes beyond the mailboxes' floors, see [`Limits::shared_budget`].
     shared_bytes: usize,
+    counters: Counters,
     /// Global, never reused (even when a mailbox is emptied and recreated),
     /// so a stale ack can never delete newer items.
     next_seq: u64,
@@ -119,12 +143,22 @@ impl MailboxStore {
             boxes: HashMap::new(),
             total_bytes: 0,
             shared_bytes: 0,
+            counters: Counters::default(),
             next_seq: 1,
         }
     }
 
     /// Registers `id` for its owner, or renews the lease. `false` if the relay is full.
     pub fn register(&mut self, id: MailboxId, now: Instant) -> bool {
+        self.counters.fetches += 1;
+        let ok = self.register_inner(id, now);
+        if !ok {
+            self.counters.new_mailbox_refused += 1;
+        }
+        ok
+    }
+
+    fn register_inner(&mut self, id: MailboxId, now: Instant) -> bool {
         let lease_until = now + self.limits.lease;
         if let Some(mb) = self.boxes.get_mut(&id) {
             mb.lease_until = lease_until;
@@ -149,6 +183,20 @@ impl MailboxStore {
     }
 
     pub fn put(&mut self, id: MailboxId, blob: Vec<u8>, now: Instant) -> Result<u64, PutError> {
+        let r = self.put_inner(id, blob, now);
+        let c = &mut self.counters;
+        *match &r {
+            Ok(_) => &mut c.deposits,
+            Err(PutError::BlobTooLarge) => &mut c.too_large,
+            Err(PutError::MailboxFull) => &mut c.mailbox_full,
+            Err(PutError::RelayFull) => &mut c.relay_full,
+            Err(PutError::UnknownMailbox) => &mut c.unknown_mailbox,
+            Err(PutError::RateLimited) => &mut c.rate_limited,
+        } += 1;
+        r
+    }
+
+    fn put_inner(&mut self, id: MailboxId, blob: Vec<u8>, now: Instant) -> Result<u64, PutError> {
         if blob.len() > self.limits.max_blob {
             return Err(PutError::BlobTooLarge);
         }
@@ -270,6 +318,19 @@ impl MailboxStore {
     pub fn stats(&self) -> (usize, usize) {
         (self.boxes.len(), self.total_bytes)
     }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            mailboxes: self.boxes.len(),
+            bytes: self.total_bytes,
+            shared_bytes: self.shared_bytes,
+            counters: self.counters,
+        }
+    }
+
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
 }
 
 #[cfg(test)]
@@ -350,6 +411,9 @@ mod tests {
         s.expire(t0 + Duration::from_secs(11));
         s.assert_consistent();
         assert_eq!(s.stats(), (4, 0));
+        let c = s.snapshot().counters;
+        assert_eq!((c.mailbox_full, c.relay_full, c.new_mailbox_refused), (1, 2, 1));
+        assert_eq!((c.deposits, c.fetches), (8, 6));
     }
 
     #[test]
