@@ -1,0 +1,204 @@
+//! The daemon protocol end to end: `serve` on a real local endpoint, and
+//! `RemoteClient` talking to it.
+
+use sealtor_api::wire::{self, ClientFrame, Reply, Request, ServerFrame};
+use sealtor_api::{Api, AppEvent, Local, RemoteClient, ipc};
+use sealtor_core::{Core, CoreConfig, DbSecret, Event, KdfParams, Mode};
+use sealtor_transport::TcpTransport;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+fn open(dir: &Path, name: &str) -> Arc<Local> {
+    Core::init_with_kdf(dir, &DbSecret::passphrase("pw"), name, KdfParams::INSECURE_TEST_ONLY).unwrap();
+    let (core, events) = Core::open(CoreConfig {
+        data_dir: dir.to_path_buf(),
+        secret: DbSecret::passphrase("pw"),
+        transport: Arc::new(TcpTransport::new("127.0.0.1:0", None)),
+        mode: Mode::Full,
+    })
+    .unwrap();
+    Local::new(Arc::new(core), events)
+}
+
+/// Serves `local` for `dir` in the background.
+fn daemon(dir: &Path, local: &Arc<Local>) {
+    let listener = ipc::Listener::bind(dir).unwrap();
+    tokio::spawn(sealtor_api::serve(listener, local.clone()));
+}
+
+async fn wait_for(rx: &mut UnboundedReceiver<AppEvent>, pred: impl Fn(&AppEvent) -> bool) -> AppEvent {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let e = rx.recv().await.expect("event channel closed");
+            if pred(&e) {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for event")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_front_end_through_the_socket() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (alice, bob) = (open(da.path(), "alice-laptop"), open(db.path(), "bob-desktop"));
+    daemon(da.path(), &alice);
+    let (remote, mut rrx) = RemoteClient::connect(da.path()).await.unwrap();
+    assert!(remote.server.starts_with("sealtor "));
+    let mut brx = bob.events();
+
+    alice.core().start().await.unwrap();
+    bob.core().start().await.unwrap();
+    // Events reach the remote client.
+    wait_for(&mut rrx, |e| matches!(e, AppEvent::Core(Event::Listening { .. }))).await;
+    assert!(remote.net_status().await.unwrap().listening.is_some());
+    assert_eq!(remote.info().await.unwrap().device_name, "alice-laptop");
+
+    let stored = remote.add_contact(&bob.invite().await.unwrap(), "bob").await.unwrap();
+    assert_eq!(stored, "bob");
+    wait_for(&mut brx, |e| {
+        matches!(e, AppEvent::Core(Event::ContactAutoAdded { .. }))
+    })
+    .await;
+    assert_eq!(remote.contacts().await.unwrap()[0].name, "bob");
+
+    // Bob → alice arrives as an event on the socket.
+    let from_alice = bob.contacts().await.unwrap()[0].name.clone();
+    bob.send(&from_alice, "hi alice").await.unwrap();
+    let ev = wait_for(&mut rrx, |e| matches!(e, AppEvent::Core(Event::MessageReceived { .. }))).await;
+    let AppEvent::Core(Event::MessageReceived { body, .. }) = ev else {
+        unreachable!()
+    };
+    assert_eq!(body, "hi alice");
+
+    // Alice → bob through the socket, files included (bytes survive base64).
+    remote.send("bob", "hi bob").await.unwrap();
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7) as u8).collect();
+    let f = remote.send_file("bob", "blob.bin", data.clone()).await.unwrap();
+    wait_for(&mut brx, |e| {
+        matches!(e, AppEvent::Core(Event::FileComplete { ok: true, .. }))
+    })
+    .await;
+    assert_eq!(bob.file_data(f.message_id).await.unwrap().data, data);
+    assert_eq!(remote.file_data(f.message_id).await.unwrap().data, data);
+
+    // Errors come back as errors, and the connection stays usable.
+    let err = remote.send("nobody", "x").await.unwrap_err();
+    assert!(err.message.contains("nobody"), "{err}");
+    assert_eq!(remote.relays().await.unwrap(), Vec::<String>::new());
+
+    // Several clients at once.
+    let (second, _) = RemoteClient::connect(da.path()).await.unwrap();
+    assert_eq!(second.contacts().await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_daemon_per_data_dir() {
+    let d = tempfile::tempdir().unwrap();
+    let local = open(d.path(), "x");
+    assert!(ipc::no_daemon(&ipc::connect(d.path()).await.err().unwrap()));
+    daemon(d.path(), &local);
+    let second = ipc::Listener::bind(d.path()).err().unwrap();
+    assert_eq!(second.kind(), std::io::ErrorKind::AddrInUse);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn socket_is_private_and_stale_ones_are_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("sealtor.sock");
+    // A socket file left behind by a crashed daemon.
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let listener = ipc::Listener::bind(d.path()).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    drop(listener);
+    assert!(!path.exists(), "removed on shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_protocol() {
+    let d = tempfile::tempdir().unwrap();
+    let local = open(d.path(), "raw");
+    daemon(d.path(), &local);
+    let conn = ipc::connect(d.path()).await.unwrap();
+    let (r, mut w) = tokio::io::split(conn);
+    let mut r = BufReader::new(r);
+    let mut line = Vec::new();
+
+    assert!(wire::read_line(&mut r, &mut line).await.unwrap());
+    let hello: ServerFrame = serde_json::from_slice(&line).unwrap();
+    assert!(matches!(hello, ServerFrame::Hello { version: 1, .. }));
+
+    // Plain JSON, as any language would write it.
+    w.write_all(b"{\"id\":7,\"req\":\"info\"}\n").await.unwrap();
+    w.write_all(b"{\"id\":8,\"req\":{\"nope\":{}}}\n").await.unwrap();
+    w.write_all(b"not json\n").await.unwrap();
+    let mut replies = Vec::new();
+    while replies.len() < 3 {
+        assert!(wire::read_line(&mut r, &mut line).await.unwrap());
+        if let ServerFrame::Reply(rep) = serde_json::from_slice(&line).unwrap() {
+            replies.push(rep);
+        }
+    }
+    replies.sort_by_key(|r| r.id);
+    assert_eq!(replies[0].id, 0);
+    assert!(replies[0].err.as_deref().unwrap().starts_with("bad request"));
+    assert_eq!(replies[1].id, 7);
+    assert_eq!(replies[1].ok["device_name"], "raw");
+    assert_eq!(replies[2].id, 8);
+    assert!(replies[2].err.is_some());
+}
+
+#[test]
+fn frames_round_trip() {
+    let reqs = [
+        Request::Info,
+        Request::SendFile {
+            contact: "bob".into(),
+            name: "a.txt".into(),
+            data: vec![0, 1, 2, 255],
+        },
+        Request::FetchOnce { timeout_secs: 60 },
+    ];
+    for req in reqs {
+        let line = wire::encode(&ClientFrame {
+            id: 3,
+            req: req.clone(),
+        })
+        .unwrap();
+        assert_eq!(line.last(), Some(&b'\n'));
+        let back: ClientFrame = serde_json::from_slice(&line).unwrap();
+        assert_eq!(back.req, req);
+    }
+    assert_eq!(
+        serde_json::to_string(&Request::Send {
+            contact: "bob".into(),
+            text: "hi".into()
+        })
+        .unwrap(),
+        r#"{"send":{"contact":"bob","text":"hi"}}"#
+    );
+    let ev = ServerFrame::Event(AppEvent::Core(Event::Warning("w".into())));
+    assert_eq!(
+        serde_json::to_string(&ev).unwrap(),
+        r#"{"event":{"core":{"warning":"w"}}}"#
+    );
+    let unit = Reply::new(1, Ok(serde_json::Value::Null));
+    assert_eq!(serde_json::to_string(&unit).unwrap(), r#"{"id":1}"#);
+}
+
+#[tokio::test]
+async fn overlong_lines_are_refused() {
+    let mut big = vec![b'x'; wire::MAX_LINE + 10];
+    big.push(b'\n');
+    let mut r = BufReader::new(&big[..]);
+    let mut line = Vec::new();
+    let e = wire::read_line(&mut r, &mut line).await.unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+}

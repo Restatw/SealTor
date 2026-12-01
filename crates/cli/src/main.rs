@@ -4,7 +4,7 @@
 //! session. Type `/help` inside the session.
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use sealtor_core::{Core, CoreConfig, DbSecret, Event, FileStatus, Mode};
 use sealtor_transport::{LazyTransport, TcpTransport, Transport};
 use std::path::PathBuf;
@@ -42,32 +42,39 @@ enum Cmd {
         keystore: bool,
     },
     /// Start networking and open an interactive session.
-    Run {
-        /// Network transport. `tcp` is plain TCP for local development only.
-        #[arg(long, env = "SEALTOR_TRANSPORT", value_enum, default_value_t = TransportKind::Tor)]
-        transport: TransportKind,
-        /// Bind address for the inbound listener (TCP dev transport).
-        #[arg(long, env = "SEALTOR_LISTEN", default_value = "127.0.0.1:0")]
-        listen: String,
-        /// Address advertised to peers in your invite (e.g. a docker service name).
-        #[arg(long, env = "SEALTOR_ADVERTISE")]
-        advertise: Option<String>,
-        /// Mobile mode: no inbound listener (simulates iOS background constraints).
-        #[arg(long)]
-        mobile: bool,
-        /// Relay to keep a mailbox on (added if missing). Same as `/relay add`.
-        #[arg(long, env = "SEALTOR_RELAY")]
-        relay: Option<String>,
-        /// Extra Arti config (TOML), e.g. a private test network's `arti.toml`.
-        #[arg(long, env = "SEALTOR_ARTI_CONFIG")]
-        arti_config: Option<PathBuf>,
-    },
+    Run(NetArgs),
+    /// Stay online in the background and serve the account to front ends
+    /// (`sealtor-tui` attaches to it) through a local socket only this user
+    /// can open.
+    Daemon(NetArgs),
     /// Change the database passphrase (re-encrypts the database).
     Passwd {
         /// New passphrase. Prompted for if not set.
         #[arg(long, env = "SEALTOR_NEW_PASSPHRASE", hide_env_values = true)]
         new_passphrase: Option<String>,
     },
+}
+
+#[derive(Args, Debug)]
+struct NetArgs {
+    /// Network transport. `tcp` is plain TCP for local development only.
+    #[arg(long, env = "SEALTOR_TRANSPORT", value_enum, default_value_t = TransportKind::Tor)]
+    transport: TransportKind,
+    /// Bind address for the inbound listener (TCP dev transport).
+    #[arg(long, env = "SEALTOR_LISTEN", default_value = "127.0.0.1:0")]
+    listen: String,
+    /// Address advertised to peers in your invite (e.g. a docker service name).
+    #[arg(long, env = "SEALTOR_ADVERTISE")]
+    advertise: Option<String>,
+    /// Mobile mode: no inbound listener (simulates iOS background constraints).
+    #[arg(long)]
+    mobile: bool,
+    /// Relay to keep a mailbox on (added if missing). Same as `/relay add`.
+    #[arg(long, env = "SEALTOR_RELAY")]
+    relay: Option<String>,
+    /// Extra Arti config (TOML), e.g. a private test network's `arti.toml`.
+    #[arg(long, env = "SEALTOR_ARTI_CONFIG")]
+    arti_config: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -157,14 +164,15 @@ async fn main() -> Result<()> {
             println!("Next: write down your recovery phrase (/recovery inside `sealtor run`).");
             Ok(())
         }
-        Cmd::Run {
+        Cmd::Daemon(net) => daemon(&cli, data_dir, net).await,
+        Cmd::Run(NetArgs {
             transport,
             listen,
             advertise,
             mobile,
             relay,
             arti_config,
-        } => {
+        }) => {
             let mode = if *mobile { Mode::Mobile } else { Mode::Full };
             // Unlock first (fast, catches a wrong passphrase), then bring up the network.
             let lazy = Arc::new(LazyTransport::default());
@@ -193,6 +201,92 @@ async fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `sealtor daemon`: unlock, serve the local endpoint, bring the network up,
+/// run until Ctrl-C / SIGTERM.
+async fn daemon(cli: &Cli, data_dir: PathBuf, net: &NetArgs) -> Result<()> {
+    use sealtor_api::{AppEvent, Local, ipc};
+    if !Core::is_initialized(&data_dir) {
+        bail!("no account in {}; run `sealtor init` first", data_dir.display());
+    }
+    // Before asking for the passphrase: is one already running?
+    if ipc::connect(&data_dir).await.is_ok() {
+        bail!("a daemon is already running for {}", data_dir.display());
+    }
+    let mode = if net.mobile { Mode::Mobile } else { Mode::Full };
+    let lazy = Arc::new(LazyTransport::default());
+    let (core, events) = open(cli, data_dir.clone(), lazy.clone(), mode)?;
+    let local = Local::new(Arc::new(core), events);
+    let listener = ipc::Listener::bind(&data_dir).context("cannot open the local endpoint")?;
+    eprintln!(
+        "* daemon for device \"{}\" listening on {}",
+        local.core().device_name(),
+        ipc::endpoint(&data_dir)
+    );
+    if net.transport == TransportKind::Tcp {
+        eprintln!("! TCP transport: NOT anonymous, development only");
+    }
+
+    // A short log of the network state; never names or message contents.
+    let mut log = local.subscribe();
+    tokio::spawn(async move {
+        let mut last_pct = None;
+        while let Ok(ev) = log.recv().await {
+            match ev {
+                AppEvent::TorProgress { pct, what } if last_pct != Some(pct) => {
+                    last_pct = Some(pct);
+                    eprintln!("* tor {pct:>3}%: {what}");
+                }
+                AppEvent::TorReady => eprintln!("* Tor ready; publishing onion service (reachable after ~30-60 s)"),
+                AppEvent::MailboxCreated { relay } => eprintln!("* created mailbox on relay {relay}"),
+                AppEvent::Started => eprintln!("* network started ({mode:?} mode)"),
+                AppEvent::NetFailed(e) => eprintln!("! network failed to start: {e}"),
+                AppEvent::Core(Event::Listening { address }) => eprintln!("* listening on {address}"),
+                AppEvent::Core(Event::RelayStatus { relay, reachable }) => eprintln!(
+                    "* relay {relay} {}",
+                    if reachable { "reachable" } else { "UNREACHABLE" }
+                ),
+                AppEvent::Core(Event::Warning(w)) => eprintln!("! {w}"),
+                _ => {}
+            }
+        }
+    });
+    {
+        let (local, lazy) = (local.clone(), lazy.clone());
+        let cfg = sealtor_app::NetConfig {
+            data_dir,
+            tor: net.transport == TransportKind::Tor,
+            listen: net.listen.clone(),
+            advertise: net.advertise.clone(),
+            relay: net.relay.clone(),
+            arti_config: net.arti_config.clone(),
+        };
+        // A failure is reported as an event; the daemon keeps serving.
+        tokio::spawn(async move { sealtor_app::start_network(&local, &lazy, cfg).await });
+    }
+
+    tokio::select! {
+        r = sealtor_api::serve(listener, local.clone()) => r.context("local endpoint failed")?,
+        _ = shutdown_signal() => eprintln!("* shutting down"),
+    }
+    local.core().pause().await?;
+    Ok(())
+}
+
+/// Ctrl-C, or SIGTERM (systemd, docker stop).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("cannot watch SIGTERM");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 const HELP: &str = "\

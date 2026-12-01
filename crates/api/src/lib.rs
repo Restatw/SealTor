@@ -2,15 +2,21 @@
 //! events it gets back.
 //!
 //! [`Api`] is implemented twice: by [`Local`], which owns a
-//! [`sealtor_core::Core`] in this process, and (on desktop) by a client of
-//! `sealtor daemon`'s local socket. A front end written against [`Api`] works
-//! the same either way.
+//! [`sealtor_core::Core`] in this process, and by [`RemoteClient`], which
+//! talks to `sealtor daemon` through its local endpoint ([`ipc`], protocol in
+//! [`wire`]). A front end written against [`Api`] works the same either way.
 
+pub mod ipc;
 mod local;
+mod remote;
+mod server;
 mod types;
+pub mod wire;
 
 pub use local::Local;
+pub use remote::RemoteClient;
 pub use sealtor_core::{FileInfo, FileStatus, MessageKind, MessageState, Mode, OwnDevice};
+pub use server::serve;
 pub use types::{AppEvent, ContactDeviceInfo, ContactInfo, FileData, Info, MessageInfo, NetStatus, TorState};
 
 use async_trait::async_trait;
