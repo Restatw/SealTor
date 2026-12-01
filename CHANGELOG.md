@@ -7,6 +7,10 @@ break compatibility).
 
 ## [Unreleased]
 
+### Changed
+
+- Releases contain only the desktop binaries (Linux, Windows, macOS). The Android / iOS libraries are still built in CI as a compile check, but are no longer published: they have no bindings yet, and the mobile apps will ship through the app stores.
+
 ## [0.1.0] - 2026-12-01
 
 First public release. Not yet audited — do not use for sensitive communication.

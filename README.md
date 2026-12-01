@@ -25,7 +25,7 @@
 - **Multi-device** — link devices with a short-lived code; the account key signs a versioned device list; messages and contacts sync across devices; lost devices can be revoked.
 - **Recovery** — a 24-word recovery phrase restores the account on any device.
 - **Encrypted storage** — SQLCipher with Argon2id, or a random key in the OS key store (Keychain, Credential Manager, Secret Service).
-- **Five platforms** — Linux, Windows and macOS binaries; an Android / iOS library for future app shells.
+- **Cross-platform** — Linux, Windows and macOS binaries; the core also compiles for Android and iOS (mobile apps are planned and will ship through the app stores, not in releases here).
 - **Verifiable** — reproducible Linux builds, fuzzing, a private-Tor-network end-to-end test, and a [threat model](docs/THREAT_MODEL.md) with per-rule tests.
 
 ## Quick start
@@ -183,8 +183,8 @@ The first Tor bootstrap takes 30–60 s; a new onion service needs another 30–
 | Linux x86_64 | `sealtor`, `sealtor-tui`, `sealtor-relay` | `cargo build --release` or Docker |
 | Windows x86_64 | `.exe` of the above | CI (MSVC); locally `docker compose --profile cross run --rm cross docker/cross/build.sh windows` (MinGW) |
 | macOS | same as Linux | CI (macOS runner) |
-| Android | `libsealtor_ffi.so` (arm64-v8a, x86_64) | CI; locally `docker compose --profile cross run --rm cross docker/cross/build.sh android` |
-| iOS | `libsealtor_ffi.a` (device, simulator) | CI (macOS runner) |
+| Android (compile check only, not released) | `libsealtor_ffi.so` (arm64-v8a, x86_64) | CI; locally `docker compose --profile cross run --rm cross docker/cross/build.sh android` |
+| iOS (compile check only, not released) | `libsealtor_ffi.a` (device, simulator) | CI (macOS runner) |
 
 ### Continuous integration
 

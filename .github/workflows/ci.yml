@@ -213,7 +213,10 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # Tag v*: package each platform's build and publish a GitHub Release.
+  # Tag v*: package each desktop platform's build and publish a GitHub Release.
+  # The Android / iOS libraries are built only as a compile check: they have no
+  # bindings yet, and the mobile apps will be built and shipped from their own
+  # projects through the app stores.
   # Release files do not count against the artifact storage quota.
   release:
     name: release
@@ -232,6 +235,7 @@ jobs:
           for d in sealtor-*/; do
             n=${d%/}
             case "$n" in
+              *android*|*ios*) continue ;;
               *windows*) (cd "$n" && zip -qr "../dist/$n.zip" .) ;;
               *) tar -czf "dist/$n.tar.gz" -C "$n" . ;;
             esac

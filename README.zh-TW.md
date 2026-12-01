@@ -25,7 +25,7 @@
 - **多裝置**：用短效連結碼加入新裝置；帳號金鑰簽署有版本的裝置清單；訊息與聯絡人在裝置間同步；遺失的裝置可以撤銷。
 - **救援**：24 個字的救援詞可在任何裝置上還原帳號。
 - **加密儲存**：SQLCipher + Argon2id，或把隨機金鑰存進作業系統金鑰庫（Keychain、認證管理員、Secret Service）。
-- **五個平台**：Linux、Windows、macOS 執行檔；Android / iOS 函式庫供之後的 App 使用。
+- **跨平台**：Linux、Windows、macOS 執行檔；核心也能編譯到 Android 與 iOS（行動 App 規劃中，之後會經由 App Store / Google Play 發佈，不放在這裡的 Releases）。
 - **可驗證**：Linux 可重現建置、fuzzing、私有 Tor 網路端對端測試，以及每條規則都有測試對應的[威脅模型](docs/zh-TW/THREAT_MODEL.md)。
 
 ## 快速開始
@@ -182,8 +182,8 @@ docker compose -f docker-compose.yml -f docker-compose.tor.yml up -d --build rel
 | Linux x86_64 | `sealtor`、`sealtor-tui`、`sealtor-relay` | `cargo build --release` 或 Docker |
 | Windows x86_64 | 以上的 `.exe` | CI（MSVC）；本機 `docker compose --profile cross run --rm cross docker/cross/build.sh windows`（MinGW） |
 | macOS | 同 Linux | CI（macOS runner） |
-| Android | `libsealtor_ffi.so`（arm64-v8a、x86_64） | CI；本機 `docker compose --profile cross run --rm cross docker/cross/build.sh android` |
-| iOS | `libsealtor_ffi.a`（實機、模擬器） | CI（macOS runner） |
+| Android（僅編譯檢查，不發佈） | `libsealtor_ffi.so`（arm64-v8a、x86_64） | CI；本機 `docker compose --profile cross run --rm cross docker/cross/build.sh android` |
+| iOS（僅編譯檢查，不發佈） | `libsealtor_ffi.a`（實機、模擬器） | CI（macOS runner） |
 
 ### 持續整合
 
