@@ -549,6 +549,47 @@ impl Store {
         Ok(())
     }
 
+    /// Fast path settings that differ from the defaults: `(name, on)`.
+    pub fn fast_settings(&self) -> Result<Vec<(String, bool)>> {
+        let mut q = self.conn.prepare("SELECT name, value FROM fast_settings")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn set_fast_setting(&self, name: &str, on: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO fast_settings (name, value) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            params![name, on as i64],
+        )?;
+        Ok(())
+    }
+
+    /// A contact's fast path overrides: `(option, on)`; missing = inherit.
+    pub fn contact_fast(&self, account_id: &Id16) -> Result<Vec<(String, bool)>> {
+        let mut q = self
+            .conn
+            .prepare("SELECT name, value FROM fast_contact WHERE account_id = ?1")?;
+        let rows = q.query_map([&account_id[..]], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Sets (`Some`) or clears (`None`, back to inherit) one override.
+    pub fn set_contact_fast(&self, account_id: &Id16, name: &str, on: Option<bool>) -> Result<()> {
+        match on {
+            Some(on) => self.conn.execute(
+                "INSERT INTO fast_contact (account_id, name, value) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(account_id, name) DO UPDATE SET value = excluded.value",
+                params![&account_id[..], name, on as i64],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM fast_contact WHERE account_id = ?1 AND name = ?2",
+                params![&account_id[..], name],
+            )?,
+        };
+        Ok(())
+    }
+
     /// Registers a one-time invite token. Also forgets expired ones.
     pub fn add_invite_token(&self, token: &[u8; 16], now_ms: u64, expires_at_ms: u64) -> Result<()> {
         self.conn

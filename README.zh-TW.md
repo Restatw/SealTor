@@ -121,6 +121,20 @@ WantedBy=default.target
 
 `systemctl --user enable --now sealtor`；記錄（只有網路狀態，不含名字或訊息）用 `journalctl --user -u sealtor` 查看。
 
+### 快速通道（選用，隱私較低）
+
+同一個網路裡的聯絡人之間，可以用部分隱私換取速度：建立 QUIC 直連，協商過程端對端加密並透過 Tor 進行。
+之後訊息和檔案會優先走這條路，失敗時自動改回 Tor。
+這個功能預設關閉，需要雙方都允許，而且對方會看到你的位址。
+
+```sh
+/fast on                 # 總開關（各選項另外設定：/fast lan on|off）
+/fast connect bob        # 向 bob 提出；開啟後標題列會出現 ⚡
+/fast bob lan off        # 針對單一聯絡人，只能在全域設定的範圍內調整
+```
+
+目前只有 `lan` 路徑，打洞和 relay 轉送還在規劃中。詳見 [docs/zh-TW/FAST_PATH.md](docs/zh-TW/FAST_PATH.md)。
+
 ### 架設 relay
 
 ```sh

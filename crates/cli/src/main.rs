@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use sealtor_core::{Core, CoreConfig, DbSecret, Event, FileStatus, Mode};
+use sealtor_core::{Core, CoreConfig, DbSecret, Event, FastState, FileStatus, Mode};
 use sealtor_transport::{LazyTransport, TcpTransport, Transport};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -311,6 +311,10 @@ commands:
   /recovery                 (primary device) show the 24-word recovery phrase
   /recover <24 words>       (linked device) become the primary, if the primary is lost
   /fetch                    check relay mailboxes now
+  /fast [on|off]            fast path (direct QUIC, your IP visible to the contact): settings / master switch
+  /fast <option> on|off     options: lan (more planned: upnp direct relayed public_stun)
+  /fast connect <name>      offer a fast path to a contact (both must allow it)
+  /fast <name> [<opt> on|off|inherit]  per-contact setting, within the global ones
   /pause  /resume           stop / restart networking (lifecycle test)
   /help                     this text
   /quit                     exit";
@@ -427,6 +431,18 @@ fn print_event(ev: Event) {
             }
         }
         Event::Warning(w) => println!("! {w}"),
+        Event::FastPath { contact, state } => {
+            let c = clean(&contact);
+            match state {
+                FastState::Open { path, remote } => println!(
+                    "* fast path to {c} open: {} to {remote} ({c} sees your address too)",
+                    path.name()
+                ),
+                FastState::Closed => println!("* fast path to {c} closed; messages go over Tor again"),
+                FastState::Declined => println!("* {c} does not allow a fast path with you"),
+                FastState::Failed(e) => println!("! fast path to {c} failed: {e}"),
+            }
+        }
     }
 }
 
@@ -673,6 +689,41 @@ async fn handle(core: &Core, line: &str) -> Result<bool> {
                     }
                 }
                 _ => println!("usage: /relay [add|rm <addr>]"),
+            }
+        }
+        "/fast" => {
+            use sealtor_app::FastCmd;
+            let usage = "usage: /fast [on|off] | /fast <option> on|off | /fast connect <name> | /fast <name> [<option> on|off|inherit]";
+            match sealtor_app::parse_fast(rest).context(usage)? {
+                FastCmd::Show => {
+                    let g = core.fast_settings().await?;
+                    println!("fast path: {}", if g.enabled { "on" } else { "off" });
+                    for (o, on) in &g.options {
+                        let planned = if o.implemented() { "" } else { "  (planned)" };
+                        println!("  {:<12} {}{planned}", o.name(), if *on { "on" } else { "off" });
+                    }
+                    for s in core.fast_sessions().await? {
+                        println!(
+                            "* open: {} ({}) {} {}",
+                            clean(&s.contact),
+                            s.device,
+                            s.path.name(),
+                            s.remote
+                        );
+                    }
+                }
+                FastCmd::Master(on) => core.set_fast(None, on).await?,
+                FastCmd::Option(o, on) => core.set_fast(Some(o), on).await?,
+                FastCmd::Connect(name) => {
+                    core.fast_connect(&name).await?;
+                    println!("* fast path offered to {name}; waiting for the answer (over Tor)");
+                }
+                FastCmd::Contact(name) => {
+                    for (o, v) in core.contact_fast(&name).await? {
+                        println!("  {:<12} {v:?}", o.name());
+                    }
+                }
+                FastCmd::ContactSet(name, o, v) => core.set_contact_fast(&name, o, v).await?,
             }
         }
         "/fetch" => {

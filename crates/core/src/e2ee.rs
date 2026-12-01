@@ -581,6 +581,9 @@ fn accept(
             refuse!("invalid device list")
         }
         Content::Link(_) => refuse!("unexpected link message"),
+        Content::FastOffer(_) | Content::FastAnswer(_) if is_self => refuse!("fast path between own devices"),
+        Content::FastOffer(o) if !crate::fast::valid_offer(o) => refuse!("invalid fast path offer"),
+        Content::FastAnswer(a) if !crate::fast::valid_answer(a) => refuse!("invalid fast path answer"),
         _ => {}
     }
 
@@ -633,6 +636,17 @@ fn accept(
             s.set_file_meta(&account, &f.file_id, &files::meta_of(f), now)?;
         }
         Content::FileChunk { file_id, index, data } => s.put_file_chunk(&account, file_id, *index, data, now)?,
+        // Worked on outside this transaction; a lost job only means no fast path.
+        Content::FastOffer(offer) => inner.fast.job(crate::fast::Job::Offer {
+            account,
+            device: sender,
+            offer: offer.clone(),
+        }),
+        Content::FastAnswer(answer) => inner.fast.job(crate::fast::Job::Answer {
+            account,
+            device: sender,
+            answer: answer.clone(),
+        }),
         Content::Text(_) | Content::SentText { .. } | Content::Link(_) => {}
     }
     s.save_olm_session(&sender, &d.session.session_id(), &d.session.to_pickle()?, now)?;

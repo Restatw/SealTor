@@ -8,6 +8,7 @@
 
 #[cfg(feature = "tor")]
 pub mod arti;
+pub mod quic;
 
 use async_trait::async_trait;
 use std::io;

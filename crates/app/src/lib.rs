@@ -100,6 +100,51 @@ pub async fn start_network(local: &Arc<Local>, lazy: &LazyTransport, cfg: NetCon
     res
 }
 
+/// A `/fast …` command, as typed in the CLI or the TUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FastCmd {
+    /// `/fast`: settings and open sessions.
+    Show,
+    /// `/fast on|off`: the master switch.
+    Master(bool),
+    /// `/fast <option> on|off`: one option, globally.
+    Option(sealtor_core::FastOption, bool),
+    /// `/fast connect <name>`.
+    Connect(String),
+    /// `/fast <name>`: a contact's settings.
+    Contact(String),
+    /// `/fast <name> <option> on|off|inherit`.
+    ContactSet(String, sealtor_core::FastOption, sealtor_core::FastOverride),
+}
+
+/// Parses the arguments of `/fast`. Option names win over contact names.
+pub fn parse_fast(rest: &str) -> Option<FastCmd> {
+    use sealtor_core::{FastOption, FastOverride};
+    let on_off = |s: &str| match s {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    };
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    Some(match words.as_slice() {
+        [] => FastCmd::Show,
+        [v] if on_off(v).is_some() => FastCmd::Master(on_off(v)?),
+        ["connect", name] => FastCmd::Connect((*name).to_owned()),
+        [o, v] if FastOption::parse(o).is_some() => FastCmd::Option(FastOption::parse(o)?, on_off(v)?),
+        [name] => FastCmd::Contact((*name).to_owned()),
+        [name, o, v] => {
+            let value = match *v {
+                "on" => FastOverride::On,
+                "off" => FastOverride::Off,
+                "inherit" => FastOverride::Inherit,
+                _ => return None,
+            };
+            FastCmd::ContactSet((*name).to_owned(), FastOption::parse(o)?, value)
+        }
+        _ => return None,
+    })
+}
+
 /// `given`, or asks on the terminal (twice if `confirm`).
 pub fn prompt_passphrase(given: Option<&String>, label: &str, confirm: bool) -> Result<String> {
     if let Some(p) = given {
@@ -277,6 +322,26 @@ pub fn fmt_time(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_fast_commands() {
+        use sealtor_core::{FastOption, FastOverride};
+        assert_eq!(parse_fast(""), Some(FastCmd::Show));
+        assert_eq!(parse_fast("on"), Some(FastCmd::Master(true)));
+        assert_eq!(parse_fast("lan off"), Some(FastCmd::Option(FastOption::Lan, false)));
+        assert_eq!(parse_fast("connect bob"), Some(FastCmd::Connect("bob".into())));
+        assert_eq!(parse_fast("bob"), Some(FastCmd::Contact("bob".into())));
+        assert_eq!(
+            parse_fast("bob direct inherit"),
+            Some(FastCmd::ContactSet(
+                "bob".into(),
+                FastOption::Direct,
+                FastOverride::Inherit
+            ))
+        );
+        assert_eq!(parse_fast("lan maybe"), None);
+        assert_eq!(parse_fast("bob nonsense on"), None);
+    }
 
     #[test]
     fn clean_strips_escapes() {

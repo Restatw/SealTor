@@ -232,6 +232,15 @@ pub const COMMANDS: &[Command] = &[
         arg: Arg::None,
     },
     Command {
+        name: "/fast",
+        usage: ["/fast [on|off|connect <名字>]", "/fast [on|off|connect <name>]"],
+        help: [
+            "快速通道：區網 QUIC 直連（對方看得到你的位址）；設定、開關、連線",
+            "fast path: direct LAN QUIC (the contact sees your address); settings, switch, connect",
+        ],
+        arg: Arg::Other,
+    },
+    Command {
         name: "/lang",
         usage: ["/lang <en|zh>", "/lang <en|zh>"],
         help: [
@@ -860,6 +869,7 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                 "switched to a new address and mailboxes; telling contacts, encrypted"
             )));
         }
+        "/fast" => fast(api.as_ref(), rest, &mut lines).await?,
         "/fetch" => {
             let n = api.fetch_once(std::time::Duration::from_secs(60)).await?;
             lines.push(ok(tr!("從 relay 收到 {n} 則新訊息", "{n} new message(s) from relays")));
@@ -873,6 +883,95 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
         out.push(Out::Lines(lines));
     }
     Ok(out)
+}
+
+async fn fast(api: &dyn Api, rest: &str, lines: &mut Vec<Line<'static>>) -> Result<()> {
+    use sealtor_api::FastOverride;
+    use sealtor_app::FastCmd;
+    let on_off = |on: bool| if on { trs!("開", "on") } else { trs!("關", "off") };
+    let cmd = sealtor_app::parse_fast(rest).context(trs!(
+        "用法：/fast [on|off] · /fast <選項> on|off · /fast connect <名字> · /fast <名字> [<選項> on|off|inherit]",
+        "usage: /fast [on|off] · /fast <option> on|off · /fast connect <name> · /fast <name> [<option> on|off|inherit]"
+    ))?;
+    match cmd {
+        FastCmd::Show => {
+            let g = api.fast_settings().await?;
+            lines.push(title(if g.enabled {
+                trs!("快速通道：開（總開關）", "Fast path: on (master switch)")
+            } else {
+                trs!("快速通道：關（總開關）", "Fast path: off (master switch)")
+            }));
+            for (o, on) in &g.options {
+                let mut v = on_off(*on).to_owned();
+                if !o.implemented() {
+                    v.push_str(trs!("（規劃中）", " (planned)"));
+                }
+                lines.push(kv(o.name(), v, 12));
+            }
+            let sessions = api.fast_sessions().await?;
+            if sessions.is_empty() {
+                lines.push(dim(trs!(
+                    "（沒有開啟中的快速通道；/fast connect <名字> 向對方提出）",
+                    "(no open fast paths; offer one with /fast connect <name>)"
+                )));
+            }
+            for s in sessions {
+                let c = clean(&s.contact);
+                lines.push(ok(format!("⚡ {c} ({})  {}  {}", s.device, s.path.name(), s.remote)));
+            }
+            lines.push(dim(trs!(
+                "快速通道會讓對方（和網路上的觀察者）看到你的位址；雙方都允許才會使用",
+                "a fast path shows your address to the contact (and to network observers); used only if both allow it"
+            )));
+        }
+        FastCmd::Master(on) => {
+            api.set_fast(None, on).await?;
+            lines.push(ok(if on {
+                trs!(
+                    "快速通道總開關：開。用 /fast connect <名字> 提出連線",
+                    "fast path master switch: on. Offer a connection with /fast connect <name>"
+                )
+            } else {
+                trs!(
+                    "快速通道總開關：關（開啟中的連線已關閉）",
+                    "fast path master switch: off (open connections were closed)"
+                )
+            }));
+        }
+        FastCmd::Option(o, on) => {
+            api.set_fast(Some(o), on).await?;
+            let (name, v) = (o.name(), on_off(on));
+            lines.push(ok(tr!("{name}：{v}", "{name}: {v}")));
+        }
+        FastCmd::Connect(name) => {
+            api.fast_connect(&name).await?;
+            lines.push(ok(tr!(
+                "已透過 Tor 向 {name} 提出快速通道，等待對方回覆",
+                "offered a fast path to {name} over Tor; waiting for the answer"
+            )));
+        }
+        FastCmd::Contact(name) => {
+            lines.push(title(tr!("{name} 的快速通道設定", "Fast path settings for {name}")));
+            for (o, v) in api.contact_fast(&name).await? {
+                let v = match v {
+                    FastOverride::Inherit => trs!("跟隨全域", "inherit"),
+                    FastOverride::On => trs!("開", "on"),
+                    FastOverride::Off => trs!("關", "off"),
+                };
+                lines.push(kv(o.name(), v, 12));
+            }
+            lines.push(dim(trs!(
+                "個別設定只能在全域已開啟的範圍內選擇",
+                "per-contact settings only choose within what is on globally"
+            )));
+        }
+        FastCmd::ContactSet(name, o, v) => {
+            api.set_contact_fast(&name, o, v).await?;
+            let opt = o.name();
+            lines.push(ok(tr!("已更新 {name} 的 {opt}", "updated {opt} for {name}")));
+        }
+    }
+    Ok(())
 }
 
 /// Sends `text` to `name` and returns the entry to show (status: pending).

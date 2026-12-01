@@ -118,6 +118,11 @@ Content =
   File(FileOffer)                           給聯絡人的檔案（見 §2.4）
   SentFile { peer, file: FileOffer }        只能來自自己帳號的其他裝置
   FileChunk { file_id, index: u32, data }   寄件帳號某個檔案的第 [index × 48 KiB, …) 位元組
+  FastOffer(FastOffer)                      ┐ 快速通道協商（FAST_PATH.md）；只限聯絡人之間，
+  FastAnswer(FastAnswer)                    ┘ 自己的裝置之間不使用
+FastOffer   { session: [u8;16], cert: QUIC 憑證的 SHA-256, candidates: [FastCandidate]（≤ 16）, expires_ms }
+FastAnswer  { session, cert: Option<…>（None = 拒絕）, candidates: [FastCandidate] }
+FastCandidate { path: lan|upnp|direct|relayed, addr: "ip:port"（≤ 64 位元組；`lan` 必須是私有或 loopback IPv4） }
 FileOffer   { file_id: [u8;16], name, size: u64, sha256: [u8;32], chunks: u32 }
 ContactSync { account, name, verified, list: Option<DeviceList>, devices: [DeviceInfo] }
 DeviceInfo  { bundle, routes, intro_token: Option<[u8;16]> }

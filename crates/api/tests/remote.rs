@@ -165,6 +165,12 @@ fn frames_round_trip() {
             data: vec![0, 1, 2, 255],
         },
         Request::FetchOnce { timeout_secs: 60 },
+        Request::SetFast { option: None, on: true },
+        Request::SetContactFast {
+            contact: "bob".into(),
+            option: sealtor_api::FastOption::Lan,
+            value: sealtor_api::FastOverride::Off,
+        },
     ];
     for req in reqs {
         let line = wire::encode(&ClientFrame {
@@ -188,6 +194,14 @@ fn frames_round_trip() {
     assert_eq!(
         serde_json::to_string(&ev).unwrap(),
         r#"{"event":{"core":{"warning":"w"}}}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&Request::SetFast {
+            option: Some(sealtor_api::FastOption::Lan),
+            on: false
+        })
+        .unwrap(),
+        r#"{"set_fast":{"option":"lan","on":false}}"#
     );
     let unit = Reply::new(1, Ok(serde_json::Value::Null));
     assert_eq!(serde_json::to_string(&unit).unwrap(), r#"{"id":1}"#);

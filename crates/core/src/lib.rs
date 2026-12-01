@@ -9,6 +9,7 @@
 //! The core never prints, never reads stdin and never picks paths on its own.
 
 mod e2ee;
+mod fast;
 mod files;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
@@ -18,6 +19,7 @@ mod keyfile;
 mod net;
 mod payload;
 
+pub use fast::{FastOption, FastOverride, FastSession, FastSettings, FastState};
 pub use files::{CHUNK_SIZE, MAX_FILE_BYTES, clean_name};
 pub use invite::{INVITE_TTL_MS, Invite, InviteError, LINK_TTL_MS, LinkRequest};
 pub use sealtor_crypto::kdf::KdfParams;
@@ -95,6 +97,12 @@ pub enum CoreError {
     FileCorrupt,
     #[error("the data directory is in use by another SealTor process (a daemon or another window)")]
     Busy,
+    #[error("the fast path is off for this contact (or no path it allows is available yet)")]
+    FastOff,
+    #[error("turn on the fast path and the {0} option globally first")]
+    FastNotGlobal(&'static str),
+    #[error("no address for the fast path (no private network interface?)")]
+    FastNoAddress,
     #[error("that recovery phrase belongs to another account")]
     WrongAccount,
     #[error("internal: {0}")]
@@ -185,6 +193,11 @@ pub enum Event {
         account: String,
     },
     Warning(String),
+    /// A fast path to a contact opened, closed, was declined or failed.
+    FastPath {
+        contact: String,
+        state: FastState,
+    },
 }
 
 /// One device of our account, as shown by [`Core::devices`].
@@ -310,6 +323,8 @@ pub(crate) struct Inner {
     pub mailbox_run: tokio::sync::Mutex<()>,
     /// Last known reachability per relay; `RelayStatus` fires only on changes.
     pub relay_status: Mutex<std::collections::HashMap<String, bool>>,
+    /// Fast path sessions and negotiation (`fast`).
+    pub fast: fast::Fast,
 }
 
 impl Inner {
@@ -714,6 +729,7 @@ impl Core {
             outbox_run: tokio::sync::Mutex::new(()),
             mailbox_run: tokio::sync::Mutex::new(()),
             relay_status: Mutex::new(Default::default()),
+            fast: fast::Fast::new(),
         });
         Ok((
             Self {
@@ -775,6 +791,7 @@ impl Core {
         }
         handles.push(tokio::spawn(net::outbox_loop(self.inner.clone())));
         handles.push(tokio::spawn(net::mailbox_loop(self.inner.clone())));
+        handles.push(tokio::spawn(fast::worker(self.inner.clone())));
         *self.tasks.lock().unwrap() = handles;
         Ok(())
     }
@@ -790,6 +807,7 @@ impl Core {
             let _ = h.await;
         }
         self.inner.stop_listener();
+        self.inner.fast.shutdown();
         self.inner.db(|s| s.checkpoint()).await
     }
 
@@ -1397,8 +1415,84 @@ impl Core {
     }
 }
 
+impl Core {
+    // ------------------------------------------------------------ fast path
+
+    /// The global fast path settings.
+    pub async fn fast_settings(&self) -> Result<FastSettings> {
+        self.inner.db(|s| fast::global(s)).await
+    }
+
+    /// Turns the master switch (`option: None`) or one option on or off.
+    /// Turning anything off closes the sessions it no longer allows.
+    pub async fn set_fast(&self, option: Option<FastOption>, on: bool) -> Result<()> {
+        let name = option.map_or("enabled", FastOption::name);
+        self.inner.db(move |s| s.set_fast_setting(name, on)).await?;
+        fast::enforce(&self.inner).await
+    }
+
+    /// A contact's per-option settings.
+    pub async fn contact_fast(&self, contact: &str) -> Result<Vec<(FastOption, FastOverride)>> {
+        let account = self.contact_account(contact).await?;
+        self.inner.db(move |s| fast::overrides(s, &account)).await
+    }
+
+    /// Sets one option for a contact. `On` is accepted only while the option
+    /// (and the master switch) is on globally: the global settings are the ceiling.
+    pub async fn set_contact_fast(&self, contact: &str, option: FastOption, value: FastOverride) -> Result<()> {
+        let account = self.contact_account(contact).await?;
+        if value == FastOverride::On {
+            let g = self.fast_settings().await?;
+            if !g.enabled || !g.get(option) {
+                return Err(CoreError::FastNotGlobal(option.name()));
+            }
+        }
+        let v = match value {
+            FastOverride::Inherit => None,
+            FastOverride::On => Some(true),
+            FastOverride::Off => Some(false),
+        };
+        self.inner
+            .db(move |s| s.set_contact_fast(&account, option.name(), v))
+            .await?;
+        fast::enforce(&self.inner).await
+    }
+
+    /// Offers a fast path to every device of `contact`, over the normal
+    /// (Tor) channel. The outcome arrives as [`Event::FastPath`].
+    pub async fn fast_connect(&self, contact: &str) -> Result<()> {
+        let name = contact.to_owned();
+        let c = self
+            .inner
+            .db(move |s| s.contact_by_name(&name))
+            .await?
+            .ok_or_else(|| CoreError::UnknownContact(contact.to_owned()))?;
+        if c.devices.is_empty() {
+            return Err(CoreError::NoDevices(contact.to_owned()));
+        }
+        let devices = c.devices.iter().map(|d| d.device_id).collect();
+        fast::offer(&self.inner, c.account_id, devices).await
+    }
+
+    /// The open fast path sessions.
+    pub async fn fast_sessions(&self) -> Result<Vec<FastSession>> {
+        fast::sessions(&self.inner).await
+    }
+
+    async fn contact_account(&self, contact: &str) -> Result<[u8; 16]> {
+        let name = contact.to_owned();
+        Ok(self
+            .inner
+            .db(move |s| s.contact_by_name(&name))
+            .await?
+            .ok_or_else(|| CoreError::UnknownContact(contact.to_owned()))?
+            .account_id)
+    }
+}
+
 impl Drop for Core {
     fn drop(&mut self) {
+        self.inner.fast.shutdown();
         if let Ok(tasks) = self.tasks.get_mut() {
             for h in tasks.drain(..) {
                 h.abort();

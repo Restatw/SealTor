@@ -3,7 +3,8 @@
 use crate::ipc::{self, BoxConn};
 use crate::wire::{self, ClientFrame, PROTOCOL_VERSION, Reply, Request, ServerFrame};
 use crate::{
-    Api, ApiError, AppEvent, ContactInfo, FileData, FileInfo, Info, MessageInfo, NetStatus, OwnDevice, Result,
+    Api, ApiError, AppEvent, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo,
+    Info, MessageInfo, NetStatus, OwnDevice, Result,
 };
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -250,5 +251,40 @@ impl Api for RemoteClient {
             timeout_secs: timeout.as_secs().max(1),
         })
         .await
+    }
+
+    async fn fast_settings(&self) -> Result<FastSettings> {
+        self.call(Request::FastSettings).await
+    }
+
+    async fn set_fast(&self, option: Option<FastOption>, on: bool) -> Result<()> {
+        self.call(Request::SetFast { option, on }).await
+    }
+
+    async fn contact_fast(&self, contact: &str) -> Result<Vec<(FastOption, FastOverride)>> {
+        self.call(Request::ContactFast {
+            contact: contact.into(),
+        })
+        .await
+    }
+
+    async fn set_contact_fast(&self, contact: &str, option: FastOption, value: FastOverride) -> Result<()> {
+        self.call(Request::SetContactFast {
+            contact: contact.into(),
+            option,
+            value,
+        })
+        .await
+    }
+
+    async fn fast_connect(&self, contact: &str) -> Result<()> {
+        self.call(Request::FastConnect {
+            contact: contact.into(),
+        })
+        .await
+    }
+
+    async fn fast_sessions(&self) -> Result<Vec<FastSession>> {
+        self.call(Request::FastSessions).await
     }
 }

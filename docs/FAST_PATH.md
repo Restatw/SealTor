@@ -2,9 +2,13 @@
 
 **English** | [繁體中文](zh-TW/FAST_PATH.md)
 
-> Design draft, not implemented. An opt-in way to trade some privacy for
-> speed (large files, streaming) between contacts who both agree to it.
-> Identity, invites, keys and all negotiation stay on Tor.
+> An opt-in way to trade some privacy for speed (large files, streaming)
+> between contacts who both agree to it. Identity, invites, keys and all
+> negotiation stay on Tor.
+>
+> **Status:** phase 1 is implemented (settings, negotiation over Tor, pinned
+> QUIC, the `lan` path). Messages and files to a contact with an open fast
+> path go over it first. The other paths are planned (§7).
 
 ## 1. Goal and non-goals
 

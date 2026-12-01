@@ -122,6 +122,20 @@ WantedBy=default.target
 
 `systemctl --user enable --now sealtor`; its log (network state only, never names or messages) is in `journalctl --user -u sealtor`.
 
+### Fast path (optional, less private)
+
+For contacts on the same network you can trade some privacy for speed: a direct QUIC connection, negotiated end-to-end encrypted over Tor.
+Messages and files then go over it first and fall back to Tor on their own.
+It is off by default, needs both sides to allow it, and shows your address to the contact.
+
+```sh
+/fast on                 # master switch (then each option: /fast lan on|off)
+/fast connect bob        # offer it to bob; ⚡ in the header once it is open
+/fast bob lan off        # per contact, within the global settings
+```
+
+Only the `lan` path exists so far; hole punching and relay forwarding are planned. See [docs/FAST_PATH.md](docs/FAST_PATH.md).
+
 ### Run a relay
 
 ```sh

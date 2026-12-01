@@ -88,6 +88,14 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::styled("● ", Style::new().fg(color)));
         spans.push(Span::raw(format!("relay {up}/{}", app.net.relays.len())));
     }
+    if !app.fast.is_empty() {
+        spans.push(sep.clone());
+        let list: Vec<&str> = app.fast.iter().map(String::as_str).collect();
+        spans.push(Span::styled(
+            format!("⚡ {}", list.join(" ")),
+            Style::new().fg(Color::Yellow),
+        ));
+    }
     if !app.unread.is_empty() {
         spans.push(sep.clone());
         let list: Vec<String> = app.unread.iter().map(|(n, c)| format!("{n}({c})")).collect();
@@ -257,7 +265,11 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect, rows: Vec<Line<'static>>, cu
         Some(c) => Line::from(vec![
             Span::raw(trs!(" 對話：", " chat: ")),
             Span::styled(c.clone(), Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::raw(" "),
+            Span::raw(if app.fast.contains(c) {
+                trs!(" ⚡ 快速通道 ", " ⚡ fast path ")
+            } else {
+                " "
+            }),
         ]),
         None => Line::styled(trs!(" 指令 ", " commands "), Style::new().fg(Color::DarkGray)),
     };

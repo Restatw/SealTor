@@ -182,4 +182,19 @@ pub const MIGRATIONS: &[&str] = &[
         FOREIGN KEY (owner_account, file_id) REFERENCES files(owner_account, file_id) ON DELETE CASCADE
     );
     "#,
+    // v10 — fast path settings (docs/FAST_PATH.md). Missing rows mean the
+    // default (global) or "inherit" (per contact).
+    r#"
+    CREATE TABLE fast_settings (
+        name            TEXT PRIMARY KEY,   -- "enabled" or an option name
+        value           INTEGER NOT NULL
+    );
+
+    CREATE TABLE fast_contact (
+        account_id      BLOB NOT NULL REFERENCES contacts(account_id) ON DELETE CASCADE,
+        name            TEXT NOT NULL,      -- an option name
+        value           INTEGER NOT NULL,   -- 1 on, 0 off
+        PRIMARY KEY (account_id, name)
+    );
+    "#,
 ];

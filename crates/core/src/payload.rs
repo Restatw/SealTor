@@ -1,5 +1,6 @@
 //! What is inside a [`sealtor_proto::Sealed`] ciphertext.
 
+use crate::fast::FastOption;
 use sealtor_crypto::{DeviceBundle, DeviceCert, DeviceList};
 use sealtor_proto::{AccountId, Routes};
 use serde::{Deserialize, Serialize};
@@ -96,6 +97,38 @@ pub(crate) enum Content {
         index: u32,
         data: Vec<u8>,
     },
+    // ---- fast path (docs/FAST_PATH.md), contacts only ----
+    /// "Connect to me over QUIC": our certificate and addresses.
+    FastOffer(FastOffer),
+    /// Reply to one offer: our certificate and addresses, or a decline.
+    FastAnswer(FastAnswer),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FastCandidate {
+    pub path: FastOption,
+    /// `ip:port`.
+    pub addr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FastOffer {
+    /// Random; the answer quotes it.
+    pub session: [u8; 16],
+    /// SHA-256 of the offering endpoint's certificate (pinned by the answerer).
+    pub cert: [u8; 32],
+    /// Only for paths the offering side allows with this contact.
+    pub candidates: Vec<FastCandidate>,
+    pub expires_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FastAnswer {
+    pub session: [u8; 16],
+    /// `None`: declined (no path both sides allow).
+    pub cert: Option<[u8; 32]>,
+    /// Only for paths both sides allow.
+    pub candidates: Vec<FastCandidate>,
 }
 
 /// Describes a file. Chunks are matched to it by the sender's account and `file_id`.

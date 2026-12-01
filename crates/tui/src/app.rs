@@ -7,7 +7,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use sealtor_api::{AppEvent, NetStatus, TorState};
 use sealtor_app::clean;
-use sealtor_core::Event;
+use sealtor_core::{Event, FastState};
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
@@ -83,6 +83,8 @@ pub struct App {
     /// Attached to `sealtor daemon`: `Some(true)` while connected,
     /// `Some(false)` once the connection is lost; `None` in process.
     pub daemon: Option<bool>,
+    /// Contacts with an open fast path (shown with ⚡).
+    pub fast: std::collections::BTreeSet<String>,
     pub entries: Vec<Entry>,
     pub input: Vec<char>,
     pub cursor: usize,
@@ -116,6 +118,7 @@ impl App {
             primary,
             mobile,
             daemon: None,
+            fast: Default::default(),
             entries: Vec::new(),
             input: Vec::new(),
             cursor: 0,
@@ -399,6 +402,33 @@ impl App {
                 }
             }
             Event::Warning(w) => self.warn(w),
+            Event::FastPath { contact, state } => {
+                let c = clean(&contact);
+                match state {
+                    FastState::Open { path, remote } => {
+                        let path = path.name();
+                        self.note(tr!(
+                            "⚡ 與 {c} 的快速通道已開啟：{path} 直連 {remote}（{c} 也看得到你的位址）",
+                            "⚡ fast path to {c} open: {path} to {remote} ({c} sees your address too)"
+                        ));
+                        self.fast.insert(contact);
+                    }
+                    FastState::Closed => {
+                        self.note(tr!(
+                            "與 {c} 的快速通道已關閉，訊息改回走 Tor",
+                            "fast path to {c} closed; messages go over Tor again"
+                        ));
+                        self.fast.remove(&contact);
+                    }
+                    FastState::Declined => self.note(tr!(
+                        "{c} 不允許與你使用快速通道",
+                        "{c} does not allow a fast path with you"
+                    )),
+                    FastState::Failed(e) => {
+                        self.warn(tr!("與 {c} 的快速通道連不上：{e}", "fast path to {c} failed: {e}"))
+                    }
+                }
+            }
         }
         contacts_changed
     }

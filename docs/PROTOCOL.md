@@ -124,6 +124,11 @@ Content =
   File(FileOffer)                           a file for a contact (see §2.4)
   SentFile { peer, file: FileOffer }        only from other devices of my own account
   FileChunk { file_id, index: u32, data }   bytes [index × 48 KiB, …) of a file of the sender's account
+  FastOffer(FastOffer)                      ┐ fast path negotiation (FAST_PATH.md); contacts only,
+  FastAnswer(FastAnswer)                    ┘ never between own devices
+FastOffer   { session: [u8;16], cert: SHA-256 of the QUIC certificate, candidates: [FastCandidate] (≤ 16), expires_ms }
+FastAnswer  { session, cert: Option<…> (None = declined), candidates: [FastCandidate] }
+FastCandidate { path: lan|upnp|direct|relayed, addr: "ip:port" (≤ 64 bytes; `lan` must be a private or loopback IPv4) }
 FileOffer   { file_id: [u8;16], name, size: u64, sha256: [u8;32], chunks: u32 }
 ContactSync { account, name, verified, list: Option<DeviceList>, devices: [DeviceInfo] }
 DeviceInfo  { bundle, routes, intro_token: Option<[u8;16]> }

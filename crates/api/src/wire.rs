@@ -11,7 +11,7 @@
 //! Replies may come back in any order; match them by `id`. Bytes (file
 //! contents) are base64.
 
-use crate::{Api, ApiError, AppEvent};
+use crate::{Api, ApiError, AppEvent, FastOption, FastOverride};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
@@ -90,6 +90,25 @@ pub enum Request {
     FetchOnce {
         timeout_secs: u64,
     },
+    FastSettings,
+    /// `option` absent: the master switch.
+    SetFast {
+        #[serde(default)]
+        option: Option<FastOption>,
+        on: bool,
+    },
+    ContactFast {
+        contact: String,
+    },
+    SetContactFast {
+        contact: String,
+        option: FastOption,
+        value: FastOverride,
+    },
+    FastConnect {
+        contact: String,
+    },
+    FastSessions,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -162,6 +181,12 @@ pub async fn dispatch(api: &dyn Api, req: Request) -> Result<Value, ApiError> {
         R::RemoveRelay { address } => json(api.remove_relay(&address).await?),
         R::RotateRoutes => json(api.rotate_routes().await?),
         R::FetchOnce { timeout_secs } => json(api.fetch_once(Duration::from_secs(timeout_secs)).await?),
+        R::FastSettings => json(api.fast_settings().await?),
+        R::SetFast { option, on } => json(api.set_fast(option, on).await?),
+        R::ContactFast { contact } => json(api.contact_fast(&contact).await?),
+        R::SetContactFast { contact, option, value } => json(api.set_contact_fast(&contact, option, value).await?),
+        R::FastConnect { contact } => json(api.fast_connect(&contact).await?),
+        R::FastSessions => json(api.fast_sessions().await?),
     }
 }
 

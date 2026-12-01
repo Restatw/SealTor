@@ -1,6 +1,9 @@
 //! [`Api`] on a core that lives in this process.
 
-use crate::{Api, AppEvent, ContactInfo, FileData, FileInfo, Info, MessageInfo, NetStatus, OwnDevice, Result};
+use crate::{
+    Api, AppEvent, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo, Info,
+    MessageInfo, NetStatus, OwnDevice, Result,
+};
 use async_trait::async_trait;
 use sealtor_core::{Core, Event};
 use std::sync::{Arc, Mutex, Weak};
@@ -196,5 +199,29 @@ impl Api for Local {
 
     async fn fetch_once(&self, timeout: Duration) -> Result<usize> {
         Ok(self.core.fetch_once(timeout).await?)
+    }
+
+    async fn fast_settings(&self) -> Result<FastSettings> {
+        Ok(self.core.fast_settings().await?)
+    }
+
+    async fn set_fast(&self, option: Option<FastOption>, on: bool) -> Result<()> {
+        Ok(self.core.set_fast(option, on).await?)
+    }
+
+    async fn contact_fast(&self, contact: &str) -> Result<Vec<(FastOption, FastOverride)>> {
+        Ok(self.core.contact_fast(contact).await?)
+    }
+
+    async fn set_contact_fast(&self, contact: &str, option: FastOption, value: FastOverride) -> Result<()> {
+        Ok(self.core.set_contact_fast(contact, option, value).await?)
+    }
+
+    async fn fast_connect(&self, contact: &str) -> Result<()> {
+        Ok(self.core.fast_connect(contact).await?)
+    }
+
+    async fn fast_sessions(&self) -> Result<Vec<FastSession>> {
+        Ok(self.core.fast_sessions().await?)
     }
 }

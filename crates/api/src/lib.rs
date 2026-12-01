@@ -15,7 +15,10 @@ pub mod wire;
 
 pub use local::Local;
 pub use remote::RemoteClient;
-pub use sealtor_core::{FileInfo, FileStatus, MessageKind, MessageState, Mode, OwnDevice};
+pub use sealtor_core::{
+    FastOption, FastOverride, FastSession, FastSettings, FastState, FileInfo, FileStatus, MessageKind, MessageState,
+    Mode, OwnDevice,
+};
 pub use server::serve;
 pub use types::{AppEvent, ContactDeviceInfo, ContactInfo, FileData, Info, MessageInfo, NetStatus, TorState};
 
@@ -94,6 +97,17 @@ pub trait Api: Send + Sync {
     async fn rotate_routes(&self) -> Result<()>;
     /// One round of collecting mail; returns how many new messages arrived.
     async fn fetch_once(&self, timeout: Duration) -> Result<usize>;
+
+    /// Fast path (docs/FAST_PATH.md): the global settings.
+    async fn fast_settings(&self) -> Result<FastSettings>;
+    /// The master switch (`option: None`) or one option, globally.
+    async fn set_fast(&self, option: Option<FastOption>, on: bool) -> Result<()>;
+    async fn contact_fast(&self, contact: &str) -> Result<Vec<(FastOption, FastOverride)>>;
+    /// `On` only within the global settings.
+    async fn set_contact_fast(&self, contact: &str, option: FastOption, value: FastOverride) -> Result<()>;
+    /// Offers a fast path; the outcome arrives as an event.
+    async fn fast_connect(&self, contact: &str) -> Result<()>;
+    async fn fast_sessions(&self) -> Result<Vec<FastSession>>;
 }
 
 /// Bytes as standard base64 in JSON.

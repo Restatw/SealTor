@@ -147,7 +147,7 @@ async fn refuse(s: &mut BoxStream, r: Reject) -> NetResult<()> {
     Err(reason.into())
 }
 
-async fn handle_inbound(inner: &Arc<Inner>, mut s: BoxStream) -> NetResult<()> {
+pub(crate) async fn handle_inbound(inner: &Arc<Inner>, mut s: BoxStream) -> NetResult<()> {
     let first = timeout(HELLO_TIMEOUT, read_frame(&mut s)).await??;
     let Some(Frame::Hello { version }) = first else {
         return refuse(&mut s, Reject::Invalid("expected hello".into())).await;
@@ -424,38 +424,52 @@ async fn deliver_batch(inner: &Arc<Inner>, device: [u8; 16], items: Vec<OutboxIt
     let visible = |id: &Uuid| !own_device && matches!(kinds.get(id), Some(MessageKind::Text | MessageKind::File));
     let mut done: HashSet<Uuid> = HashSet::new();
 
-    if let Some(address) = &address {
+    // Fast path first (a live QUIC session, see `fast`), then onion direct.
+    let mut answered = None;
+    if let Some(conn) = inner.fast.connection(&device) {
+        match conn.open_stream().await {
+            Ok(s) => match exchange(s, &batch).await {
+                Ok(outcome) => answered = Some(outcome),
+                Err(e) => tracing::debug!("fast path to {} failed: {e}", short_hex(&device)),
+            },
+            Err(e) => tracing::debug!("fast path to {} failed: {e}", short_hex(&device)),
+        }
+    }
+    if answered.is_none()
+        && let Some(address) = &address
+    {
         match try_direct(inner, address, &batch).await {
-            Ok(outcome) => {
-                for (message_id, rejected) in outcome {
-                    let r = if let Some(reason) = rejected {
-                        if visible(&message_id) {
-                            inner.emit(Event::Warning(format!(
-                                "device {} refused message {}: {reason}",
-                                short_hex(&device),
-                                &message_id.to_string()[..8]
-                            )));
-                        }
-                        inner.db(move |db| db.mark_rejected(&message_id, &device)).await
-                    } else {
-                        let r = inner.db(move |db| db.mark_delivered(&message_id, &device)).await;
-                        if r.is_ok() && visible(&message_id) {
-                            inner.emit(Event::MessageDelivered {
-                                message_id,
-                                device: short_hex(&device),
-                            });
-                        }
-                        r
-                    };
-                    match r {
-                        Ok(()) => {
-                            done.insert(message_id);
-                        }
-                        Err(e) => inner.emit(Event::Warning(format!("outbox bookkeeping: {e}"))),
-                    }
-                }
-            }
+            Ok(outcome) => answered = Some(outcome),
             Err(e) => tracing::debug!("direct delivery to {} failed: {e}", short_hex(&device)),
+        }
+    }
+    if let Some(outcome) = answered {
+        for (message_id, rejected) in outcome {
+            let r = if let Some(reason) = rejected {
+                if visible(&message_id) {
+                    inner.emit(Event::Warning(format!(
+                        "device {} refused message {}: {reason}",
+                        short_hex(&device),
+                        &message_id.to_string()[..8]
+                    )));
+                }
+                inner.db(move |db| db.mark_rejected(&message_id, &device)).await
+            } else {
+                let r = inner.db(move |db| db.mark_delivered(&message_id, &device)).await;
+                if r.is_ok() && visible(&message_id) {
+                    inner.emit(Event::MessageDelivered {
+                        message_id,
+                        device: short_hex(&device),
+                    });
+                }
+                r
+            };
+            match r {
+                Ok(()) => {
+                    done.insert(message_id);
+                }
+                Err(e) => inner.emit(Event::Warning(format!("outbox bookkeeping: {e}"))),
+            }
         }
     }
 
@@ -496,7 +510,12 @@ async fn backoff(inner: &Arc<Inner>, device: [u8; 16], id: Uuid, attempts: u32) 
 /// Sends a batch on one direct connection. Returns, per answered message,
 /// `None` if acked or `Some(reason)` if the peer refused it for good.
 async fn try_direct(inner: &Arc<Inner>, address: &str, batch: &[Outgoing]) -> NetResult<Vec<(Uuid, Option<String>)>> {
-    let mut s = timeout(CONNECT_TIMEOUT, inner.transport.connect(&address.to_owned())).await??;
+    let s = timeout(CONNECT_TIMEOUT, inner.transport.connect(&address.to_owned())).await??;
+    exchange(s, batch).await
+}
+
+/// The sending side of the frame protocol on an open stream (onion or fast path).
+async fn exchange(mut s: BoxStream, batch: &[Outgoing]) -> NetResult<Vec<(Uuid, Option<String>)>> {
     write_frame(
         &mut s,
         &Frame::Hello {
