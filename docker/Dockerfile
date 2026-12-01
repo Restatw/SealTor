@@ -4,8 +4,8 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p sealtor-relay -p sealtor-cli \
- && mkdir -p /out && cp target/release/sealtor target/release/sealtor-relay /out/
+    cargo build --release --locked -p sealtor-relay -p sealtor-cli -p sealtor-tui \
+ && mkdir -p /out && cp target/release/sealtor target/release/sealtor-tui target/release/sealtor-relay /out/
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime-base
 RUN useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin sealtor
@@ -17,9 +17,10 @@ USER sealtor
 EXPOSE 7100
 ENTRYPOINT ["/usr/local/bin/sealtor-relay"]
 
-# CLI client. Initializes the device on first start, then opens the REPL.
+# Client. Initializes the device on first start, then opens the CLI REPL
+# (or, with the argument `daemon`, runs `sealtor daemon` for `sealtor-tui` to attach to).
 FROM runtime-base AS cli
-COPY --from=build /out/sealtor /usr/local/bin/sealtor
+COPY --from=build /out/sealtor /out/sealtor-tui /usr/local/bin/
 COPY docker/cli-entrypoint.sh /usr/local/bin/cli-entrypoint.sh
 RUN mkdir /data && chown sealtor /data
 USER sealtor

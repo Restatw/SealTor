@@ -24,6 +24,16 @@ services:
       SEALTOR_TRANSPORT: tor
       SEALTOR_RELAY: ${RELAY_ONION:?run docker/tor-setup.sh first}
 
+  tui-a:
+    environment:
+      SEALTOR_TRANSPORT: tor
+      SEALTOR_RELAY: ${RELAY_ONION:?run docker/tor-setup.sh first}
+
+  tui-b:
+    environment:
+      SEALTOR_TRANSPORT: tor
+      SEALTOR_RELAY: ${RELAY_ONION:?run docker/tor-setup.sh first}
+
   client-c-mobile:
     environment:
       SEALTOR_TRANSPORT: tor
