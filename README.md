@@ -91,6 +91,35 @@ sealtor run --relay <relay.onion:7100>
 Other subcommands: `sealtor passwd` (change the database passphrase),
 `sealtor init --recover` (restore an account from its recovery phrase).
 
+### Stay online in the background
+
+```sh
+sealtor daemon --relay <relay.onion:7100>   # unlocks once, keeps Tor and the onion service up
+sealtor-tui                                 # attaches to the daemon: no passphrase, no Tor wait
+```
+
+While the daemon runs, your device stays reachable after the UI is closed, so messages arrive directly instead of waiting in a relay mailbox.
+`sealtor-tui` attaches automatically when a daemon serves its data directory (`--attach` requires one, `--no-attach` refuses to).
+One data directory is used by one process at a time: while the daemon runs, `sealtor run` and `sealtor-tui --no-attach` stop with "in use".
+
+The daemon listens only locally and only for your user: on Unix the socket `<data dir>/sealtor.sock` (mode 0600, the peer's uid is checked), on Windows a named pipe whose ACL admits only your account.
+Anything running as your user can use it, with full access to the account, just as it could read the unlocked database.
+The protocol is one JSON object per line (see `crates/api/src/wire.rs`), so other front ends and scripts can use it too.
+
+To start it with your session (systemd user service), unlock with the OS key store (`sealtor init --keystore`) or set `SEALTOR_PASSPHRASE`:
+
+```ini
+# ~/.config/systemd/user/sealtor.service
+[Service]
+ExecStart=%h/.local/bin/sealtor daemon --relay <relay.onion:7100>
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+`systemctl --user enable --now sealtor`; its log (network state only, never names or messages) is in `journalctl --user -u sealtor`.
+
 ### Run a relay
 
 ```sh
@@ -133,7 +162,8 @@ crates/
   storage/    SQLCipher database and migrations
   platform/   platform specifics: data directory, key store, process hardening
   core/       cross-platform core: command API, event stream, start / pause / resume lifecycle
-  app/        startup shared by desktop front ends: passphrase / key store, Tor bootstrap
+  api/        client API for every front end: in process, or through `sealtor daemon`'s local socket
+  app/        startup shared by desktop front ends: passphrase / key store, Tor bootstrap, network start
   cli/        `sealtor` command-line client
   tui/        `sealtor-tui` terminal UI (ratatui)
   relay/      `sealtor-relay` memory-only mailbox relay
@@ -206,6 +236,8 @@ The first Tor bootstrap takes 30–60 s; a new onion service needs another 30–
 | `sealtor.kdf` | Argon2id parameters and salt (not secret) |
 | `sealtor.keystore` | present when the key is in the OS key store; holds the entry name |
 | `sealtor-tui.log` | TUI log |
+| `sealtor.lock` | locked while a process has the account open |
+| `sealtor.sock` | `sealtor daemon`'s local socket (Unix), while it runs |
 
 ## Status and roadmap
 

@@ -4,6 +4,10 @@
 //! picks a conversation, then plain text is sent to it. `/` opens a command
 //! menu; commands print details into the transcript. Same data directory and
 //! database as the `sealtor` CLI.
+//!
+//! If `sealtor daemon` is running for the data directory, the UI attaches to
+//! it (no passphrase, no Tor start-up, and the device stays online after the
+//! UI closes); otherwise it runs the account in this process.
 
 mod app;
 mod commands;
@@ -15,7 +19,7 @@ use clap::{Parser, ValueEnum};
 use commands::Out;
 use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, KeyEventKind};
 use ratatui::crossterm::execute;
-use sealtor_api::{Api, AppEvent, Local};
+use sealtor_api::{Api, AppEvent, Local, RemoteClient, ipc};
 use sealtor_core::{Core, CoreConfig, Mode};
 use sealtor_transport::LazyTransport;
 use std::io::Write;
@@ -57,6 +61,14 @@ struct Args {
     /// Extra Arti config (TOML), e.g. a private test network's `arti.toml`.
     #[arg(long, env = "SEALTOR_ARTI_CONFIG")]
     arti_config: Option<PathBuf>,
+    /// Require a running `sealtor daemon` (fail if there is none). By default
+    /// the UI attaches to one if it is running.
+    #[arg(long, conflicts_with = "no_attach")]
+    attach: bool,
+    /// Run the account in this process even if a daemon is running (which
+    /// then fails: one data directory, one process).
+    #[arg(long)]
+    no_attach: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -72,6 +84,8 @@ enum Msg {
     /// A background command finished.
     Done(Result<Vec<Out>>),
     Contacts(Vec<String>),
+    /// The daemon we were attached to went away.
+    Disconnected,
 }
 
 fn main() -> Result<()> {
@@ -81,13 +95,34 @@ fn main() -> Result<()> {
         Some(d) => d.clone(),
         None => sealtor_platform::default_data_dir()?,
     };
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+
+    if !args.no_attach {
+        match rt.block_on(RemoteClient::connect(&data_dir)) {
+            Ok((remote, events)) => {
+                init_log(&data_dir)?;
+                return rt.block_on(attached(remote, events));
+            }
+            Err(e) if ipc::no_daemon(&e) && !args.attach => {}
+            Err(e) if ipc::no_daemon(&e) => bail!(
+                "沒有在執行的 daemon（{}）：先用 `sealtor daemon` 啟動",
+                ipc::endpoint(&data_dir)
+            ),
+            Err(e) => return Err(e).context(format!("無法連上 daemon（{}）", ipc::endpoint(&data_dir))),
+        }
+    }
+
     // Everything that may prompt happens before the screen switches to the UI.
     if !Core::is_initialized(&data_dir) {
         create(&args, &data_dir)?;
     }
     let secret = sealtor_app::secret(&data_dir, args.passphrase.as_ref(), false)?;
+    init_log(&data_dir)?;
+    rt.block_on(run(args, data_dir, secret))
+}
 
-    // Logs would corrupt the screen; they go to a file in the data dir.
+/// Logs would corrupt the screen; they go to a file in the data dir.
+fn init_log(data_dir: &std::path::Path) -> Result<()> {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -100,11 +135,21 @@ fn main() -> Result<()> {
         .with_ansi(false)
         .with_writer(std::sync::Mutex::new(log))
         .init();
+    Ok(())
+}
 
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(run(args, data_dir, secret))
+/// The UI on a running daemon.
+async fn attached(remote: RemoteClient, events: mpsc::UnboundedReceiver<AppEvent>) -> Result<()> {
+    let server = remote.server.clone();
+    let api: Arc<dyn Api> = Arc::new(remote);
+    let info = api.info().await?;
+    let mut app = App::new(info.device_name, info.primary, info.mode == Mode::Mobile);
+    app.daemon = Some(true);
+    app.lines(ui::welcome(&app.device));
+    app.note(format!("已連到背景執行的 daemon（{server}）：關閉介面後裝置仍保持在線"));
+    let net = api.net_status().await?;
+    app.set_net(net);
+    ui(&mut app, api, events).await
 }
 
 /// First start in this data dir: create the account (asks for a name and
@@ -199,9 +244,12 @@ async fn ui(app: &mut App, api: Arc<dyn Api>, mut events: mpsc::UnboundedReceive
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
                 if tx.send(Msg::App(ev)).is_err() {
-                    break;
+                    return;
                 }
             }
+            // In process the channel lives as long as the UI; it only ends
+            // when a daemon connection does.
+            let _ = tx.send(Msg::Disconnected);
         });
     }
     match commands::contact_names(api.as_ref()).await {
@@ -263,6 +311,13 @@ async fn ui_loop(
                 }
             }
             Msg::Contacts(c) => app.apply(Out::Contacts(c)),
+            Msg::Disconnected => {
+                if app.daemon == Some(true) {
+                    app.daemon = Some(false);
+                    app.net.started = false;
+                    app.error("與 daemon 的連線中斷：daemon 已停止。重新啟動 daemon 後再開一次介面");
+                }
+            }
         }
     }
 }

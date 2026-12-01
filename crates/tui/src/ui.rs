@@ -50,8 +50,13 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             if app.primary { " · 主裝置" } else { " · 已連結" },
             Style::new().fg(Color::DarkGray),
         ),
-        sep.clone(),
     ];
+    match app.daemon {
+        Some(true) => spans.push(Span::styled(" · daemon", Style::new().fg(Color::DarkGray))),
+        Some(false) => spans.push(Span::styled(" · daemon 已斷線", Style::new().fg(Color::Red))),
+        None => {}
+    }
+    spans.push(sep.clone());
     let (dot, label) = match &app.net.tor {
         Tor::Off => (Color::Blue, "TCP（開發用）".to_owned()),
         Tor::Starting(p, _) => (Color::Yellow, format!("Tor {p}%")),

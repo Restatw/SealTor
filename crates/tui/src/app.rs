@@ -5,7 +5,7 @@ use crate::commands::{self, Arg, COMMANDS, Out, dim};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use sealtor_api::AppEvent;
+use sealtor_api::{AppEvent, NetStatus, TorState};
 use sealtor_app::clean;
 use sealtor_core::Event;
 use std::collections::{BTreeMap, HashMap};
@@ -80,6 +80,9 @@ pub struct App {
     pub device: String,
     pub primary: bool,
     pub mobile: bool,
+    /// Attached to `sealtor daemon`: `Some(true)` while connected,
+    /// `Some(false)` once the connection is lost; `None` in process.
+    pub daemon: Option<bool>,
     pub entries: Vec<Entry>,
     pub input: Vec<char>,
     pub cursor: usize,
@@ -108,6 +111,7 @@ impl App {
             device,
             primary,
             mobile,
+            daemon: None,
             entries: Vec::new(),
             input: Vec::new(),
             cursor: 0,
@@ -224,6 +228,24 @@ impl App {
             }
         }
         false
+    }
+
+    /// Takes over the network state of a daemon we attached to.
+    pub fn set_net(&mut self, s: NetStatus) {
+        self.net = Net {
+            tor: match s.tor {
+                TorState::Off => Tor::Off,
+                TorState::Starting { pct, what } => Tor::Starting(pct, what),
+                TorState::Ready => Tor::Ready,
+                TorState::Failed(e) => Tor::Failed(e),
+            },
+            listening: s.listening,
+            relays: s.relays,
+            started: s.started,
+        };
+        if let Some(e) = s.error {
+            self.error(format!("網路啟動失敗：{e}"));
+        }
     }
 
     /// Turns a core event into transcript entries / status changes.
@@ -746,6 +768,30 @@ mod tests {
         a.paste(&pasted);
         assert_eq!(a.input_string(), format!("/file {pasted}"));
         assert!(matches!(enter(&mut a), Action::Run(l) if l == format!("/file {pasted}")));
+    }
+
+    #[test]
+    fn attaching_takes_over_the_daemon_network_state() {
+        let mut a = App::new("me".into(), true, false);
+        let mut s = NetStatus {
+            tor: TorState::Ready,
+            started: true,
+            listening: Some("x.onion:7000".into()),
+            ..Default::default()
+        };
+        s.relays.insert("r:7100".into(), true);
+        a.set_net(s);
+        assert!(matches!(a.net.tor, Tor::Ready));
+        assert!(a.net.started);
+        assert_eq!(a.net.listening.as_deref(), Some("x.onion:7000"));
+        assert_eq!(a.net.relays.get("r:7100"), Some(&true));
+
+        // Start-up progress arrives as events, like in process.
+        assert!(!a.app_event(AppEvent::TorProgress {
+            pct: 50,
+            what: "x".into()
+        }));
+        assert!(matches!(a.net.tor, Tor::Starting(50, _)));
     }
 
     #[test]

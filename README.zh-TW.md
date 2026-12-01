@@ -90,6 +90,35 @@ sealtor run --relay <relay.onion:7100>
 
 其他子指令：`sealtor passwd`（更換資料庫密碼）、`sealtor init --recover`（用救援詞還原帳號）。
 
+### 背景常駐
+
+```sh
+sealtor daemon --relay <relay.onion:7100>   # 解鎖一次，Tor 和 onion 服務持續運作
+sealtor-tui                                 # 連上 daemon：不用輸入密碼，也不用等 Tor
+```
+
+daemon 執行期間，就算關掉介面，裝置仍然連得到，訊息會直接送達，而不是存在 relay 信箱等你上線。
+資料目錄有 daemon 在服務時，`sealtor-tui` 會自動連上去（`--attach` 要求一定要有 daemon，`--no-attach` 則不連）。
+同一個資料目錄同時只能給一個行程使用：daemon 執行時，`sealtor run` 和 `sealtor-tui --no-attach` 會顯示「使用中」並結束。
+
+daemon 只在本機、只對你的使用者帳號開放：Unix 上是 `<資料目錄>/sealtor.sock`（權限 0600，並檢查對方的 uid），Windows 上是 ACL 只允許你的帳號的 named pipe。
+以你的使用者身分執行的程式都能使用它，並擁有帳號的完整權限，就像它們也讀得到已解鎖的資料庫一樣。
+協定是一行一個 JSON（見 `crates/api/src/wire.rs`），所以其他介面和腳本也能接。
+
+要隨登入自動啟動（systemd user service），用作業系統金鑰庫解鎖（`sealtor init --keystore`），或設定 `SEALTOR_PASSPHRASE`：
+
+```ini
+# ~/.config/systemd/user/sealtor.service
+[Service]
+ExecStart=%h/.local/bin/sealtor daemon --relay <relay.onion:7100>
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+`systemctl --user enable --now sealtor`；記錄（只有網路狀態，不含名字或訊息）用 `journalctl --user -u sealtor` 查看。
+
 ### 架設 relay
 
 ```sh
@@ -132,7 +161,8 @@ crates/
   storage/    SQLCipher 資料庫與 migrations
   platform/   平台差異：資料目錄、金鑰庫、程序強化
   core/       跨平台核心：指令 API、事件串流、start / pause / resume 生命週期
-  app/        桌面前端共用的啟動流程：密碼／金鑰庫、Tor bootstrap
+  api/        所有介面共用的客戶端 API：在行程內，或透過 `sealtor daemon` 的本機 socket
+  app/        桌面前端共用的啟動流程：密碼／金鑰庫、Tor bootstrap、啟動網路
   cli/        `sealtor` 命令列客戶端
   tui/        `sealtor-tui` 終端機介面（ratatui）
   relay/      `sealtor-relay` 純記憶體信箱中繼
@@ -205,6 +235,8 @@ docker compose -f docker-compose.yml -f docker-compose.tor.yml up -d --build rel
 | `sealtor.kdf` | Argon2id 參數與 salt（非機密） |
 | `sealtor.keystore` | 金鑰存在作業系統金鑰庫時才有，記錄項目名稱 |
 | `sealtor-tui.log` | TUI 記錄檔 |
+| `sealtor.lock` | 有行程開著帳號時會被鎖住 |
+| `sealtor.sock` | `sealtor daemon` 的本機 socket（Unix），執行期間存在 |
 
 ## 進度與規劃
 

@@ -9,6 +9,11 @@ break compatibility).
 
 ### Added
 
+- `sealtor daemon`: keeps the account online in the background and serves it to front ends through a local socket (Unix: `<data dir>/sealtor.sock`, mode 0600, peer uid checked; Windows: a named pipe for the current user only).
+  `sealtor-tui` attaches to it automatically (no passphrase, no Tor start-up, the device stays reachable after the UI closes); `--attach` / `--no-attach` force either way.
+  The protocol is one JSON object per line, so other front ends and scripts can use it.
+- New crate `sealtor-api`: the client API shared by every front end, in process or through the daemon.
+
 - File transfer, up to 16 MiB per file: sent as 48 KiB chunks in ordinary end-to-end encrypted messages (direct or through relays, retried like text), checked against the file's SHA-256, and kept in the encrypted database until saved.
   TUI: `/file <path>` (or drop a file onto the window), `/files`, `/save <n> [dest]`; CLI: `/file`, `/files`, `/save`. Copies reach your other devices. Database schema v9.
 
@@ -17,6 +22,8 @@ break compatibility).
 - A relay could reply to a mailbox fetch with more than one frame can hold (several 64 KiB envelopes), which made that mailbox unreadable. Replies are now limited to 192 KiB of items (at least one).
 
 ### Changed
+
+- A data directory is used by one process at a time (`sealtor.lock`): a second `sealtor run`, `sealtor-tui` or daemon on it stops with "in use" instead of sharing the database.
 
 - Releases contain only the desktop binaries (Linux, Windows, macOS). The Android / iOS libraries are still built in CI as a compile check, but are no longer published: they have no bindings yet, and the mobile apps will ship through the app stores.
 
