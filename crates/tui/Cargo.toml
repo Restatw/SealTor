@@ -1,0 +1,33 @@
+[package]
+name = "sealtor-tui"
+description = "SealTor terminal UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "sealtor-tui"
+path = "src/main.rs"
+
+[features]
+default = ["tor", "os-keystore"]
+tor = ["sealtor-app/tor"]
+os-keystore = ["sealtor-app/os-keystore"]
+
+[dependencies]
+sealtor-core.workspace = true
+sealtor-app.workspace = true
+sealtor-transport.workspace = true
+sealtor-platform.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+base64.workspace = true
+zeroize.workspace = true
+ratatui = "0.29"
+unicode-width = "0.2"

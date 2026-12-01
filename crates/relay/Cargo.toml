@@ -1,0 +1,33 @@
+[package]
+name = "sealtor-relay"
+description = "Memory-only mailbox relay (never writes to disk)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "sealtor-relay"
+path = "src/main.rs"
+
+[features]
+default = ["tor"]
+tor = ["sealtor-transport/tor"]
+
+[dependencies]
+sealtor-proto.workspace = true
+sealtor-transport.workspace = true
+sealtor-platform.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+rand_core.workspace = true

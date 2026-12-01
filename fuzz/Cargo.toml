@@ -1,0 +1,58 @@
+# Fuzz targets (cargo-fuzz, nightly). Run them with
+#   docker compose --profile fuzz run --rm fuzz            (each target 60 s)
+#   docker compose --profile fuzz run --rm fuzz 600        (each target 10 min)
+[package]
+name = "sealtor-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sealtor-core = { path = "../crates/core", features = ["fuzzing"] }
+sealtor-proto = { path = "../crates/proto" }
+
+# Its own workspace: not part of the normal (stable) build.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codes"
+path = "fuzz_targets/codes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed"
+path = "fuzz_targets/sealed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "payload"
+path = "fuzz_targets/payload.rs"
+test = false
+doc = false
+bench = false

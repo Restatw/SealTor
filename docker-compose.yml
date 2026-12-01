@@ -1,0 +1,157 @@
+# Local development network.
+#
+# Default: plain TCP between containers (fast, NOT anonymous).
+#   docker compose run --rm dev cargo test --workspace     # build + test
+#   docker compose up -d --build relay client-a client-b   # start the demo network
+#   docker attach sealtor-client-a                         # chat (detach: Ctrl-P Ctrl-Q)
+#
+# Real Tor onion services: see docker-compose.tor.yml.
+
+name: sealtor
+
+services:
+  dev:
+    build: { context: ., dockerfile: docker/Dockerfile.dev }
+    profiles: ["dev"]
+    volumes:
+      - .:/work
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-git:/usr/local/cargo/git
+      - target:/work/target
+    environment:
+      CARGO_TERM_COLOR: always
+
+  # Long-running soak test on the PUBLIC Tor network (days/weeks):
+  #   SOAK_RELAY=<relay.onion:7100> docker compose --profile soak up -d soak
+  #   docker compose --profile soak exec soak python3 scripts/soak_report.py /data/soak.csv
+  soak:
+    build: { context: ., dockerfile: docker/Dockerfile.dev }
+    profiles: ["soak"]
+    restart: unless-stopped
+    volumes:
+      - .:/work
+      - cargo-registry:/usr/local/cargo/registry
+      - target:/work/target
+      - soak-data:/data
+    environment:
+      SOAK_RELAY: ${SOAK_RELAY:-}
+      SOAK_INTERVAL: ${SOAK_INTERVAL:-300}
+    command:
+      - sh
+      - -c
+      - >-
+        cargo run --release --locked -p sealtor-cli --example soak --
+        --data-dir /data --interval "$$SOAK_INTERVAL" $${SOAK_RELAY:+--relay "$$SOAK_RELAY"}
+
+  # Reproducible release build (fresh target dir every run; compare SHA256SUMS):
+  #   docker compose --profile repro run --rm repro
+  repro:
+    build: { context: ., dockerfile: docker/Dockerfile.dev }
+    profiles: ["repro"]
+    volumes:
+      - .:/work:ro
+      - cargo-registry:/usr/local/cargo/registry
+      - ./target/repro:/out
+    entrypoint: ["docker/repro/build.sh"]
+    working_dir: /work
+
+  # Fuzzing (nightly cargo-fuzz): docker compose --profile fuzz run --rm fuzz [seconds per target]
+  fuzz:
+    build: { context: ., dockerfile: docker/fuzz/Dockerfile }
+    profiles: ["fuzz"]
+    volumes:
+      - .:/work
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-git:/usr/local/cargo/git
+      - fuzz-target:/work/fuzz/target
+    entrypoint: ["docker/fuzz/run.sh"]
+
+  # Cross-compilation (Windows / Android) from Linux:
+  #   docker compose --profile cross run --rm cross docker/cross/build.sh windows|android
+  cross:
+    build: { context: ., dockerfile: docker/cross/Dockerfile }
+    profiles: ["cross"]
+    volumes:
+      - .:/work
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-git:/usr/local/cargo/git
+      - target:/work/target
+
+  # End-to-end tests on a private Tor network (chutney), no public Tor involved:
+  #   docker compose --profile e2e run --rm e2e
+  e2e:
+    build: { context: ., dockerfile: docker/chutney/Dockerfile }
+    profiles: ["e2e"]
+    volumes:
+      - .:/work
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-git:/usr/local/cargo/git
+      - target:/work/target
+    command: ["docker/chutney/run-e2e.sh"]
+
+  relay:
+    build: { context: ., dockerfile: docker/Dockerfile, target: relay }
+    container_name: sealtor-relay
+    read_only: true                  # nothing in the container is writable...
+    tmpfs:
+      - /tmp:size=16m,mode=1777      # ...except RAM-backed scratch
+      - /var/lib/sealtor-relay:size=256m,mode=0700,uid=10001   # Tor state/cache, RAM only
+    mem_limit: 512m
+    memswap_limit: 512m              # == mem_limit → no swap, memory never hits disk
+    ulimits: { core: 0 }
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: { driver: "none" }      # TODO: switch to json-file only while debugging
+    environment:
+      RUST_LOG: info
+      SEALTOR_RELAY_TRANSPORT: tcp
+
+  client-a:
+    build: { context: ., dockerfile: docker/Dockerfile, target: cli }
+    container_name: sealtor-client-a
+    stdin_open: true
+    tty: true
+    environment:
+      SEALTOR_DEVICE_NAME: alice-laptop
+      SEALTOR_PASSPHRASE: dev-only-a   # dev only; never pass real passphrases via env
+      SEALTOR_ADVERTISE: client-a:7000
+      SEALTOR_TRANSPORT: tcp
+      SEALTOR_RELAY: relay:7100
+    volumes: [client-a-data:/data]
+
+  client-b:
+    build: { context: ., dockerfile: docker/Dockerfile, target: cli }
+    container_name: sealtor-client-b
+    stdin_open: true
+    tty: true
+    environment:
+      SEALTOR_DEVICE_NAME: bob-desktop
+      SEALTOR_PASSPHRASE: dev-only-b
+      SEALTOR_ADVERTISE: client-b:7000
+      SEALTOR_TRANSPORT: tcp
+      SEALTOR_RELAY: relay:7100
+    volumes: [client-b-data:/data]
+
+  client-c-mobile:
+    build: { context: ., dockerfile: docker/Dockerfile, target: cli }
+    container_name: sealtor-client-c
+    profiles: ["mobile"]
+    stdin_open: true
+    tty: true
+    command: ["--mobile"]
+    environment:
+      SEALTOR_DEVICE_NAME: carol-phone
+      SEALTOR_PASSPHRASE: dev-only-c
+      SEALTOR_TRANSPORT: tcp
+      SEALTOR_RELAY: relay:7100
+    volumes: [client-c-data:/data]
+
+volumes:
+  soak-data: {}
+  fuzz-target: {}
+  cargo-registry: {}
+  cargo-git: {}
+  target: {}
+  client-a-data: {}
+  client-b-data: {}
+  client-c-data: {}

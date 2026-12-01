@@ -1,0 +1,32 @@
+[package]
+name = "sealtor-platform"
+description = "Platform abstractions: data dirs, key storage, process hardening"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# OS credential stores (macOS Keychain, Windows Credential Manager, Linux
+# Secret Service) for the database key. Desktop only; mobile apps use the
+# Android Keystore / iOS Keychain from their own code.
+os-keystore = ["dep:keyring"]
+
+[dependencies]
+directories.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+# Pure Rust on every OS (zbus for Secret Service: no libdbus needed).
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+keyring = { version = "3", optional = true, default-features = false, features = [
+    "apple-native",
+    "windows-native",
+    "async-secret-service",
+    "async-io",
+    "crypto-rust",
+] }

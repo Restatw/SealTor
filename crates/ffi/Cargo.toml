@@ -1,0 +1,23 @@
+[package]
+name = "sealtor-ffi"
+description = "Mobile bindings (UniFFI → Kotlin / Swift). Placeholder until the core API stabilizes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+# cdylib for Android (.so), staticlib for iOS (.a → xcframework)
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[features]
+default = ["tor"]
+# Tor onion services (Arti). The mobile apps always ship with it.
+tor = ["sealtor-transport/tor"]
+
+[dependencies]
+sealtor-core.workspace = true
+sealtor-transport.workspace = true
+sealtor-platform.workspace = true

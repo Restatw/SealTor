@@ -1,0 +1,15 @@
+# SealTor e2e network: 4 directory authorities + 6 relays. Enough for guards,
+# vanguards, HSDirs, introduction and rendezvous points. No tor clients: the
+# Arti clients under test bring their own (configured from nodes/arti.toml).
+parent = Node()
+
+Authority = parent.specialize(tag="a", authority=1, relay=1)
+
+# Let authorities bootstrap before trying to bring up more
+parent.launch_phase += 1
+
+Relay = parent.specialize(tag="r", relay=1)
+
+NODES = Authority.getN(4) + Relay.getN(6)
+
+ConfigureNodes(NODES)

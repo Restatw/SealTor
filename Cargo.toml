@@ -1,0 +1,80 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/proto",
+    "crates/crypto",
+    "crates/transport",
+    "crates/storage",
+    "crates/platform",
+    "crates/core",
+    "crates/app",
+    "crates/cli",
+    "crates/tui",
+    "crates/relay",
+    "crates/ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Restatw/SealTor"
+
+[workspace.dependencies]
+# internal
+sealtor-proto = { path = "crates/proto" }
+sealtor-crypto = { path = "crates/crypto" }
+sealtor-transport = { path = "crates/transport" }
+sealtor-storage = { path = "crates/storage" }
+sealtor-platform = { path = "crates/platform" }
+sealtor-core = { path = "crates/core" }
+sealtor-relay = { path = "crates/relay" }
+sealtor-app = { path = "crates/app" }
+
+# external
+anyhow = "1"
+thiserror = "2"
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+hex = "0.4"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+# SQLCipher bundled with vendored OpenSSL: no system OpenSSL needed on any platform
+rusqlite = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl"] }
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+directories = "5"
+libc = "0.2"
+tempfile = "3"
+argon2 = "0.5"
+sha2 = "0.10"
+base64 = "0.23"
+zeroize = { version = "1", features = ["derive"] }
+
+# Debug info only for our own crates (and only line tables): the Arti tree is
+# huge, and full debug info for it filled tens of GB of build cache.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
+
+# Argon2 is unusably slow unoptimized; keep it fast in dev/test builds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# iOS: Arti's sysinfo 0.38 does not compile there; see third_party/README.md.
+[patch.crates-io]
+sysinfo = { path = "third_party/sysinfo-0.38.4" }

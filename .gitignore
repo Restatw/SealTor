@@ -1,0 +1,16 @@
+# Build output
+/target
+/dist
+/sealtor-linux
+
+# Local databases and logs
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Secrets — never commit
+/dev-secrets
+.env
+relay_hs_key
+*.hs_key

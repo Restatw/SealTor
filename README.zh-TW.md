@@ -1,0 +1,229 @@
+<h1 align="center">SealTor</h1>
+
+<p align="center">
+  以 Tor onion service 為核心的端對端加密通訊軟體，使用 Rust 撰寫。
+</p>
+
+<p align="center">
+  <a href="https://github.com/Restatw/SealTor/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Restatw/SealTor/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="#授權"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg"></a>
+  <img alt="Rust 1.100" src="https://img.shields.io/badge/rust-1.100-orange.svg">
+</p>
+
+<p align="center"><a href="README.md">English</a> | <b>繁體中文</b></p>
+
+> [!WARNING]
+> SealTor 已有 Tor onion service、端對端加密與 sealed sender，但**尚未經過安全審計**。
+> 目前請勿用於敏感的通訊。
+
+## 特色
+
+- **沒有認識你的伺服器**：每台裝置都是一個 Tor onion service，彼此透過 Tor 直接連線。relay 是選用的，只替離線的裝置保管密封信封。
+- **端對端加密**：每一對裝置之間使用 Olm 雙棘輪（vodozemac），並以安全碼偵測中間人。
+- **保護 metadata**：sealed-sender 信封補到固定大小，relay 看不到寄件者、message id 與長度。
+- **只能用邀請加好友**：一次性邀請（7 天、限一個帳號）；陌生人、已刪除的聯絡人、冒充者一律拒收。
+- **多裝置**：用短效連結碼加入新裝置；帳號金鑰簽署有版本的裝置清單；訊息與聯絡人在裝置間同步；遺失的裝置可以撤銷。
+- **救援**：24 個字的救援詞可在任何裝置上還原帳號。
+- **加密儲存**：SQLCipher + Argon2id，或把隨機金鑰存進作業系統金鑰庫（Keychain、認證管理員、Secret Service）。
+- **五個平台**：Linux、Windows、macOS 執行檔；Android / iOS 函式庫供之後的 App 使用。
+- **可驗證**：Linux 可重現建置、fuzzing、私有 Tor 網路端對端測試，以及每條規則都有測試對應的[威脅模型](docs/zh-TW/THREAT_MODEL.md)。
+
+## 快速開始
+
+### 安裝
+
+到 [Releases](https://github.com/Restatw/SealTor/releases) 下載，並用 `SHA256SUMS` 核對；或從原始碼建置：
+
+```sh
+cargo build --release -p sealtor-cli -p sealtor-tui -p sealtor-relay
+# 本機沒有 Rust 也可以：
+docker compose run --rm dev cargo build --release -p sealtor-cli -p sealtor-tui -p sealtor-relay
+```
+
+執行檔：`sealtor`（命令列）、`sealtor-tui`（終端機介面）、`sealtor-relay`（信箱中繼）。
+
+### 用終端機介面聊天
+
+```sh
+sealtor-tui --relay <relay.onion:7100>   # 第一次執行會詢問裝置名稱和密碼
+```
+
+```
+ SealTor   alice · 主裝置  │  ● Tor  │  ● relay 1/1  │  未讀 carol(2)
+   › /chat bob
+   05:03 bob 嗨！
+   05:04 我  你好  ✓
+╭ 對話：bob ───────────────────────────────╮
+│› 傳訊息給 bob…                           │
+╰──────────────────────────────────────────╯
+```
+
+1. Bob：`/invite` 產生一次性邀請碼（會自動複製到剪貼簿），用可信任的管道交給 Alice。
+2. Alice：`/add <邀請碼> bob`。
+3. 雙方：`/verify bob`（或 `alice`），當面或電話比對安全碼；一致就 `/verify bob ok`。
+4. `/chat bob` 之後直接打字。按 `/` 開啟指令選單。
+
+訊息狀態：`◌ 傳送中`、`✓` 已送達、`✉ 存在 relay`（對方離線）、`✗ 被拒收`。
+TUI 與 CLI 共用同一個資料目錄。記錄檔寫在資料目錄的 `sealtor-tui.log`。
+
+### 或使用命令列
+
+```sh
+sealtor init --name laptop               # 加 --keystore 改把金鑰存進作業系統金鑰庫
+sealtor run --relay <relay.onion:7100>
+```
+
+| 指令 | 用途 |
+|---|---|
+| `/id` | 你的 id 與新的一次性邀請碼 |
+| `/add <邀請碼> <名字>` | 加好友 |
+| `/msg <名字> <文字>` | 傳訊息（上限 16 KiB） |
+| `/history <名字> [n]` | 最近 n 則訊息 |
+| `/contacts`、`/verify <名字> [ok\|reset]`、`/remove <名字>` | 管理聯絡人 |
+| `/devices`、`/link [連結碼]`、`/revoke <裝置>` | 管理裝置 |
+| `/recovery`、`/recover <24 個字>` | 救援詞 |
+| `/relay [add\|rm <位址>]`、`/rotate`、`/fetch` | 路由與信箱 |
+| `/help`、`/quit` | |
+
+其他子指令：`sealtor passwd`（更換資料庫密碼）、`sealtor init --recover`（用救援詞還原帳號）。
+
+### 架設 relay
+
+```sh
+sealtor-relay --keygen                     # 印出新的 onion 金鑰（hex）與位址；金鑰請保密
+sealtor-relay --hs-key-file <金鑰檔>       # 信箱只存在記憶體，不寫入硬碟
+```
+
+正式環境請把 `--state-dir` 放在記憶體檔案系統（tmpfs）上。
+
+## 運作方式
+
+```
+帳號金鑰（只在主裝置）─簽─► 裝置清單 v{n} = [laptop, phone, …]
+                     └簽─► DeviceCert（每台裝置）─► 裝置金鑰 ─簽─► DeviceBundle（Olm 金鑰）
+
+送出 ─► 對方有位址？─是─► 經 Tor 直連 ─► ACK ─► 已送達
+            │                  │ 失敗
+            否                 ▼
+            └──────────► 存進對方所有 relay 信箱 ─► 存在 relay
+                               │ 全部失敗
+                               ▼
+                       留在 outbox，指數退避重試
+```
+
+- 每則訊息只用 Olm 加密一次，再包進 sealed-sender 信封（X25519 + HKDF + ChaCha20-Poly1305），補到 1 / 4 / 16 / 64 KiB，存進 outbox；重試時原樣重送。
+- 有信箱時，邀請碼不含 onion 位址；位址只以加密方式給已接受的聯絡人。
+- 刪除聯絡人或撤銷裝置時，會輪換你的 onion 位址與信箱，並把新的加密送給其他人。
+- 信箱 id 是 fetch secret 的雜湊：聯絡人只能投遞，只有你能取信。信箱要由擁有者取信才會在 relay 上註冊，內容最多保存 7 天。
+
+完整細節：[協定規格](docs/zh-TW/PROTOCOL.md) · [威脅模型](docs/zh-TW/THREAT_MODEL.md) · [審計準備](docs/zh-TW/AUDIT.md)
+
+## 專案結構
+
+```
+crates/
+  proto/      線路格式：Frame / Envelope / Sealed / Routes，長度前綴 + postcard（協定 v6）；token bucket
+  crypto/     帳號／裝置金鑰、DeviceCert、DeviceBundle、簽章裝置清單、Olm（vodozemac）、
+              sealed-sender 信封、安全碼、救援詞
+  transport/  Transport trait；TcpTransport（開發用）、ArtiTransport（Tor，feature `tor`）、LazyTransport
+  storage/    SQLCipher 資料庫與 migrations
+  platform/   平台差異：資料目錄、金鑰庫、程序強化
+  core/       跨平台核心：指令 API、事件串流、start / pause / resume 生命週期
+  app/        桌面前端共用的啟動流程：密碼／金鑰庫、Tor bootstrap
+  cli/        `sealtor` 命令列客戶端
+  tui/        `sealtor-tui` 終端機介面（ratatui）
+  relay/      `sealtor-relay` 純記憶體信箱中繼
+  ffi/        行動端函式庫（.so / .a，含 Tor）；之後以 UniFFI 接 Kotlin / Swift
+docs/         協定、威脅模型、審計準備（英文與繁體中文）
+fuzz/         cargo-fuzz 目標
+docker/       開發、交叉編譯、fuzz、可重現建置、Tor 測試用映像檔
+third_party/  內附的 sysinfo，修了一個 iOS 問題（見 third_party/README.md）
+```
+
+## 開發
+
+全部在 Docker 內進行，本機不需要 Rust。編譯器版本固定在 `rust-toolchain.toml`。
+
+```sh
+docker compose run --rm dev cargo test --workspace
+docker compose run --rm dev cargo clippy --workspace --all-targets --features sealtor-core/fuzzing -- -D warnings
+docker compose run --rm dev cargo fmt --all
+```
+
+| 檢查 | 指令 |
+|---|---|
+| Fuzzing（nightly cargo-fuzz，預設每個目標 60 秒） | `docker compose --profile fuzz run --rm fuzz [秒數]` |
+| 私有 Tor 網路端對端測試（[chutney](https://gitlab.torproject.org/tpo/core/chutney)） | `docker compose --profile e2e run --rm e2e` |
+| 可重現的 release 建置（輸出 `SHA256SUMS`） | `docker compose --profile repro run --rm repro` |
+| 相依套件漏洞、授權、來源 | `cargo deny check` |
+| 公共 Tor 網路長時間測試 | `SOAK_RELAY=<relay.onion:7100> docker compose --profile soak up -d soak` |
+
+### 本地展示網路
+
+```sh
+docker compose up -d --build relay client-a client-b     # 容器間走一般 TCP，不匿名
+docker attach sealtor-client-b                           # /id，複製邀請碼（離開：Ctrl-P Ctrl-Q）
+docker attach sealtor-client-a                           # /add <邀請碼> bob，然後 /msg bob 你好
+```
+
+改走公共 Tor 網路：
+
+```sh
+docker/tor-setup.sh      # 一次性：relay onion 金鑰放 dev-secrets/，RELAY_ONION 寫進 .env
+docker compose -f docker-compose.yml -f docker-compose.tor.yml up -d --build relay client-a client-b
+```
+
+第一次 Tor bootstrap 約 30–60 秒；新的 onion service 還要再約 30–60 秒才連得到。
+
+### 跨平台建置
+
+| 平台 | 產物 | 怎麼建 |
+|---|---|---|
+| Linux x86_64 | `sealtor`、`sealtor-tui`、`sealtor-relay` | `cargo build --release` 或 Docker |
+| Windows x86_64 | 以上的 `.exe` | CI（MSVC）；本機 `docker compose --profile cross run --rm cross docker/cross/build.sh windows`（MinGW） |
+| macOS | 同 Linux | CI（macOS runner） |
+| Android | `libsealtor_ffi.so`（arm64-v8a、x86_64） | CI；本機 `docker compose --profile cross run --rm cross docker/cross/build.sh android` |
+| iOS | `libsealtor_ffi.a`（實機、模擬器） | CI（macOS runner） |
+
+### 持續整合
+
+| 時機 | 執行內容 |
+|---|---|
+| push 到 `main`、對 `main` 開 PR | fmt、clippy、測試、相依套件檢查 |
+| 每週 | 再加 chutney e2e、fuzzing |
+| `v*` tag | 全部（五平台建置、可重現建置），通過後建立 GitHub Release（壓縮檔 + `SHA256SUMS`） |
+| 手動（Actions → Run workflow） | 全部，但不發版 |
+
+### 本機資料檔
+
+| 檔案 | 內容 |
+|---|---|
+| `sealtor.db` | SQLCipher 資料庫（金鑰 = Argon2id(密碼, salt)，或來自作業系統金鑰庫） |
+| `sealtor.kdf` | Argon2id 參數與 salt（非機密） |
+| `sealtor.keystore` | 金鑰存在作業系統金鑰庫時才有，記錄項目名稱 |
+| `sealtor-tui.log` | TUI 記錄檔 |
+
+## 進度與規劃
+
+M1–M7 全部完成：CLI 傳訊、Argon2id 與更換密碼、relay 信箱、Arti onion service、
+邀請與 Olm 端對端加密、多裝置、sealed sender 與速率限制、私有 Tor 網路 e2e 測試與五平台 CI，
+另外加上終端機介面。詳見 [CHANGELOG.md](CHANGELOG.md)。
+
+接下來：
+
+- 第三方安全審計；
+- Android 與 iOS App（UniFFI 綁定、平台金鑰庫、背景收信）；
+- Arti 的 onion client authorization 穩定後啟用；
+- 更多平台的可重現建置；
+- 英文版 TUI。
+
+## 貢獻與安全
+
+歡迎貢獻，請見 [CONTRIBUTING.md](CONTRIBUTING.md)。
+發現安全漏洞請依 [SECURITY.md](SECURITY.md) 私下回報，不要開公開的 issue。
+
+## 授權
+
+以 [Apache License 2.0](LICENSE-APACHE) 或 [MIT 授權](LICENSE-MIT) 雙重授權，由你任選其一。
+除非你另外明確聲明，你有意提交並納入本專案的任何貢獻（依 Apache-2.0 授權的定義），
+都將以上述雙重授權釋出，不附加任何其他條款或條件。

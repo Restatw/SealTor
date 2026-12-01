@@ -1,0 +1,233 @@
+<h1 align="center">SealTor</h1>
+
+<p align="center">
+  End-to-end encrypted messenger built around Tor onion services, written in Rust.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Restatw/SealTor/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Restatw/SealTor/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="#license"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg"></a>
+  <img alt="Rust 1.100" src="https://img.shields.io/badge/rust-1.100-orange.svg">
+</p>
+
+<p align="center"><b>English</b> | <a href="README.zh-TW.md">繁體中文</a></p>
+
+> [!WARNING]
+> SealTor has Tor onion services, end-to-end encryption and sealed sender, but it
+> has **not been audited**. Do not rely on it for sensitive communication yet.
+
+## Features
+
+- **No servers that know you** — every device is a Tor onion service; peers talk directly over Tor. Optional relays only store sealed envelopes for offline devices.
+- **End-to-end encryption** — Olm double ratchet (vodozemac) between every pair of devices, safety numbers to detect a man in the middle.
+- **Metadata protection** — sealed-sender envelopes padded to fixed sizes: relays see neither sender, nor message id, nor length.
+- **Invite-only contacts** — one-time invites (7 days, one account); strangers, removed contacts and impersonators are refused.
+- **Multi-device** — link devices with a short-lived code; the account key signs a versioned device list; messages and contacts sync across devices; lost devices can be revoked.
+- **Recovery** — a 24-word recovery phrase restores the account on any device.
+- **Encrypted storage** — SQLCipher with Argon2id, or a random key in the OS key store (Keychain, Credential Manager, Secret Service).
+- **Five platforms** — Linux, Windows and macOS binaries; an Android / iOS library for future app shells.
+- **Verifiable** — reproducible Linux builds, fuzzing, a private-Tor-network end-to-end test, and a [threat model](docs/THREAT_MODEL.md) with per-rule tests.
+
+## Quick start
+
+### Install
+
+Download a release from [Releases](https://github.com/Restatw/SealTor/releases) and check it against `SHA256SUMS`, or build from source:
+
+```sh
+cargo build --release -p sealtor-cli -p sealtor-tui -p sealtor-relay
+# or, without a local Rust toolchain:
+docker compose run --rm dev cargo build --release -p sealtor-cli -p sealtor-tui -p sealtor-relay
+```
+
+Binaries: `sealtor` (command line), `sealtor-tui` (terminal UI), `sealtor-relay` (mailbox relay).
+
+### Chat in the terminal UI
+
+```sh
+sealtor-tui --relay <relay.onion:7100>   # first run asks for a device name and passphrase
+```
+
+```
+ SealTor   alice · primary  │  ● Tor  │  ● relay 1/1  │  unread carol(2)
+   › /chat bob
+   05:03 bob   hi!
+   05:04 me    hello  ✓
+╭ chat: bob ───────────────────────────────╮
+│› message bob…                            │
+╰──────────────────────────────────────────╯
+```
+
+1. Bob: `/invite` → a one-time invite (copied to the clipboard). Send it to Alice over a channel you trust.
+2. Alice: `/add <invite> bob`.
+3. Both: `/verify bob` (or `alice`) and compare the safety numbers in person or by call; if equal, `/verify bob ok`.
+4. `/chat bob`, then just type. Press `/` for the command menu.
+
+Delivery marks: `◌ sending`, `✓ delivered`, `✉ in relay` (recipient offline), `✗ refused`.
+The TUI's own text is in Traditional Chinese for now. The TUI and the CLI share the same data directory. Logs go to `sealtor-tui.log` in the data directory.
+
+### Or use the command line
+
+```sh
+sealtor init --name laptop               # add --keystore to keep the key in the OS key store
+sealtor run --relay <relay.onion:7100>
+```
+
+| Command | Purpose |
+|---|---|
+| `/id` | your ids and a new one-time invite |
+| `/add <invite> <name>` | add a contact |
+| `/msg <name> <text>` | send a message (up to 16 KiB) |
+| `/history <name> [n]` | last n messages |
+| `/contacts`, `/verify <name> [ok\|reset]`, `/remove <name>` | manage contacts |
+| `/devices`, `/link [code]`, `/revoke <device>` | manage devices |
+| `/recovery`, `/recover <24 words>` | recovery phrase |
+| `/relay [add\|rm <addr>]`, `/rotate`, `/fetch` | routes and mailboxes |
+| `/help`, `/quit` | |
+
+Other subcommands: `sealtor passwd` (change the database passphrase),
+`sealtor init --recover` (restore an account from its recovery phrase).
+
+### Run a relay
+
+```sh
+sealtor-relay --keygen                     # prints a new onion key (hex) and its address; keep the key secret
+sealtor-relay --hs-key-file <key file>     # mailboxes live in memory only; nothing is written to disk
+```
+
+Keep `--state-dir` on a RAM-backed filesystem (tmpfs) in production.
+
+## How it works
+
+```
+AccountKey (primary device only) ─signs─► DeviceList v{n} = [laptop, phone, …]
+                                 └signs─► DeviceCert (each device) ─► DeviceKey ─signs─► DeviceBundle (Olm keys)
+
+send ─► peer has an address? ─yes─► direct over Tor ─► ACK ─► delivered
+             │                         │ failed
+             no                        ▼
+             └────────────► deposit in every relay mailbox of the peer ─► relayed
+                                       │ all failed
+                                       ▼
+                               stays in the outbox, exponential backoff
+```
+
+- Each message is encrypted once with Olm, wrapped in a sealed-sender envelope (X25519 + HKDF + ChaCha20-Poly1305) padded to 1 / 4 / 16 / 64 KiB, and stored in the outbox; retries resend the same bytes.
+- Invites carry no onion address when you have a mailbox; addresses are only sent to accepted contacts, encrypted.
+- Removing a contact or revoking a device rotates your onion address and mailboxes; the new ones go to everyone else, encrypted.
+- Mailbox id = hash of a fetch secret: contacts can deposit, only you can fetch. A relay registers a mailbox only when its owner fetches, and keeps items for at most 7 days.
+
+Full details: [protocol specification](docs/PROTOCOL.md) · [threat model](docs/THREAT_MODEL.md) · [audit preparation](docs/AUDIT.md).
+
+## Project layout
+
+```
+crates/
+  proto/      wire format: Frame / Envelope / Sealed / Routes, length-prefixed postcard (protocol v6); token bucket
+  crypto/     account / device keys, DeviceCert, DeviceBundle, signed DeviceList, Olm (vodozemac),
+              sealed-sender envelope, safety numbers, recovery phrase
+  transport/  Transport trait; TcpTransport (development), ArtiTransport (Tor, feature `tor`), LazyTransport
+  storage/    SQLCipher database and migrations
+  platform/   platform specifics: data directory, key store, process hardening
+  core/       cross-platform core: command API, event stream, start / pause / resume lifecycle
+  app/        startup shared by desktop front ends: passphrase / key store, Tor bootstrap
+  cli/        `sealtor` command-line client
+  tui/        `sealtor-tui` terminal UI (ratatui)
+  relay/      `sealtor-relay` memory-only mailbox relay
+  ffi/        mobile library (.so / .a, with Tor); to be bound with UniFFI for Kotlin / Swift
+docs/         protocol, threat model, audit preparation (English and 繁體中文)
+fuzz/         cargo-fuzz targets
+docker/       development, cross-compilation, fuzzing, reproducible-build and Tor test images
+third_party/  vendored sysinfo with one iOS fix (see third_party/README.md)
+```
+
+## Development
+
+Everything runs in Docker; no local Rust toolchain is needed. The compiler is pinned in `rust-toolchain.toml`.
+
+```sh
+docker compose run --rm dev cargo test --workspace
+docker compose run --rm dev cargo clippy --workspace --all-targets --features sealtor-core/fuzzing -- -D warnings
+docker compose run --rm dev cargo fmt --all
+```
+
+| Check | Command |
+|---|---|
+| Fuzzing (nightly cargo-fuzz; 60 s per target by default) | `docker compose --profile fuzz run --rm fuzz [seconds]` |
+| End-to-end on a private Tor network ([chutney](https://gitlab.torproject.org/tpo/core/chutney)) | `docker compose --profile e2e run --rm e2e` |
+| Reproducible release build (prints `SHA256SUMS`) | `docker compose --profile repro run --rm repro` |
+| Dependency advisories, licenses, sources | `cargo deny check` |
+| Long-running test on public Tor | `SOAK_RELAY=<relay.onion:7100> docker compose --profile soak up -d soak` |
+
+### Local demo network
+
+```sh
+docker compose up -d --build relay client-a client-b     # plain TCP between containers, NOT anonymous
+docker attach sealtor-client-b                           # /id, copy the invite (detach: Ctrl-P Ctrl-Q)
+docker attach sealtor-client-a                           # /add <invite> bob, then /msg bob hi
+```
+
+Over the public Tor network instead:
+
+```sh
+docker/tor-setup.sh      # once: relay onion key in dev-secrets/, RELAY_ONION in .env
+docker compose -f docker-compose.yml -f docker-compose.tor.yml up -d --build relay client-a client-b
+```
+
+The first Tor bootstrap takes 30–60 s; a new onion service needs another 30–60 s before it is reachable.
+
+### Cross-platform builds
+
+| Platform | Output | How |
+|---|---|---|
+| Linux x86_64 | `sealtor`, `sealtor-tui`, `sealtor-relay` | `cargo build --release` or Docker |
+| Windows x86_64 | `.exe` of the above | CI (MSVC); locally `docker compose --profile cross run --rm cross docker/cross/build.sh windows` (MinGW) |
+| macOS | same as Linux | CI (macOS runner) |
+| Android | `libsealtor_ffi.so` (arm64-v8a, x86_64) | CI; locally `docker compose --profile cross run --rm cross docker/cross/build.sh android` |
+| iOS | `libsealtor_ffi.a` (device, simulator) | CI (macOS runner) |
+
+### Continuous integration
+
+| When | What runs |
+|---|---|
+| Push to `main`, pull request into `main` | fmt, clippy, tests, dependency check |
+| Weekly | + chutney e2e, fuzzing |
+| `v*` tag | everything (five-platform and reproducible builds), then a GitHub Release with archives and `SHA256SUMS` |
+| Manual (Actions → Run workflow) | everything except the release |
+
+### Local data files
+
+| File | Content |
+|---|---|
+| `sealtor.db` | SQLCipher database (key = Argon2id(passphrase, salt), or from the OS key store) |
+| `sealtor.kdf` | Argon2id parameters and salt (not secret) |
+| `sealtor.keystore` | present when the key is in the OS key store; holds the entry name |
+| `sealtor-tui.log` | TUI log |
+
+## Status and roadmap
+
+All milestones M1–M7 are done: CLI messaging, Argon2id and passphrase change,
+relay mailboxes, Arti onion services, invites and Olm E2EE, multi-device,
+sealed sender and rate limits, private-Tor e2e tests and five-platform CI, plus
+a terminal UI. See [CHANGELOG.md](CHANGELOG.md).
+
+Next:
+
+- an independent security audit;
+- Android and iOS app shells (UniFFI bindings, platform key stores, background fetch);
+- onion client authorization once it is stable in Arti;
+- reproducible builds for more platforms;
+- an English TUI.
+
+## Contributing and security
+
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md), not in public issues.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option. Unless you explicitly state
+otherwise, any contribution intentionally submitted for inclusion in this
+project by you, as defined in the Apache-2.0 license, shall be dual licensed as
+above, without any additional terms or conditions.

@@ -1,0 +1,4 @@
+# Exact compiler for every build (local Docker, CI, reproducible releases).
+# Keep in sync with the pinned image in docker/*Dockerfile*.
+[toolchain]
+channel = "1.100.0"

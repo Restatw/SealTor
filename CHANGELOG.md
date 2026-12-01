@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/) (before 1.0, minor versions may
+break compatibility).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-01
+
+First public release. Not yet audited — do not use for sensitive communication.
+
+### Added
+
+- Tor onion services through Arti: every device has a stable `.onion` address; memory-only relay mailboxes for offline devices.
+- One-time invites, Olm (vodozemac) end-to-end encryption between all device pairs, safety numbers.
+- Multi-device accounts: link codes, a signed and versioned device list, revocation, message fan-out, sync of sent messages and contacts.
+- Sealed-sender envelopes padded to 1 / 4 / 16 / 64 KiB; mailbox registration with leases, mailbox rotation, rate limits on relays and clients.
+- Address and mailbox rotation on contact removal, device revocation and `/rotate`.
+- 24-word recovery phrase; promotion of a linked device to primary.
+- SQLCipher storage with Argon2id, passphrase change, optional OS key store (Keychain, Credential Manager, Secret Service).
+- Weekly fallback-key rotation.
+- `sealtor` command-line client, `sealtor-tui` terminal UI, `sealtor-relay`.
+- Builds for Linux, Windows, macOS, Android and iOS; reproducible Linux builds; cargo-fuzz targets and property tests;
+  end-to-end tests on a private Tor network (chutney); per-rule refusal tests; cargo-deny.
+- Documentation in English and 繁體中文: protocol, threat model, audit preparation.
+
+[Unreleased]: https://github.com/Restatw/SealTor/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Restatw/SealTor/releases/tag/v0.1.0

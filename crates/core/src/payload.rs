@@ -1,0 +1,84 @@
+//! What is inside a [`sealtor_proto::Sealed`] ciphertext.
+
+use sealtor_crypto::{DeviceBundle, DeviceCert, DeviceList};
+use sealtor_proto::{AccountId, Routes};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Payload {
+    /// Must equal the `Sealed` header's id (binds the header to the ciphertext).
+    pub message_id: Uuid,
+    pub sender_account: AccountId,
+    /// Monotonic per sending device.
+    pub counter: u64,
+    /// Sender wall clock in unix ms (display only).
+    pub sent_at_ms: u64,
+    /// Sender's hybrid logical clock (conversation order).
+    pub hlc: u64,
+    /// Present until the session is confirmed (the peer has replied), or when
+    /// the peer needs our keys again, so whichever of our messages arrives
+    /// first introduces us.
+    pub intro: Option<Intro>,
+    pub content: Content,
+}
+
+/// "Who I am and how to reach me", for a device that may not know us yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Intro {
+    pub bundle: DeviceBundle,
+    /// The account's current device list; must contain `bundle`'s device.
+    pub list: DeviceList,
+    /// One-time token from the recipient's invite, if we were invited.
+    pub token: Option<[u8; 16]>,
+    pub routes: Routes,
+}
+
+/// Everything another device needs to talk to one device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeviceInfo {
+    pub bundle: DeviceBundle,
+    pub routes: Routes,
+    /// Their invite token, while our account has not been accepted yet.
+    pub intro_token: Option<[u8; 16]>,
+}
+
+/// A contact as one of our devices knows it (sent to our other devices).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ContactSync {
+    pub account: AccountId,
+    pub name: String,
+    pub verified: bool,
+    pub list: Option<DeviceList>,
+    pub devices: Vec<DeviceInfo>,
+}
+
+/// Primary device → new device: "you are now a device of this account".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Link {
+    /// From the new device's link code: proves the primary saw it.
+    pub token: [u8; 16],
+    /// The new device's cert, signed by the account key.
+    pub cert: DeviceCert,
+    pub list: DeviceList,
+    /// The account's other devices (besides the sender, who introduces itself).
+    pub devices: Vec<DeviceInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Content {
+    Text(String),
+    /// Our current routes (sent on change, and as the contact request).
+    Routes(Routes),
+    /// Our account's devices changed (link / revoke).
+    DeviceList(DeviceList),
+    // ---- between devices of the same account only ----
+    /// Copy of a message one of our devices sent to `peer`.
+    SentText {
+        peer: AccountId,
+        text: String,
+    },
+    Contact(ContactSync),
+    ContactRemoved(AccountId),
+    Link(Link),
+}

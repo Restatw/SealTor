@@ -1,0 +1,232 @@
+# SealTor Protocol Specification (protocol v6, database schema v8)
+
+**English** | [繁體中文](zh-TW/PROTOCOL.md)
+
+This document describes the wire format, the cryptographic structures and **every
+receiver-side validation rule**. It is the reference an audit checks the
+implementation against. Any mismatch between code and this document is a bug,
+whichever side is wrong.
+
+Notation: `‖` concatenation; `BE64(x)` 8-byte big-endian; `postcard(x)`
+[postcard](https://docs.rs/postcard) serialization; `H16(pk)` the first 16 bytes
+of a 32-byte public key (`AccountId` / `DeviceId`, used only as a lookup key —
+every trust decision compares full public keys).
+
+---
+
+## 1. Keys and identities
+
+| Key | Algorithm | Stored | Purpose |
+|---|---|---|---|
+| AccountKey | Ed25519 | encrypted database of the **primary device only** | signs DeviceCert, DeviceList |
+| DeviceKey | Ed25519 | encrypted database of each device | signs DeviceBundle; converted to X25519 to open sealed-sender envelopes |
+| Olm identity / fallback | Curve25519 (vodozemac) | Olm account pickle (in the encrypted database) | Olm 3DH session setup |
+| Onion service key | Ed25519 seed | encrypted database | stable `.onion` address, rotatable |
+| Mailbox fetch secret | 32 random bytes | encrypted database | proves mailbox ownership to a relay |
+| Database key | Argon2id(passphrase, salt) or 32 bytes from the platform key store | never on disk | SQLCipher raw key |
+
+### 1.1 DeviceCert (account → device)
+```
+signed = "sealtor-device-cert-v1" ‖ account_pub ‖ device_pub ‖ BE64(issued_at_ms) ‖ device_name(UTF-8)
+DeviceCert { account_pub, device_pub, device_name, issued_at_ms, signature = Ed25519(AccountKey, signed) }
+```
+
+### 1.2 DeviceBundle (device → Olm keys)
+```
+signed = "sealtor-device-bundle-v1" ‖ device_pub ‖ olm_identity ‖ olm_fallback
+DeviceBundle { cert, olm_identity, olm_fallback, signature = Ed25519(DeviceKey, signed) }
+```
+`verify()` = the cert signature is valid **and** the bundle signature verifies under `cert.device_pub`.
+
+### 1.3 DeviceList (all current devices of an account)
+```
+devices are sorted and de-duplicated first
+signed = "sealtor-device-list-v1" ‖ account_pub ‖ BE64(version) ‖ BE64(len) ‖ device_pub_1 ‖ … ‖ device_pub_n
+DeviceList { account_pub, version, devices, signature = Ed25519(AccountKey, signed) }
+```
+- Versions only move forward: a receiver stores a list only if its `version` is **strictly greater** than the stored one (`set_device_list`).
+- Applying a new list deletes every device of that account whose `device_pub` is not on it (sessions, routes and outbox entries included).
+- `list_covers(list, bundle)` = list signature valid ∧ `list.account_pub == bundle.cert.account_pub` ∧ the list contains `bundle.cert.device_pub`.
+
+### 1.4 Safety number
+```
+(lo, hi) = the two account_pub values, sorted bytewise
+h = SHA-512("sealtor-safety-number-v1" ‖ lo ‖ hi)
+safety number = the first 12 groups of 5 bytes of h; each group (big-endian integer mod 100000), zero-padded to 5 digits, space-separated
+```
+
+---
+
+## 2. Wire format
+
+Each connection carries a sequence of frames: `BE32(length) ‖ postcard(Frame)`, at most 256 KiB each.
+
+```
+Frame =
+  Hello { version: u16 }                 first frame from the connecting side (client↔client); version must be 6
+  Envelope { envelope: bytes }           one sealed-sender envelope
+  Ack { message_id }                     the receiver has persisted the message
+  Reject { message_id, reason }          permanent refusal; the sender stops retrying
+  Error { reason }                       protocol error; the connection is closed afterwards
+  MailboxPut { mailbox_id, blob }        → MailboxPutOk | Error
+  MailboxFetch { secret, max }           → MailboxItems { items: [{seq, blob}] } (does not delete; also registers / renews the mailbox)
+  MailboxAck { secret, up_to_seq }       → MailboxAckOk (deletes seq ≤ up_to_seq)
+  MailboxClose { secret }                → MailboxClosed (deletes the whole mailbox)
+```
+`mailbox_id = SHA-256("sealtor-mailbox-v1" ‖ secret)[..16]`.
+
+### 2.1 Sealed-sender envelope
+```
+inner      = postcard(Sealed { message_id, sender_device, recipient_device, kind: u8, ciphertext })
+padded     = BE32(len(inner)) ‖ inner ‖ 0x00…   padded to bucket − 48 bytes
+bucket     ∈ {1024, 4096, 16384, 65536}, the smallest that fits
+R          = recipient device's Ed25519 public key converted to Montgomery form (small-order points rejected)
+e          = 32 random bytes; E = X25519(e, basepoint)
+S          = X25519(e, R); rejected if all zero
+okm        = HKDF-SHA256(salt = E ‖ recipient_device_pub, ikm = S, info = "sealtor-sealed-sender-v1", 44 bytes)
+key, nonce = okm[0..32], okm[32..44]
+envelope   = E ‖ ChaCha20-Poly1305(key, nonce, aad = "sealtor-sealed-sender-v1", padded)
+```
+Receiver: the length must equal a bucket; a decryption failure, an out-of-range
+length field, or non-zero padding → discard. The private side uses
+`SigningKey::to_scalar_bytes()` (same as libsodium
+`crypto_sign_ed25519_sk_to_curve25519`).
+
+### 2.2 Olm layer
+- vodozemac Olm (`SessionConfig::version_1()`), one double ratchet per device pair.
+- New sessions use the peer bundle's identity + **fallback** key (there is no one-time-key server).
+- The fallback key rotates every 7 days: the bundle is re-signed and every known device is marked as needing a re-introduction, so the new bundle goes out with the next message.
+  The replaced key is kept for one more period (covering 7-day invites and messages in flight) and then deleted, so any fallback private key is usable for at most 14 days.
+- `kind` 0 = pre-key message (creates a session), 1 = normal message.
+- Each message is encrypted exactly once: the ciphertext (envelope) is stored in the outbox and resent unchanged, so retries never advance the ratchet.
+
+### 2.3 Payload (Olm plaintext)
+```
+Payload {
+  message_id,            must equal Sealed.message_id
+  sender_account,        H16(sender account public key)
+  counter, sent_at_ms, hlc,
+  intro: Option<Intro>,  attached while the session is unconfirmed (nothing received from the peer yet) or the peer needs a re-introduction
+  content: Content,
+}
+Intro { bundle: DeviceBundle, list: DeviceList, token: Option<[u8;16]>, routes: Routes }
+Routes { version, address: Option<String>, mailboxes: [(relay address, mailbox_id)] }
+
+Content =
+  Text(String)                              text for a contact
+  Routes(Routes)                            my routes (on change, or as a contact request / introduction)
+  DeviceList(DeviceList)                    my account's devices changed
+  SentText { peer, text }                   ┐
+  Contact(ContactSync)                      │ only from other devices of my own account
+  ContactRemoved(AccountId)                 ┘
+  Link(Link)                                only to a new device waiting to be linked
+ContactSync { account, name, verified, list: Option<DeviceList>, devices: [DeviceInfo] }
+DeviceInfo  { bundle, routes, intro_token: Option<[u8;16]> }
+Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
+```
+
+---
+
+## 3. Codes exchanged out of band
+
+| Code | Format | Content | Validity |
+|---|---|---|---|
+| Invite | `sealtor4:` + base64url(postcard(Invite)) | `Invite { bundle, list, token, routes(version 0) }` | 7 days, bound to the first **account** that redeems it |
+| Link code | `sealtor-link1:` + base64url(postcard(LinkRequest)) | `LinkRequest { bundle, token, routes }` | 10 minutes |
+
+- Decoding an invite verifies the bundle signature and `list_covers(list, bundle)`.
+- When the inviter has a relay mailbox, the invite does **not** contain the onion address (it is only sent to accepted contacts, inside the encrypted channel).
+- A link code's bundle is signed by a throwaway temporary account of the new device; the primary trusts only its `device_pub` and Olm public keys (bound by the device key signature).
+
+---
+
+## 4. Receiver processing (`e2ee::open`)
+
+All checks complete **before any write**; writes happen in a single transaction
+(`Store::atomic`). If any check fails → refuse (direct connections get `Reject`;
+mailbox items are dropped) and the database is unchanged.
+
+### 4.1 Unsealing and decryption
+1. Open the envelope (§2.1). On failure: direct connections get `Error` and are closed; mailbox items are dropped.
+2. `recipient_device` = this device, and `sender_device` ≠ this device.
+3. De-duplication: same `message_id` from the same sender device already stored → `Ack`, no processing; same id from a different sender device → refuse.
+4. Decryption:
+   - known sender device: try the stored sessions in turn (for a pre-key message only the one with a matching session id);
+   - otherwise, for a pre-key message: create an inbound session from the local Olm account. Success means the sender really holds that identity key (recorded as `new_session_key`).
+   - otherwise refuse.
+5. `Payload` decodes, and `payload.message_id == Sealed.message_id`.
+6. If there is an `intro`: the bundle signature is valid, `H16(cert.device_pub) == sender_device`, `H16(cert.account_pub) == sender_account`, and `list_covers(intro.list, intro.bundle)`.
+
+### 4.2 Link messages (`Content::Link`)
+Processed only when the sender device is unknown and `sender_account` ≠ this account, and additionally:
+- there is an intro and `new_session_key == intro.bundle.olm_identity`;
+- this device has an unexpired link token equal to `link.token`;
+- this device has no contacts and no other devices of its own;
+- `link.cert` has a valid signature, `cert.device_pub == this device's key`, `cert.account_pub == intro.bundle.cert.account_pub`;
+- `link.list` has a valid signature, belongs to the same account, and contains both this device and the sender device;
+- `H16(cert.account_pub) == sender_account`.
+
+On success: switch to the new account (device key and Olm keys unchanged; the
+bundle is re-signed with the new cert), store the list, the primary device
+(marked for re-introduction) and every entry of `link.devices` that verifies, and
+introduce ourselves to them.
+
+### 4.3 Authorization of ordinary messages
+Let `account = sender_account`, `is_self = (account == this account)`, `row` =
+the contact row of that account (the hidden self row for our own account).
+
+| Case | Conditions |
+|---|---|
+| **Known device** | the stored account = `account`; with an intro, its cert's device_pub and account_pub must equal the stored cert's; for a new session, `new_session_key` must equal the Olm identity in the intro (or the stored one without an intro — the intro bundle is signed by the same device key, so a device may change its Olm keys); if a stored list exists, the device must be on it |
+| **New device of a known account** | an intro is required; `new_session_key == intro.bundle.olm_identity`; the cert's account_pub = the known account key (for our own account, the local cert's account_pub); the device must be on the newer of the stored list and the intro list |
+| **Unknown account** | an intro is required and the account is not our own; `new_session_key == intro.bundle.olm_identity`; intro.token must redeem a local invite token that is unexpired and not used by another account |
+| Unknown device without an intro | refuse |
+
+Content restrictions:
+- `Text` must not come from one of our own devices;
+- `SentText`, `Contact`, `ContactRemoved` only from our own devices, and `Contact` / `ContactRemoved` must not point at our own account;
+- `DeviceList`: its account_pub must equal the sender account key and its signature must be valid;
+- `Link` is handled by §4.2 and always refused here.
+
+### 4.4 Applying (in the same transaction)
+1. Unknown account: create the contact (name taken from the device name, keeping only alphanumerics and `-_`, at most 32 characters, with a suffix on collisions).
+2. The intro list → `apply_device_list`; the intro bundle and routes → stored (routes only overwrite when newer).
+3. Content:
+   - `Routes`: update the sender device's address and mailboxes (when newer);
+   - `DeviceList`: `apply_device_list`; if a new list of our own account no longer contains this device, emit a "this device was removed" event;
+   - `Contact`: merge — the first 16 bytes of the account key must equal `account`; devices must pass the bundle signature check, belong to that account and be on its list; newly learned devices receive our introduction;
+   - `ContactRemoved`: delete that contact and rotate our own routes (§5).
+4. Store the Olm session (and the updated Olm account) and the message (`SentText` is stored as a message "sent by me" in that conversation).
+5. If the sender device was previously unknown: send back our routes (this also confirms the session).
+6. If the device set of a contact (not our own account) changed: sync that contact to our other devices.
+
+---
+
+## 5. Routes and mailboxes
+
+- Route versions come from an HLC tick and are always > 0; invites carry version 0, so any update overrides them.
+- **Rotation** (`/rotate`, removing a contact, revoking a device, receiving `ContactRemoved`): a new mailbox per relay (old ones are marked retired), and in full mode a new onion key; the new routes are sent encrypted to every remaining contact device and to our other devices.
+- Retired mailboxes are still read for 24 hours, then closed with `MailboxClose` and deleted locally.
+- Relay side: `MailboxFetch` registers or renews a mailbox (30-day lease); deposits to unregistered or expired mailboxes are refused.
+
+## 6. Relay limits (defaults)
+
+| Item | Value |
+|---|---|
+| Concurrent connections | 1024 |
+| Frame rate per connection | burst 500, 50/s |
+| Deposit rate per mailbox | burst 300, 2/s |
+| Single blob | 64 KiB |
+| Items per mailbox | 1000 |
+| Total memory | 256 MiB |
+| Item lifetime | 7 days |
+| Mailbox lease | 30 days |
+
+Client onion listener: 32 concurrent connections; per connection burst 200, 20 envelopes/s.
+
+## 7. Local storage
+
+- SQLCipher 4 with a raw key (SQLCipher's built-in PBKDF2 is not used).
+- Passphrase mode: Argon2id, desktop default m = 64 MiB, t = 3, p = 1; salt and parameters are stored in `sealtor.kdf` (not secret).
+- Changing the passphrase: write `sealtor.kdf.new` → rekey → rename; a crash midway is recovered automatically on the next open.
+- All writes are wrapped in SAVEPOINT transactions; a message and its Olm state commit or roll back together.

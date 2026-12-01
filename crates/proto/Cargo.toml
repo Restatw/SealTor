@@ -1,0 +1,20 @@
+[package]
+name = "sealtor-proto"
+description = "Wire format: frames, envelopes, length-prefixed codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability / 回報安全漏洞
+    url: https://github.com/Restatw/SealTor/security/advisories/new
+    about: Please report vulnerabilities privately, not as public issues. 請私下回報，不要開公開 issue。

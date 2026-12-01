@@ -1,0 +1,34 @@
+# Overlay: run the demo network over real Tor onion services (public Tor network).
+#
+#   docker/tor-setup.sh                                    # once: relay key + .env
+#   docker compose -f docker-compose.yml -f docker-compose.tor.yml up -d --build relay client-a client-b
+#
+# First start bootstraps Tor (~30-60 s); a new onion service needs another
+# ~30-60 s before others can reach it. Client Tor state persists in their volumes;
+# the relay's lives in tmpfs and is rebuilt on every start.
+
+services:
+  relay:
+    environment:
+      SEALTOR_RELAY_TRANSPORT: tor
+      SEALTOR_RELAY_HS_KEY_FILE: /run/secrets/relay_hs_key
+    secrets: [relay_hs_key]
+
+  client-a:
+    environment:
+      SEALTOR_TRANSPORT: tor
+      SEALTOR_RELAY: ${RELAY_ONION:?run docker/tor-setup.sh first}
+
+  client-b:
+    environment:
+      SEALTOR_TRANSPORT: tor
+      SEALTOR_RELAY: ${RELAY_ONION:?run docker/tor-setup.sh first}
+
+  client-c-mobile:
+    environment:
+      SEALTOR_TRANSPORT: tor
+      SEALTOR_RELAY: ${RELAY_ONION:?run docker/tor-setup.sh first}
+
+secrets:
+  relay_hs_key:
+    file: ./dev-secrets/relay_hs_key

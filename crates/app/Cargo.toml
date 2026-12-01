@@ -1,0 +1,24 @@
+[package]
+name = "sealtor-app"
+description = "Shared startup for SealTor desktop front ends (CLI, TUI): unlocking, key store, Tor bootstrap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+tor = ["sealtor-transport/tor"]
+# Database key in the OS credential store instead of a passphrase.
+os-keystore = ["sealtor-platform/os-keystore"]
+
+[dependencies]
+sealtor-core.workspace = true
+sealtor-transport.workspace = true
+sealtor-platform.workspace = true
+anyhow.workspace = true
+rpassword = "7"
+zeroize.workspace = true
+rand_core.workspace = true

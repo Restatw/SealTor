@@ -1,0 +1,20 @@
+name: Feature request / 功能建議
+description: Suggest an idea or an improvement.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / 想解決的問題
+      description: What are you trying to do, and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal / 建議的做法
+  - type: textarea
+    id: privacy
+    attributes:
+      label: Privacy and security impact / 隱私與安全影響
+      description: Does this reveal new metadata, change the protocol, or affect the threat model?

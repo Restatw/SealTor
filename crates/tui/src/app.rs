@@ -1,0 +1,671 @@
+//! UI state: the transcript, the input line with its completion popup, and
+//! the network status shown in the header. Pure state; drawing is in `ui`.
+
+use crate::commands::{self, Arg, COMMANDS, Out, dim};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use sealtor_app::clean;
+use sealtor_core::Event;
+use std::collections::{BTreeMap, HashMap};
+use uuid::Uuid;
+
+/// Oldest transcript entries are dropped beyond this (they stay in the database).
+const MAX_ENTRIES: usize = 5000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    Pending,
+    Delivered,
+    Relayed,
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Who {
+    Me,
+    Them,
+    /// Sent by another device of our account.
+    MyOtherDevice,
+}
+
+pub enum Entry {
+    Msg {
+        time: u64,
+        who: Who,
+        /// The contact this message is with.
+        peer: String,
+        body: String,
+        status: Option<Status>,
+        id: Option<Uuid>,
+    },
+    /// What the user typed (echoed like a prompt).
+    Input(String),
+    Lines(Vec<Line<'static>>),
+}
+
+#[derive(Default)]
+pub enum Tor {
+    #[default]
+    Off,
+    Starting(u8, String),
+    Ready,
+    Failed(String),
+}
+
+#[derive(Default)]
+pub struct Net {
+    pub tor: Tor,
+    pub listening: Option<String>,
+    /// Relay address → last known reachability.
+    pub relays: BTreeMap<String, bool>,
+    pub started: bool,
+}
+
+/// What the main loop must do after a key press.
+pub enum Action {
+    None,
+    Quit,
+    /// Run this input as a background command.
+    Run(String),
+    /// Send `text` to `to` in the background.
+    Send {
+        to: String,
+        text: String,
+    },
+}
+
+pub struct App {
+    pub device: String,
+    pub primary: bool,
+    pub mobile: bool,
+    pub entries: Vec<Entry>,
+    pub input: Vec<char>,
+    pub cursor: usize,
+    /// Rows scrolled up from the bottom (0 = follow new output).
+    pub scroll: usize,
+    pub chat: Option<String>,
+    pub contacts: Vec<String>,
+    pub unread: BTreeMap<String, usize>,
+    pub net: Net,
+    pub busy: usize,
+    pub tick: usize,
+    pub popup_sel: usize,
+    /// Text to put on the clipboard on the next draw.
+    pub clipboard: Option<String>,
+    history: Vec<String>,
+    history_pos: Option<usize>,
+    /// Statuses that arrived before the message entry did.
+    early_status: HashMap<Uuid, Status>,
+}
+
+impl App {
+    pub fn new(device: String, primary: bool, mobile: bool) -> Self {
+        Self {
+            device,
+            primary,
+            mobile,
+            entries: Vec::new(),
+            input: Vec::new(),
+            cursor: 0,
+            scroll: 0,
+            chat: None,
+            contacts: Vec::new(),
+            unread: BTreeMap::new(),
+            net: Net::default(),
+            busy: 0,
+            tick: 0,
+            popup_sel: 0,
+            clipboard: None,
+            history: Vec::new(),
+            history_pos: None,
+            early_status: HashMap::new(),
+        }
+    }
+
+    pub fn push(&mut self, mut e: Entry) {
+        // A delivery report may have arrived before the message entry.
+        if let Entry::Msg {
+            id: Some(id),
+            status: status @ Some(Status::Pending),
+            ..
+        } = &mut e
+            && let Some(early) = self.early_status.remove(id)
+        {
+            *status = Some(early);
+        }
+        self.entries.push(e);
+        if self.entries.len() > MAX_ENTRIES {
+            self.entries.drain(..self.entries.len() - MAX_ENTRIES);
+        }
+    }
+
+    pub fn lines(&mut self, lines: Vec<Line<'static>>) {
+        self.push(Entry::Lines(lines));
+    }
+
+    pub fn note(&mut self, s: impl Into<String>) {
+        self.lines(vec![dim(format!("• {}", s.into()))]);
+    }
+
+    pub fn warn(&mut self, s: impl Into<String>) {
+        self.lines(vec![Line::styled(
+            format!("! {}", s.into()),
+            Style::new().fg(Color::Yellow),
+        )]);
+    }
+
+    pub fn error(&mut self, s: impl Into<String>) {
+        self.lines(vec![Line::styled(
+            format!("✗ {}", s.into()),
+            Style::new().fg(Color::Red),
+        )]);
+    }
+
+    pub fn set_status(&mut self, id: Uuid, new: Status) {
+        for e in self.entries.iter_mut().rev() {
+            if let Entry::Msg {
+                id: Some(i),
+                status: Some(s),
+                ..
+            } = e
+                && *i == id
+            {
+                // "Delivered" is final; a later "relayed" for another device doesn't undo it.
+                if *s != Status::Delivered {
+                    *s = new;
+                }
+                return;
+            }
+        }
+        self.early_status.insert(id, new);
+    }
+
+    pub fn apply(&mut self, out: Out) {
+        match out {
+            Out::Lines(l) => self.lines(l),
+            Out::Entries(es) => es.into_iter().for_each(|e| self.push(e)),
+            Out::Contacts(c) => self.contacts = c,
+            Out::Chat(name) => {
+                self.unread.remove(&name);
+                self.chat = Some(name);
+            }
+            Out::Copy(text) => self.clipboard = Some(text),
+        }
+    }
+
+    /// Turns a core event into transcript entries / status changes.
+    pub fn event(&mut self, ev: Event) -> bool {
+        let mut contacts_changed = false;
+        match ev {
+            Event::Listening { address } => {
+                self.note(format!("開始接受連線：{address}"));
+                self.net.listening = Some(address);
+            }
+            Event::MessageReceived {
+                from,
+                message_id,
+                body,
+                sent_at_ms,
+            } => {
+                if self.chat.as_deref() != Some(from.as_str()) {
+                    *self.unread.entry(from.clone()).or_default() += 1;
+                }
+                self.push(Entry::Msg {
+                    time: sent_at_ms,
+                    who: Who::Them,
+                    peer: clean(&from),
+                    body: clean(&body),
+                    status: None,
+                    id: Some(message_id),
+                });
+            }
+            Event::MessageDelivered { message_id, .. } => self.set_status(message_id, Status::Delivered),
+            Event::MessageRelayed { message_id, .. } => self.set_status(message_id, Status::Relayed),
+            Event::RelayStatus { relay, reachable } => {
+                if reachable {
+                    self.note(format!("relay {relay} 可連線"));
+                } else {
+                    self.warn(format!("relay {relay} 無法連線"));
+                }
+                self.net.relays.insert(relay, reachable);
+            }
+            Event::ContactAutoAdded { name } => {
+                let name = clean(&name);
+                self.note(format!(
+                    "{name} 接受了你的邀請，已加為聯絡人（尚未驗證：/verify {name}）"
+                ));
+                contacts_changed = true;
+            }
+            Event::SentFromOtherDevice {
+                to,
+                message_id,
+                body,
+                sent_at_ms,
+            } => self.push(Entry::Msg {
+                time: sent_at_ms,
+                who: Who::MyOtherDevice,
+                peer: clean(&to),
+                body: clean(&body),
+                status: None,
+                id: Some(message_id),
+            }),
+            Event::ContactSynced { name } => {
+                self.note(format!("聯絡人 {} 已從你的其他裝置同步過來", clean(&name)));
+                contacts_changed = true;
+            }
+            Event::ContactRemoved { name } => {
+                let name = clean(&name);
+                self.note(format!("聯絡人 {name} 已在你的其他裝置上刪除"));
+                if self.chat.as_deref() == Some(name.as_str()) {
+                    self.chat = None;
+                }
+                contacts_changed = true;
+            }
+            Event::Linked { account } => {
+                self.note(format!("本機已加入帳號 {account}，聯絡人與裝置同步中"));
+                self.primary = false;
+                contacts_changed = true;
+            }
+            Event::Warning(w) => self.warn(w),
+        }
+        contacts_changed
+    }
+
+    // ── input ────────────────────────────────────────────────────────────
+
+    pub fn input_string(&self) -> String {
+        self.input.iter().collect()
+    }
+
+    /// Completion candidates for the current input: `(replacement, label, help)`.
+    pub fn completions(&self) -> Vec<(String, String, String)> {
+        let text = self.input_string();
+        if !text.starts_with('/') || self.cursor != self.input.len() {
+            return Vec::new();
+        }
+        match text.split_once(' ') {
+            None => COMMANDS
+                .iter()
+                .filter(|c| c.name.starts_with(&text))
+                .map(|c| (c.name.to_owned(), c.usage.to_owned(), c.help.to_owned()))
+                .collect(),
+            Some((cmd, arg)) if !arg.contains(' ') => {
+                let Some(c) = commands::find(cmd) else {
+                    return Vec::new();
+                };
+                if c.arg != Arg::Contact {
+                    return Vec::new();
+                }
+                self.contacts
+                    .iter()
+                    .filter(|n| n.starts_with(arg) && n.as_str() != arg)
+                    .map(|n| {
+                        let unread = self.unread.get(n).map(|u| format!("{u} 則未讀")).unwrap_or_default();
+                        (format!("{cmd} {n}"), n.clone(), unread)
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn set_input(&mut self, s: &str) {
+        self.input = s.chars().collect();
+        self.cursor = self.input.len();
+        self.popup_sel = 0;
+    }
+
+    pub fn paste(&mut self, s: &str) {
+        // Pasted newlines would submit; a pasted code should stay one line.
+        let s: String = s
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        for c in s.chars().filter(|c| !c.is_control()) {
+            self.input.insert(self.cursor, c);
+            self.cursor += 1;
+        }
+        self.popup_sel = 0;
+    }
+
+    pub fn key(&mut self, k: KeyEvent, page: usize) -> Action {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let completions = self.completions();
+        match k.code {
+            KeyCode::Char('c') | KeyCode::Char('d') if ctrl => return Action::Quit,
+            KeyCode::Char('l') if ctrl => self.clear(),
+            KeyCode::Char('u') if ctrl => self.set_input(""),
+            KeyCode::Char('a') if ctrl => self.cursor = 0,
+            KeyCode::Char('e') if ctrl => self.cursor = self.input.len(),
+            KeyCode::Char(c) if !ctrl => {
+                self.input.insert(self.cursor, c);
+                self.cursor += 1;
+                self.popup_sel = 0;
+                self.history_pos = None;
+            }
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                self.input.remove(self.cursor);
+                self.popup_sel = 0;
+            }
+            KeyCode::Delete if self.cursor < self.input.len() => {
+                self.input.remove(self.cursor);
+            }
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.input.len()),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End if self.input.is_empty() => self.scroll = 0,
+            KeyCode::End => self.cursor = self.input.len(),
+            KeyCode::PageUp => self.scroll += page.max(1),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(page.max(1)),
+            KeyCode::Esc => {
+                if self.input.is_empty() {
+                    self.scroll = 0;
+                }
+                self.set_input("");
+            }
+            KeyCode::Up if !completions.is_empty() => {
+                self.popup_sel = (self.popup_sel + completions.len() - 1) % completions.len();
+            }
+            KeyCode::Down if !completions.is_empty() => {
+                self.popup_sel = (self.popup_sel + 1) % completions.len();
+            }
+            KeyCode::Up => self.history_step(true),
+            KeyCode::Down => self.history_step(false),
+            KeyCode::Tab if !completions.is_empty() => {
+                let (repl, ..) = &completions[self.popup_sel.min(completions.len() - 1)].clone();
+                self.set_input(&format!("{repl} "));
+            }
+            KeyCode::Enter => {
+                let text = self.input_string();
+                let picked = completions
+                    .get(self.popup_sel.min(completions.len().saturating_sub(1)))
+                    .map(|(repl, ..)| repl.clone());
+                let line = match picked {
+                    // Typing a command name: a command typed in full runs as is;
+                    // a partial one picks the highlighted entry, and stops there
+                    // if that entry still needs arguments.
+                    Some(repl) if !text.contains(' ') => {
+                        if commands::find(&text).is_some() {
+                            text
+                        } else if commands::find(&repl).is_some_and(|c| c.usage.contains('<')) {
+                            self.set_input(&format!("{repl} "));
+                            return Action::None;
+                        } else {
+                            repl
+                        }
+                    }
+                    // Typing a contact name: an exact name wins over the popup.
+                    Some(_) if self.contacts.iter().any(|n| text.ends_with(&format!(" {n}"))) => text,
+                    Some(repl) if repl.starts_with("/msg ") => {
+                        self.set_input(&format!("{repl} "));
+                        return Action::None;
+                    }
+                    Some(repl) => repl,
+                    None => text,
+                };
+                self.set_input("");
+                return self.submit(line.trim().to_owned());
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn history_step(&mut self, back: bool) {
+        if self.history.is_empty() {
+            return;
+        }
+        let pos = match (self.history_pos, back) {
+            (None, true) => self.history.len() - 1,
+            (None, false) => return,
+            (Some(p), true) => p.saturating_sub(1),
+            (Some(p), false) if p + 1 >= self.history.len() => {
+                self.history_pos = None;
+                return self.set_input("");
+            }
+            (Some(p), false) => p + 1,
+        };
+        self.history_pos = Some(pos);
+        let s = self.history[pos].clone();
+        self.set_input(&s);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.scroll = 0;
+    }
+
+    fn submit(&mut self, line: String) -> Action {
+        self.history_pos = None;
+        if line.is_empty() {
+            return Action::None;
+        }
+        if self.history.last() != Some(&line) {
+            self.history.push(line.clone());
+        }
+        self.scroll = 0;
+        if !line.starts_with('/') {
+            return match self.chat.clone() {
+                Some(to) => Action::Send { to, text: line },
+                None => {
+                    self.error("還沒選擇對話對象：先 /chat <名字>，或用 /msg <名字> <文字>");
+                    Action::None
+                }
+            };
+        }
+        // Don't echo commands whose arguments are secrets.
+        let cmd = line.split(' ').next().unwrap_or_default();
+        if cmd == "/recover" {
+            self.push(Entry::Input("/recover ••••".into()));
+        } else {
+            self.push(Entry::Input(shorten_codes(&line)));
+        }
+        match cmd {
+            "/quit" | "/exit" | "/q" => Action::Quit,
+            "/help" | "/?" => {
+                self.lines(commands::help());
+                Action::None
+            }
+            "/clear" => {
+                self.clear();
+                Action::None
+            }
+            "/chat" if line.trim() == "/chat" => {
+                match self.chat.take() {
+                    Some(n) => self.note(format!("已離開與 {n} 的對話")),
+                    None => self.note("用法：/chat <名字>"),
+                }
+                Action::None
+            }
+            "/status" => {
+                self.status();
+                Action::None
+            }
+            _ => Action::Run(line),
+        }
+    }
+
+    fn status(&mut self) {
+        use commands::kv;
+        let tor = match &self.net.tor {
+            Tor::Off => "未使用（TCP 開發模式）".to_owned(),
+            Tor::Starting(p, what) => format!("啟動中 {p}%：{what}"),
+            Tor::Ready => "已就緒".to_owned(),
+            Tor::Failed(e) => format!("失敗：{e}"),
+        };
+        let mut lines = vec![
+            kv(
+                "裝置",
+                format!(
+                    "{}（{}）",
+                    self.device,
+                    if self.primary { "主裝置" } else { "已連結裝置" }
+                ),
+                8,
+            ),
+            kv(
+                "模式",
+                if self.mobile {
+                    "行動（不接受直連，只用 relay）"
+                } else {
+                    "完整（onion 直連 + relay）"
+                },
+                8,
+            ),
+            kv("Tor", tor, 8),
+            kv(
+                "onion",
+                self.net.listening.clone().unwrap_or_else(|| {
+                    if self.mobile {
+                        "無（行動模式）".into()
+                    } else {
+                        "發布中…".into()
+                    }
+                }),
+                8,
+            ),
+        ];
+        if self.net.relays.is_empty() {
+            lines.push(kv("relay", "尚無狀態（/relay 列出設定）", 8));
+        }
+        for (r, ok) in &self.net.relays {
+            lines.push(Line::from(vec![
+                Span::styled("relay     ", Style::new().fg(Color::DarkGray)),
+                Span::styled(
+                    if *ok { "● " } else { "○ " },
+                    Style::new().fg(if *ok { Color::Green } else { Color::Red }),
+                ),
+                Span::raw(r.clone()),
+            ]));
+        }
+        self.lines(lines);
+    }
+}
+
+/// Shortens long tokens (invites, link codes) in the echoed input.
+fn shorten_codes(line: &str) -> String {
+    line.split(' ')
+        .map(|w| {
+            let n = w.chars().count();
+            if n > 48 {
+                format!("{}…（{n} 字）", w.chars().take(20).collect::<String>())
+            } else {
+                w.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::crossterm::event::KeyEvent;
+
+    fn typed(app: &mut App, s: &str) -> Action {
+        let mut last = Action::None;
+        for c in s.chars() {
+            last = app.key(KeyEvent::from(KeyCode::Char(c)), 10);
+        }
+        last
+    }
+
+    fn enter(app: &mut App) -> Action {
+        app.key(KeyEvent::from(KeyCode::Enter), 10)
+    }
+
+    fn app() -> App {
+        let mut a = App::new("me".into(), true, false);
+        a.contacts = vec!["bob".into(), "bobby".into(), "carol".into()];
+        a
+    }
+
+    #[test]
+    fn partial_command_completes_before_running() {
+        let mut a = app();
+        typed(&mut a, "/ve");
+        assert!(matches!(enter(&mut a), Action::None));
+        assert_eq!(a.input_string(), "/verify ");
+        // A command without arguments runs straight away.
+        let mut a = app();
+        typed(&mut a, "/cont");
+        assert!(matches!(enter(&mut a), Action::Run(l) if l == "/contacts"));
+    }
+
+    #[test]
+    fn contact_completion_and_exact_names() {
+        let mut a = app();
+        typed(&mut a, "/chat bo");
+        assert_eq!(a.completions().len(), 2);
+        a.key(KeyEvent::from(KeyCode::Down), 10);
+        assert!(matches!(enter(&mut a), Action::Run(l) if l == "/chat bobby"));
+        // "bob" typed in full wins over "bobby" in the popup.
+        let mut a = app();
+        typed(&mut a, "/info bob");
+        assert!(matches!(enter(&mut a), Action::Run(l) if l == "/info bob"));
+        // /msg stops after the name so the text can be typed.
+        let mut a = app();
+        typed(&mut a, "/msg ca");
+        assert!(matches!(enter(&mut a), Action::None));
+        assert_eq!(a.input_string(), "/msg carol ");
+    }
+
+    #[test]
+    fn plain_text_goes_to_the_open_chat() {
+        let mut a = app();
+        typed(&mut a, "hi");
+        assert!(matches!(enter(&mut a), Action::None), "no chat open yet");
+        a.apply(Out::Chat("bob".into()));
+        typed(&mut a, "hi there");
+        assert!(matches!(enter(&mut a), Action::Send { to, text } if to == "bob" && text == "hi there"));
+    }
+
+    #[test]
+    fn delivery_status_that_arrives_first_is_kept() {
+        let mut a = app();
+        let id = Uuid::new_v4();
+        a.set_status(id, Status::Delivered);
+        a.push(Entry::Msg {
+            time: 0,
+            who: Who::Me,
+            peer: "bob".into(),
+            body: "x".into(),
+            status: Some(Status::Pending),
+            id: Some(id),
+        });
+        assert!(matches!(
+            a.entries.last(),
+            Some(Entry::Msg {
+                status: Some(Status::Delivered),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn unread_counts_and_secret_echo() {
+        let mut a = app();
+        a.event(Event::MessageReceived {
+            from: "carol".into(),
+            message_id: Uuid::new_v4(),
+            body: "yo".into(),
+            sent_at_ms: 0,
+        });
+        assert_eq!(a.unread.get("carol"), Some(&1));
+        a.apply(Out::Chat("carol".into()));
+        assert!(a.unread.is_empty());
+        typed(&mut a, "/recover word word word");
+        enter(&mut a);
+        assert!(
+            a.entries
+                .iter()
+                .any(|e| matches!(e, Entry::Input(s) if s == "/recover ••••"))
+        );
+        assert_eq!(
+            shorten_codes(&format!("/add {} bob", "x".repeat(60))),
+            format!("/add {}…（60 字） bob", "x".repeat(20))
+        );
+    }
+}

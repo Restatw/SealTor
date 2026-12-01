@@ -1,0 +1,161 @@
+//! Forward-only migrations tracked with `PRAGMA user_version`.
+//! Never edit a released migration; append a new one.
+
+pub const MIGRATIONS: &[&str] = &[
+    // v1 — M1 baseline. Every message/outbox row is keyed by device for multi-device.
+    r#"
+    CREATE TABLE local_account (
+        id              INTEGER PRIMARY KEY CHECK (id = 1),
+        account_id      BLOB NOT NULL,
+        account_secret  BLOB NOT NULL,   -- TODO(M5): move to KeyStore / backup phrase
+        created_at_ms   INTEGER NOT NULL
+    );
+
+    CREATE TABLE local_device (
+        id              INTEGER PRIMARY KEY CHECK (id = 1),
+        device_id       BLOB NOT NULL,
+        device_secret   BLOB NOT NULL,
+        device_cert     BLOB NOT NULL,
+        name            TEXT NOT NULL,
+        send_counter    INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE contacts (
+        account_id      BLOB PRIMARY KEY,
+        name            TEXT NOT NULL UNIQUE,
+        verified        INTEGER NOT NULL DEFAULT 0,
+        created_at_ms   INTEGER NOT NULL
+    );
+
+    CREATE TABLE contact_devices (
+        device_id       BLOB PRIMARY KEY,
+        account_id      BLOB NOT NULL REFERENCES contacts(account_id) ON DELETE CASCADE,
+        device_cert     BLOB NOT NULL,
+        address         TEXT,            -- NULL: device has no inbound address (mobile mode)
+        last_seen_ms    INTEGER
+    );
+    CREATE INDEX contact_devices_account ON contact_devices(account_id);
+
+    CREATE TABLE messages (
+        message_id      BLOB PRIMARY KEY,
+        peer_account    BLOB NOT NULL,   -- conversation key
+        sender_account  BLOB NOT NULL,
+        sender_device   BLOB NOT NULL,
+        counter         INTEGER NOT NULL,
+        outgoing        INTEGER NOT NULL,
+        body            BLOB NOT NULL,
+        sent_at_ms      INTEGER NOT NULL,
+        received_at_ms  INTEGER,
+        state           INTEGER NOT NULL -- 0 pending, 1 delivered (>=1 device acked), 2 received
+    );
+    CREATE INDEX messages_peer_time ON messages(peer_account, sent_at_ms);
+
+    CREATE TABLE outbox (
+        message_id      BLOB NOT NULL REFERENCES messages(message_id) ON DELETE CASCADE,
+        target_device   BLOB NOT NULL,
+        attempts        INTEGER NOT NULL DEFAULT 0,
+        next_attempt_ms INTEGER NOT NULL,
+        PRIMARY KEY (message_id, target_device)
+    );
+
+    CREATE TABLE relays (
+        address         TEXT PRIMARY KEY,
+        mailbox_id      BLOB,
+        added_at_ms     INTEGER NOT NULL
+    );
+    "#,
+    // v2 — M2: hybrid logical clock as the conversation sort key.
+    r#"
+    ALTER TABLE messages ADD COLUMN hlc INTEGER NOT NULL DEFAULT 0;
+    UPDATE messages SET hlc = (sent_at_ms << 16) + (counter & 65535);
+    DROP INDEX messages_peer_time;
+    CREATE INDEX messages_peer_hlc ON messages(peer_account, hlc);
+    "#,
+    // v3 — M3: relay mailboxes (ours, with the fetch secret; contacts', id only).
+    r#"
+    DROP TABLE relays;
+
+    CREATE TABLE my_mailboxes (
+        relay_address   TEXT PRIMARY KEY,
+        mailbox_id      BLOB NOT NULL,
+        fetch_secret    BLOB NOT NULL,
+        added_at_ms     INTEGER NOT NULL
+    );
+
+    CREATE TABLE contact_mailboxes (
+        device_id       BLOB NOT NULL REFERENCES contact_devices(device_id) ON DELETE CASCADE,
+        relay_address   TEXT NOT NULL,
+        mailbox_id      BLOB NOT NULL,
+        PRIMARY KEY (device_id, relay_address)
+    );
+    "#,
+    // v4 — M3b: onion service identity seed of this device (fixed .onion address).
+    r#"
+    ALTER TABLE local_device ADD COLUMN service_key BLOB;
+    "#,
+    // v5 — M4: E2EE (Olm), versioned routes, one-time invites.
+    r#"
+    ALTER TABLE local_device ADD COLUMN olm_account TEXT;        -- vodozemac pickle (JSON)
+    ALTER TABLE local_device ADD COLUMN olm_bundle BLOB;         -- our signed public DeviceBundle
+    ALTER TABLE local_device ADD COLUMN routes_version INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE local_device ADD COLUMN last_address TEXT;       -- last address we listened on
+
+    ALTER TABLE contact_devices ADD COLUMN olm_identity BLOB;
+    ALTER TABLE contact_devices ADD COLUMN olm_fallback BLOB;
+    ALTER TABLE contact_devices ADD COLUMN intro_token BLOB;     -- their invite token we present
+    ALTER TABLE contact_devices ADD COLUMN routes_version INTEGER NOT NULL DEFAULT 0;
+
+    ALTER TABLE messages ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;   -- 0 text, 1 control
+    ALTER TABLE outbox ADD COLUMN sealed BLOB;                   -- ciphertext, encrypted once
+
+    CREATE TABLE olm_sessions (
+        device_id       BLOB NOT NULL REFERENCES contact_devices(device_id) ON DELETE CASCADE,
+        session_id      TEXT NOT NULL,
+        pickle          TEXT NOT NULL,
+        last_used_ms    INTEGER NOT NULL,
+        PRIMARY KEY (device_id, session_id)
+    );
+
+    CREATE TABLE invite_tokens (
+        token           BLOB PRIMARY KEY,
+        expires_at_ms   INTEGER NOT NULL,
+        used_by_device  BLOB             -- bound to the first device that redeems it
+    );
+
+    -- "verified" now means: safety number confirmed by the user.
+    UPDATE contacts SET verified = 0;
+    "#,
+    // v6 — M5: multi-device. Our own other devices live in `contact_devices`
+    // under a hidden "self" contact row, so sessions/routes/outbox work unchanged.
+    r#"
+    ALTER TABLE contacts ADD COLUMN is_self INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE contacts ADD COLUMN device_list BLOB;            -- newest signed DeviceList
+    ALTER TABLE contacts ADD COLUMN device_list_version INTEGER NOT NULL DEFAULT 0;
+
+    ALTER TABLE contact_devices ADD COLUMN bundle BLOB;          -- signed DeviceBundle (forwarded in syncs)
+    ALTER TABLE contact_devices ADD COLUMN send_intro INTEGER NOT NULL DEFAULT 1;  -- introduce us again
+
+    ALTER TABLE local_device ADD COLUMN link_token BLOB;         -- pending "link this device" code
+    ALTER TABLE local_device ADD COLUMN link_expires_ms INTEGER;
+
+    ALTER TABLE invite_tokens ADD COLUMN used_by_account BLOB;   -- invites now bind to an account
+    "#,
+    // v7 — M6: mailboxes can be rotated; old ones are drained, then closed.
+    r#"
+    CREATE TABLE my_mailboxes_v7 (
+        mailbox_id      BLOB PRIMARY KEY,
+        relay_address   TEXT NOT NULL,
+        fetch_secret    BLOB NOT NULL,
+        added_at_ms     INTEGER NOT NULL,
+        retired_at_ms   INTEGER          -- no longer advertised; closed after a grace period
+    );
+    INSERT INTO my_mailboxes_v7 (mailbox_id, relay_address, fetch_secret, added_at_ms)
+        SELECT mailbox_id, relay_address, fetch_secret, added_at_ms FROM my_mailboxes;
+    DROP TABLE my_mailboxes;
+    ALTER TABLE my_mailboxes_v7 RENAME TO my_mailboxes;
+    "#,
+    // v8 — fallback key rotation schedule.
+    r#"
+    ALTER TABLE local_device ADD COLUMN fallback_rotated_ms INTEGER NOT NULL DEFAULT 0;
+    "#,
+];

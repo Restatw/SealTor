@@ -1,0 +1,40 @@
+[package]
+name = "sealtor-cli"
+description = "SealTor command-line client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "sealtor"
+path = "src/main.rs"
+
+[features]
+default = ["tor", "os-keystore"]
+tor = ["sealtor-app/tor", "sealtor-transport/tor"]
+# `init --keystore`: database key in the OS credential store instead of a passphrase.
+os-keystore = ["sealtor-app/os-keystore"]
+
+[dependencies]
+sealtor-core.workspace = true
+sealtor-app.workspace = true
+sealtor-transport.workspace = true
+sealtor-platform.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing-subscriber.workspace = true
+rpassword = "7"
+zeroize.workspace = true
+
+[dev-dependencies]
+sealtor-relay.workspace = true
+tempfile.workspace = true
+tracing-subscriber.workspace = true
+
+[[example]]
+name = "soak"
+required-features = ["tor"]

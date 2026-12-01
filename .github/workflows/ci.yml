@@ -1,0 +1,246 @@
+# SealTor CI: lint + tests, end-to-end on a private Tor network (chutney),
+# and builds for all five platforms (Linux, Windows, macOS, Android, iOS).
+#
+# What runs when (to save Actions minutes and artifact storage):
+#   push to main, PR into main   fmt · clippy · tests, dependency check
+#   weekly (Sunday)              + chutney e2e, fuzz
+#   tag v*                       everything, then a GitHub Release with the
+#                                binaries and SHA256SUMS
+#   manual (Run workflow)        everything except the release
+# Other branches (e.g. dev) run nothing.
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch/PR cancels the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: "1.100.0"   # same as rust-toolchain.toml
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: fmt · clippy · tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c clippy,rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --features sealtor-core/fuzzing -- -D warnings
+      - run: cargo test --workspace
+
+  deny:
+    name: dependencies (advisories · licenses · sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  # Build the release binaries twice, on two separate runners, and require
+  # bit-for-bit identical results (docker/repro/build.sh).
+  repro:
+    name: reproducible build (${{ matrix.run }})
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        run: [a, b]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          mkdir -p target/repro
+          docker compose --profile repro run --rm repro
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repro-${{ matrix.run }}
+          path: target/repro/SHA256SUMS
+          retention-days: 3
+
+  repro-compare:
+    name: reproducible build (compare)
+    needs: repro
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: |
+          cat repro-a/SHA256SUMS
+          diff repro-a/SHA256SUMS repro-b/SHA256SUMS && echo "identical"
+
+  e2e:
+    name: e2e on a private Tor network (chutney)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the chutney image
+        run: docker compose --profile e2e build e2e
+      - name: Run
+        run: docker compose --profile e2e run --rm e2e
+
+  fuzz:
+    name: fuzz (cargo-fuzz, 2 min per target)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install nightly + cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly install cargo-fuzz --locked
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Run
+        run: |
+          cd fuzz && for t in $(cargo +nightly fuzz list); do
+            echo "=== $t"
+            cargo +nightly fuzz run "$t" -- -max_total_time=120 -max_len=8192
+          done
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts
+          retention-days: 7
+
+  build:
+    name: build · ${{ matrix.name }}
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            targets: ""
+            cmd: cargo build --release -p sealtor-cli -p sealtor-tui -p sealtor-relay
+            artifacts: |
+              target/release/sealtor
+              target/release/sealtor-tui
+              target/release/sealtor-relay
+          - name: windows-x86_64
+            os: windows-latest
+            targets: ""
+            cmd: cargo build --release -p sealtor-cli -p sealtor-tui -p sealtor-relay
+            artifacts: |
+              target/release/sealtor.exe
+              target/release/sealtor-tui.exe
+              target/release/sealtor-relay.exe
+          - name: macos-aarch64
+            os: macos-latest
+            targets: ""
+            cmd: cargo build --release -p sealtor-cli -p sealtor-tui -p sealtor-relay
+            artifacts: |
+              target/release/sealtor
+              target/release/sealtor-tui
+              target/release/sealtor-relay
+          - name: android
+            os: ubuntu-latest
+            targets: aarch64-linux-android x86_64-linux-android
+            cmd: docker/cross/build.sh android
+            artifacts: |
+              target/aarch64-linux-android/release/libsealtor_ffi.so
+              target/x86_64-linux-android/release/libsealtor_ffi.so
+          - name: ios
+            os: macos-latest
+            targets: aarch64-apple-ios aarch64-apple-ios-sim
+            cmd: |
+              cargo build --release --target aarch64-apple-ios -p sealtor-ffi
+              cargo build --release --target aarch64-apple-ios-sim -p sealtor-ffi
+            artifacts: |
+              target/aarch64-apple-ios/release/libsealtor_ffi.a
+              target/aarch64-apple-ios-sim/release/libsealtor_ffi.a
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          for t in ${{ matrix.targets }}; do rustup target add "$t"; done
+      # Vendored OpenSSL (SQLCipher) on MSVC wants NASM, and a full Perl: the
+      # `bash` shell below would otherwise pick Git's minimal Perl, which lacks
+      # modules OpenSSL's Configure needs. openssl-src honours OPENSSL_SRC_PERL.
+      - if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: echo 'OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe' >> "$GITHUB_ENV"
+      - if: matrix.name == 'android'
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+      - if: matrix.name == 'android'
+        run: |
+          cargo install cargo-ndk --locked --version ^3
+          echo "ANDROID_NDK_HOME=${{ steps.ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - name: Build
+        shell: bash
+        run: ${{ matrix.cmd }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sealtor-${{ matrix.name }}
+          path: ${{ matrix.artifacts }}
+          if-no-files-found: error
+          retention-days: 3
+
+  # Tag v*: package each platform's build and publish a GitHub Release.
+  # Release files do not count against the artifact storage quota.
+  release:
+    name: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check, deny, e2e, repro-compare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sealtor-*
+      - name: Package
+        run: |
+          mkdir dist
+          for d in sealtor-*/; do
+            n=${d%/}
+            case "$n" in
+              *windows*) (cd "$n" && zip -qr "../dist/$n.zip" .) ;;
+              *) tar -czf "dist/$n.tar.gz" -C "$n" . ;;
+            esac
+          done
+          cd dist && sha256sum -- * | tee SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes \
+            --notes "Not yet security audited — do not use for sensitive communication. Verify downloads against SHA256SUMS."

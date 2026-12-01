@@ -1,0 +1,128 @@
+# SealTor Threat Model
+
+**English** | [繁體中文](zh-TW/THREAT_MODEL.md)
+
+> Draft. Every "protects against / does not protect against" line should map to
+> code or a test. Use it as the scope of an audit and report anything that does
+> not match the implementation. Protocol details: [PROTOCOL.md](PROTOCOL.md).
+
+## 1. What we protect
+
+| Asset | Goal |
+|---|---|
+| Message content | readable only by the two parties (including all of their devices) |
+| Who talks to whom (social graph) | not inferable by relays, network observers or strangers |
+| Device location (IP) | hidden from everyone (Tor) |
+| Account identity | cannot be impersonated; removed contacts and revoked devices cannot get back in |
+| Local data | nothing readable from a device that is taken while locked |
+| Availability | a single contact or relay cannot stop you from receiving messages from others |
+
+## 2. Trust assumptions
+
+- Users exchange invites and link codes over a **secure out-of-band channel** (in person, a verified channel) and compare safety numbers when needed.
+- Devices running SealTor are free of malware while in use.
+- The cryptographic components are correct: Ed25519, X25519, ChaCha20-Poly1305, HKDF-SHA256, Argon2id, vodozemac Olm, SQLCipher, Tor (Arti).
+- The primary device holds the account key: compromising the primary device compromises the account.
+
+## 3. Adversaries and outcomes
+
+### A. Passive network observer (ISP, Wi-Fi, local network)
+- **Protected**: they only see that you use Tor — not whom you connect to, the content, or whether you use SealTor (the traffic blends into Tor).
+- **Not protected**: the fact that you use Tor; when you are connected.
+
+### B. Malicious or compromised relay
+A relay sees: mailbox ids, deposit and fetch times, the envelope size class (1/4/16/64 KiB), and the fetch secret presented by whoever fetches.
+- **Protected**:
+  - content (E2EE), the sender and the message id (sealed sender);
+  - the depositor's IP (the relay is an onion service; depositors connect through Tor);
+  - fetching as someone else (requires the fetch secret);
+  - tampering with envelopes (authenticated by both the AEAD and Olm).
+- **Not protected**:
+  - dropping or delaying messages — the sender retries and deposits to every relay of the recipient, but a single relay can make its own path fail;
+  - timing correlation: "mailbox X was emptied a few seconds after a deposit";
+  - per-mailbox traffic statistics by mailbox id;
+  - several relays colluding to compare timings.
+
+### C. A stranger who obtained your invite
+An invite contains: your bundle, device list, a one-time token, relay mailbox ids (and no onion address when you have a mailbox).
+- **Protected**: once the token is redeemed by someone else, or has expired (7 days), it cannot make anyone a contact.
+- **Not protected**:
+  - redeeming it first and becoming your contact. Compare safety numbers and remove the contact if it is not who you expected;
+  - knowing your device keys and mailbox ids, and depositing into the mailbox (rate-limited, and the messages are refused). Rotating routes ends this.
+
+### D. A removed contact
+- **Protected**:
+  - their old invite token is void; they cannot re-join with it;
+  - your onion address and mailboxes are rotated, and the new ones go only to other contacts. Old mailboxes close after 24 hours; the old address stops immediately.
+- **Not protected**:
+  - messages they received before removal;
+  - depositing into the old mailboxes during the 24 hours before they close (rate-limited and refused).
+
+### E. A stolen or lost secondary device
+- **Protected**:
+  - while locked: the database is SQLCipher-encrypted, as strong as the passphrase (Argon2id);
+  - after the primary revokes it: contacts and other devices delete it and refuse everything it sends; it has no account key, so it cannot add itself back; old lists do not help (versions only move forward);
+  - revocation also rotates routes, so it no longer knows your current address and mailboxes.
+- **Not protected**:
+  - when unlocked, or with a weak passphrase: the existing conversation history can be read;
+  - it keeps receiving new messages until revocation takes effect;
+  - contacts that have not received the revocation yet still accept it. Revocations are delivered reliably through the outbox, but have no effect while the contact is offline.
+
+### F. A compromised primary device
+- **Not protected**: the attacker holds the account key and can link their own devices and revoke yours. This is the single point of failure of the current design.
+- **Loss (not compromise) is recoverable**: the 24-word recovery phrase (the account key itself) lets any linked device become the primary and revoke the lost one,
+  or rebuilds the account on a new device (same safety numbers; a new device list versioned by wall-clock time overrides all older lists).
+- **A leaked recovery phrase** equals a compromised primary device.
+
+### G. Impersonators (who know your public data but not your private keys)
+- **Protected**:
+  - impersonating a known device: a new session must prove possession of that device's Olm identity key (3DH), and the intro must be signed by that device key;
+  - self-signed fake identities: the list and the cert must be signed by the same account key;
+  - man in the middle: detectable by comparing safety numbers. Covered by the test `impersonating_a_known_device_is_refused`.
+- **Not protected**: neither side compares safety numbers, and the attacker replaced the code during the initial invite exchange.
+
+### H. Global passive adversary (observes a large share of Tor entry and exit traffic)
+- **Not protected**: Tor itself does not prevent end-to-end timing correlation. SealTor has no cover traffic and no delay mixing.
+
+### I. Other local programs / the operating system
+- **Partial**:
+  - core dumps are disabled for the process, and on Linux it is also marked not-dumpable;
+  - keys are held in `Zeroizing` buffers;
+  - Arti's keystore exists only in memory.
+- **Not protected**:
+  - malware running with the same privileges reading the memory of the running process;
+  - keyloggers capturing the database passphrase;
+  - on desktops the OS key store can hold the database key (`init --keystore`: Keychain / Credential Manager / Secret Service),
+    but that only hands protection to the login session: programs running as the same user can usually read it too;
+  - Android Keystore / iOS Keychain are not wired up yet (they need the app shells).
+
+## 4. What contacts and your own other devices can see
+
+| Who | Sees |
+|---|---|
+| Contacts | the public keys, names, onion addresses and mailbox ids (routes) of all your devices, and when messages were sent (`sent_at_ms` and the HLC reveal your clock) |
+| Your other devices | everything: contacts, copies of sent messages, verification status |
+
+## 5. Known limitations (explicitly not guaranteed)
+
+1. The recovery phrase is the account key itself: whoever gets it owns the account; if the primary device is compromised, the recovery phrase cannot evict the attacker (only a new account can).
+2. No cover traffic; timing and traffic patterns can be analyzed.
+3. Onion client authorization is not enabled: anyone who knows an onion address can probe whether you are online (until it is rotated).
+4. Arti onion services use experimental APIs and are less mature than C tor.
+5. Newly linked devices do not see messages from before the link (a design choice: history is not migrated).
+6. Reproducible builds currently cover the Linux x86_64 binaries only; binaries for other platforms cannot yet be verified independently.
+7. No third-party audit yet.
+
+## 6. Audit focus
+
+| File | Content |
+|---|---|
+| `crates/core/src/e2ee.rs` | encryption, unsealing, all authorization rules (§4) |
+| `crates/crypto/src/sealed.rs` | envelope |
+| `crates/crypto/src/olm.rs`, `crates/crypto/src/lib.rs` | bundle, cert, device list, safety number |
+| `crates/core/src/invite.rs` | invites, link codes |
+| `crates/core/src/lib.rs` | linking, revocation, rotation flows |
+| `crates/storage/src/lib.rs` | transaction boundaries, token redemption, list versions |
+| `crates/relay/src/` | mailbox registration, limits |
+
+About 5,000 lines in total (including tests).

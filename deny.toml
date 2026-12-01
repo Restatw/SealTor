@@ -1,0 +1,56 @@
+# cargo-deny: known vulnerabilities, licenses, dependency sources.
+#   docker compose run --rm dev cargo deny check      (CI runs it on every push)
+
+[graph]
+# Check what we ship on every platform, including optional features we enable.
+all-features = true
+exclude = ["sealtor-fuzz"]
+
+[advisories]
+# RustSec advisory database. Vulnerabilities and yanked crates fail the check.
+version = 2
+yanked = "deny"
+# Every exception says why it does not affect SealTor and when to drop it.
+# Re-check on each Arti / rusqlite / ed25519-dalek upgrade.
+ignore = [
+    # rsa (via Arti): timing side channel in *private-key* operations. Arti only
+    # verifies RSA signatures (public key) of Tor relays. No fixed 0.9 release;
+    # drop when Arti moves to rsa 0.10.
+    { id = "RUSTSEC-2023-0071", reason = "Arti uses RSA public-key verification only" },
+    # Bundled SQLite < 3.54: crafted database + -wal file pair can return stale
+    # memory. Needs write access to our data directory. Not fixed in any
+    # SQLCipher release yet; drop when sqlcipher bundles SQLite >= 3.54.
+    { id = "RUSTSEC-2026-0459", reason = "local attacker with write access to the data dir; no fixed SQLCipher yet" },
+    # curve25519-dalek 4.x AVX-512 backend: only compiled with nightly. Release
+    # builds use stable (rust-toolchain.toml). Fuzz builds use nightly but are
+    # never shipped. Drop when ed25519-dalek allows curve25519-dalek >= 5.0.1.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend needs nightly; we build releases on stable" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "Unlicense",
+]
+
+[bans]
+# Arti's dependency tree has many duplicated versions; not a security issue.
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
