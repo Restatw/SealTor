@@ -221,6 +221,7 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
 - **輪換**（`/rotate`、刪除聯絡人、撤銷裝置、收到 `ContactRemoved`）：每個 relay 換一個新信箱（舊的標記 retired），完整模式另換 onion 金鑰；新路由加密送給所有剩下的聯絡人裝置與自己的其他裝置。
 - 舊信箱繼續讀取 24 小時，之後送 `MailboxClose` 並從本機刪除。
 - relay 端：`MailboxFetch` 註冊或續約信箱（租約 30 天）；投遞到未註冊或租約過期的信箱一律拒絕。
+- 線路：取信、確認和關閉自己的某個信箱時，使用該信箱專屬的 Tor 線路（隔離鍵為 `fetch`、relay、mailbox_id）；存信時每個目標信箱各用一條（`deposit`、relay、mailbox_id）；直連則每個位址各用一條。隔離鍵不同的連線永遠不會共用線路。
 
 ## 6. Relay 限制（預設值）
 

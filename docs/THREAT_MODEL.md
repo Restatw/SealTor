@@ -44,6 +44,7 @@ A relay sees: mailbox ids, deposit and fetch times, the envelope size class (1/4
   - per-mailbox traffic statistics by mailbox id;
   - several relays colluding to compare timings.
 - **Not linkable by content:** the copies of one message deposited to a recipient's mailboxes on different relays (and its retries) are separate envelopes with fresh ephemeral keys, so colluding relays cannot match mailboxes by identical bytes. Only timing and size class remain.
+- **Not linkable by circuit:** each of our mailboxes is fetched over its own Tor circuit, and deposits into each target mailbox use their own as well. A relay therefore cannot tell that the owner of mailbox X is the one depositing into mailbox Y (which would reveal who talks to whom despite sealed sender), that two deposits to different contacts come from the same sender, or that a retired mailbox and its replacement belong together. Timing can still hint at all of these.
 
 ### C. A stranger who obtained your invite
 An invite contains: your bundle, device list, a one-time token, relay mailbox ids (and no onion address when you have a mailbox).

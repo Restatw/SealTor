@@ -7,7 +7,7 @@ use common::*;
 use sealtor_core::{
     Core, CoreConfig, CoreError, DbSecret, Event, FastOption, FastOverride, FastState, KdfParams, Mode,
 };
-use sealtor_transport::{Address, BoxStream, Listener, ServiceKey, TcpTransport, Transport};
+use sealtor_transport::{Address, BoxStream, Lane, Listener, ServiceKey, TcpTransport, Transport};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -25,11 +25,11 @@ impl Transport for Cuttable {
     async fn listen(&self, key: &ServiceKey) -> io::Result<Box<dyn Listener>> {
         self.tcp.listen(key).await
     }
-    async fn connect(&self, addr: &Address) -> io::Result<BoxStream> {
+    async fn connect(&self, addr: &Address, lane: Lane) -> io::Result<BoxStream> {
         if self.down.load(Ordering::SeqCst) {
             return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "cut"));
         }
-        self.tcp.connect(addr).await
+        self.tcp.connect(addr, lane).await
     }
 }
 

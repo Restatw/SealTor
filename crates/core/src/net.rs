@@ -18,7 +18,7 @@ use crate::{CoreError, Event, Inner, now_ms, short_hex};
 use sealtor_proto::limit::TokenBucket;
 use sealtor_proto::{Frame, MAX_FETCH_ITEMS, PROTOCOL_VERSION, Sealed, read_frame, write_frame};
 use sealtor_storage::{ContactMailbox, MessageKind, MyMailbox, OutboxItem};
-use sealtor_transport::{BoxStream, Listener};
+use sealtor_transport::{BoxStream, Lane, Listener};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -242,8 +242,26 @@ async fn request(s: &mut BoxStream, frame: &Frame) -> NetResult<Frame> {
     }
 }
 
+/// The Tor circuit lane for fetching, acking and closing one of our mailboxes:
+/// one per mailbox, so a relay cannot link our mailboxes to each other (e.g. a
+/// retired one to its replacement) or to the deposits we make.
+fn fetch_lane(mb: &MyMailbox) -> Lane {
+    Lane::new("fetch", &[mb.relay_address.as_bytes(), &mb.mailbox_id])
+}
+
+/// The lane for depositing into a contact's mailbox: one per target mailbox,
+/// so a relay cannot tell that deposits to two mailboxes (two contacts) come
+/// from the same sender, or from the owner of a mailbox it also serves.
+fn deposit_lane(mb: &ContactMailbox) -> Lane {
+    Lane::new("deposit", &[mb.relay_address.as_bytes(), &mb.mailbox_id])
+}
+
 async fn drain_mailbox(inner: &Arc<Inner>, mb: &MyMailbox) -> NetResult<usize> {
-    let mut s = timeout(CONNECT_TIMEOUT, inner.transport.connect(&mb.relay_address)).await??;
+    let mut s = timeout(
+        CONNECT_TIMEOUT,
+        inner.transport.connect(&mb.relay_address, fetch_lane(mb)),
+    )
+    .await??;
     let mut new = 0;
     loop {
         let fetch = Frame::MailboxFetch {
@@ -283,7 +301,11 @@ pub(crate) fn register_mailboxes(inner: &Arc<Inner>, boxes: Vec<MyMailbox>) {
         let inner = inner.clone();
         tokio::spawn(async move {
             let register = async {
-                let mut s = timeout(CONNECT_TIMEOUT, inner.transport.connect(&mb.relay_address)).await??;
+                let mut s = timeout(
+                    CONNECT_TIMEOUT,
+                    inner.transport.connect(&mb.relay_address, fetch_lane(&mb)),
+                )
+                .await??;
                 let fetch = Frame::MailboxFetch {
                     secret: mb.fetch_secret,
                     max: 1,
@@ -299,7 +321,11 @@ pub(crate) fn register_mailboxes(inner: &Arc<Inner>, boxes: Vec<MyMailbox>) {
 
 /// Closes retired mailboxes whose grace period is over (after a final drain).
 async fn close_retired(inner: &Arc<Inner>, mb: &MyMailbox) -> NetResult<()> {
-    let mut s = timeout(CONNECT_TIMEOUT, inner.transport.connect(&mb.relay_address)).await??;
+    let mut s = timeout(
+        CONNECT_TIMEOUT,
+        inner.transport.connect(&mb.relay_address, fetch_lane(mb)),
+    )
+    .await??;
     let close = Frame::MailboxClose {
         secret: mb.fetch_secret,
     };
@@ -507,7 +533,13 @@ async fn backoff(inner: &Arc<Inner>, device: [u8; 16], id: Uuid, attempts: u32) 
 /// Sends a batch on one direct connection. Returns, per answered message,
 /// `None` if acked or `Some(reason)` if the peer refused it for good.
 async fn try_direct(inner: &Arc<Inner>, address: &str, batch: &[Outgoing]) -> NetResult<Vec<(Uuid, Option<String>)>> {
-    let s = timeout(CONNECT_TIMEOUT, inner.transport.connect(&address.to_owned())).await??;
+    let s = timeout(
+        CONNECT_TIMEOUT,
+        inner
+            .transport
+            .connect(&address.to_owned(), Lane::new("direct", &[address.as_bytes()])),
+    )
+    .await??;
     exchange(s, batch).await
 }
 
@@ -555,7 +587,11 @@ async fn try_relays(inner: &Arc<Inner>, mailboxes: &[ContactMailbox], msgs: &[&O
 }
 
 async fn put_all(inner: &Arc<Inner>, mb: &ContactMailbox, msgs: &[&Outgoing]) -> NetResult<Vec<Uuid>> {
-    let mut s = timeout(CONNECT_TIMEOUT, inner.transport.connect(&mb.relay_address)).await??;
+    let mut s = timeout(
+        CONNECT_TIMEOUT,
+        inner.transport.connect(&mb.relay_address, deposit_lane(mb)),
+    )
+    .await??;
     let mut ok = Vec::new();
     for o in msgs {
         // A fresh envelope per mailbox: relays that compare what they hold

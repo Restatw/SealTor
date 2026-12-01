@@ -27,6 +27,32 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 pub type BoxStream = Box<dyn Stream>;
 
+/// Which connections may share a Tor circuit. Connections in different lanes
+/// never do, so the relay (or onion service) at the other end cannot tell that
+/// they come from the same client. Without lanes, every connection to one relay
+/// would ride the same circuit, and the relay could link "the owner of mailbox
+/// X" to "whoever deposits into mailbox Y".
+///
+/// Lanes are derived from what a connection is for (see [`Lane::new`]); the
+/// same purpose gives the same lane, so its circuit is reused. TCP ignores them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Lane([u8; 32]);
+
+impl Lane {
+    /// A lane for `purpose` and its distinguishing parts (e.g. a relay address
+    /// and a mailbox id). Different inputs give different lanes.
+    pub fn new(purpose: &str, parts: &[&[u8]]) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"sealtor-lane-v1");
+        for p in std::iter::once(purpose.as_bytes()).chain(parts.iter().copied()) {
+            h.update((p.len() as u64).to_be_bytes());
+            h.update(p);
+        }
+        Lane(h.finalize().into())
+    }
+}
+
 #[async_trait]
 pub trait Listener: Send + Sync {
     /// Waits for the next inbound connection.
@@ -40,7 +66,8 @@ pub trait Transport: Send + Sync {
     /// Starts accepting inbound connections (for Tor: publishes the onion service
     /// whose identity is derived from `key`). Dropping the listener stops it.
     async fn listen(&self, key: &ServiceKey) -> io::Result<Box<dyn Listener>>;
-    async fn connect(&self, addr: &Address) -> io::Result<BoxStream>;
+    /// Connects to `addr`. Connections in different [`Lane`]s never share a circuit.
+    async fn connect(&self, addr: &Address, lane: Lane) -> io::Result<BoxStream>;
 }
 
 /// Plain TCP. NOT anonymous — development and tests only.
@@ -87,7 +114,7 @@ impl Transport for TcpTransport {
         Ok(Box::new(TcpListenerWrap { inner, public }))
     }
 
-    async fn connect(&self, addr: &Address) -> io::Result<BoxStream> {
+    async fn connect(&self, addr: &Address, _lane: Lane) -> io::Result<BoxStream> {
         let s = TcpStream::connect(addr).await?;
         s.set_nodelay(true)?;
         Ok(Box::new(s))
@@ -129,8 +156,8 @@ impl Transport for LazyTransport {
     async fn listen(&self, key: &ServiceKey) -> io::Result<Box<dyn Listener>> {
         self.get().await?.listen(key).await
     }
-    async fn connect(&self, addr: &Address) -> io::Result<BoxStream> {
-        self.get().await?.connect(addr).await
+    async fn connect(&self, addr: &Address, lane: Lane) -> io::Result<BoxStream> {
+        self.get().await?.connect(addr, lane).await
     }
 }
 
@@ -161,11 +188,21 @@ mod tests {
             s.read_exact(&mut b).await.unwrap();
             s.write_all(&b).await.unwrap();
         });
-        let mut c = t.connect(&addr).await.unwrap();
+        let mut c = t.connect(&addr, Lane::new("test", &[])).await.unwrap();
         c.write_all(b"ping").await.unwrap();
         let mut b = [0u8; 4];
         c.read_exact(&mut b).await.unwrap();
         assert_eq!(&b, b"ping");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn lanes_differ_by_purpose_and_parts() {
+        let a = Lane::new("fetch", &[b"r.onion", &[1; 16]]);
+        assert_eq!(a, Lane::new("fetch", &[b"r.onion", &[1; 16]]));
+        assert_ne!(a, Lane::new("deposit", &[b"r.onion", &[1; 16]]));
+        assert_ne!(a, Lane::new("fetch", &[b"r.onion", &[2; 16]]));
+        // Length-prefixed: moving bytes between parts gives another lane.
+        assert_ne!(Lane::new("x", &[b"ab", b"c"]), Lane::new("x", &[b"a", b"bc"]));
     }
 }

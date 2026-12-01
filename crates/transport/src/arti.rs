@@ -8,9 +8,10 @@
 //! - Each service key gets its own onion-service nickname, so a rotated key
 //!   launches as a new service while Arti still remembers the old one.
 
-use crate::{Address, BoxStream, Listener, ServiceKey, Transport};
+use crate::{Address, BoxStream, Lane, Listener, ServiceKey, Transport};
 use arti_client::config::{CfgPath, TorClientConfigBuilder};
-use arti_client::{TorClient, TorClientConfig};
+use arti_client::isolation::IsolationHelper;
+use arti_client::{StreamPrefs, TorClient, TorClientConfig};
 use async_trait::async_trait;
 use futures::StreamExt;
 use safelog::DisplayRedacted;
@@ -253,9 +254,27 @@ impl Transport for ArtiTransport {
         Ok(Box::new(listener))
     }
 
-    async fn connect(&self, addr: &Address) -> io::Result<BoxStream> {
-        let stream = self.client.connect(addr.as_str()).await.map_err(io_err)?;
+    async fn connect(&self, addr: &Address, lane: Lane) -> io::Result<BoxStream> {
+        let mut prefs = StreamPrefs::new();
+        prefs.set_isolation(lane);
+        let stream = self
+            .client
+            .connect_with_prefs(addr.as_str(), &prefs)
+            .await
+            .map_err(io_err)?;
         Ok(Box::new(stream))
+    }
+}
+
+/// Streams share a circuit only within one lane. For onion services Arti
+/// keys its rendezvous circuits by this too, so two lanes to the same relay
+/// get two separate rendezvous circuits.
+impl IsolationHelper for Lane {
+    fn compatible_same_type(&self, other: &Self) -> bool {
+        self == other
+    }
+    fn join_same_type(&self, other: &Self) -> Option<Self> {
+        (self == other).then_some(*self)
     }
 }
 

@@ -241,6 +241,7 @@ Content restrictions:
 - **Rotation** (`/rotate`, removing a contact, revoking a device, receiving `ContactRemoved`): a new mailbox per relay (old ones are marked retired), and in full mode a new onion key; the new routes are sent encrypted to every remaining contact device and to our other devices.
 - Retired mailboxes are still read for 24 hours, then closed with `MailboxClose` and deleted locally.
 - Relay side: `MailboxFetch` registers or renews a mailbox (30-day lease); deposits to unregistered or expired mailboxes are refused.
+- Circuits: fetching, acking and closing one of our mailboxes uses a Tor circuit of its own (isolation key `fetch`, relay, mailbox_id); deposits use one circuit per target mailbox (`deposit`, relay, mailbox_id); direct connections one per address. Connections with different keys never share a circuit.
 
 ## 6. Relay limits (defaults)
 
