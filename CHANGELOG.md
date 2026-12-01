@@ -9,6 +9,12 @@ break compatibility).
 
 ### Added
 
+- `sealtor daemon`: keeps the account online in the background and serves it to front ends through a local socket (Unix: `<data dir>/sealtor.sock`, mode 0600, peer uid checked; Windows: a named pipe for the current user only).
+  `sealtor-tui` attaches to it automatically (no passphrase, no Tor start-up, the device stays reachable after the UI closes); `--attach` / `--no-attach` force either way.
+  The protocol is one JSON object per line, so other front ends and scripts can use it.
+- New crate `sealtor-api`: the client API shared by every front end, in process or through the daemon.
+- TUI in English as well as Traditional Chinese: `--lang en|zh-TW` / `SEALTOR_LANG`, otherwise from the locale; `/lang` switches while running.
+- TUI: a click on underlined text (invites, link codes, safety numbers, ids) copies it; the mouse wheel scrolls. The recovery phrase is never copyable.
 - Relay: `sealtor-relay init` sets up a relay in one step — onion key, config file `relay.toml`, and (as root with systemd) a hardened `sealtor-relay.service` (key as a credential, state in tmpfs, throw-away user, no swap, no core dumps). `sealtor-relay run` reads the config file (the command line still wins); `sealtor-relay status` shows the address, mailboxes, memory use, connections and refusals. Running without a subcommand works as before.
 - Relay: `sealtor-relay monitor`, a live dashboard (gauges, activity per minute, refusals), and `sealtor-relay reload` (also SIGHUP / `systemctl reload`) to apply changed limits without a restart. Both, and `status`, use a local admin socket `admin.sock` in the state directory (Unix only, owner-only, aggregate numbers only).
 - Relay: a warning when the state directory is not on a RAM-backed filesystem; logs without colour codes when not on a terminal (journald).
@@ -16,23 +22,16 @@ break compatibility).
 ### Fixed
 
 - Every restart logged several `ERROR … bug: missing previous key` lines from Arti: its saved onion-service state referred to keys that only lived in the previous run's memory. That state is now cleared at start (clients and relays).
-
 - A few mailboxes could fill a relay's whole memory (each could hold up to 1000 × 64 KiB), after which every deposit to every mailbox was refused. Each mailbox now keeps a reserved floor (32 KiB by default; half the memory is set aside for floors) and may hold at most 32 MiB; only the rest is shared. Someone opening many mailboxes can still use up the shared space and the free mailbox slots, but small messages to mailboxes registered before still get through.
 
 ### Changed
 
+- A data directory is used by one process at a time (`sealtor.lock`): a second `sealtor run`, `sealtor-tui` or daemon on it stops with "in use" instead of sharing the database.
 - Relay: new options `--max-mailbox-mib` (default 32) and `--mailbox-floor-kib` (default 32). The number of mailboxes now follows from the memory budget: half of `--max-total-mib` divided by the floor (4096 with the defaults, previously 100,000).
 
 ## [0.2.0] - 2026-12-01
 
 ### Added
-
-- `sealtor daemon`: keeps the account online in the background and serves it to front ends through a local socket (Unix: `<data dir>/sealtor.sock`, mode 0600, peer uid checked; Windows: a named pipe for the current user only).
-  `sealtor-tui` attaches to it automatically (no passphrase, no Tor start-up, the device stays reachable after the UI closes); `--attach` / `--no-attach` force either way.
-  The protocol is one JSON object per line, so other front ends and scripts can use it.
-- New crate `sealtor-api`: the client API shared by every front end, in process or through the daemon.
-- TUI in English as well as Traditional Chinese: `--lang en|zh-TW` / `SEALTOR_LANG`, otherwise from the locale; `/lang` switches while running.
-- TUI: a click on underlined text (invites, link codes, safety numbers, ids) copies it; the mouse wheel scrolls. The recovery phrase is never copyable.
 
 - File transfer, up to 16 MiB per file: sent as 48 KiB chunks in ordinary end-to-end encrypted messages (direct or through relays, retried like text), checked against the file's SHA-256, and kept in the encrypted database until saved.
   TUI: `/file <path>` (or drop a file onto the window), `/files`, `/save <n> [dest]`; CLI: `/file`, `/files`, `/save`. Copies reach your other devices. Database schema v9.
@@ -42,8 +41,6 @@ break compatibility).
 - A relay could reply to a mailbox fetch with more than one frame can hold (several 64 KiB envelopes), which made that mailbox unreadable. Replies are now limited to 192 KiB of items (at least one).
 
 ### Changed
-
-- A data directory is used by one process at a time (`sealtor.lock`): a second `sealtor run`, `sealtor-tui` or daemon on it stops with "in use" instead of sharing the database.
 
 - Releases contain only the desktop binaries (Linux, Windows, macOS). The Android / iOS libraries are still built in CI as a compile check, but are no longer published: they have no bindings yet, and the mobile apps will ship through the app stores.
 
