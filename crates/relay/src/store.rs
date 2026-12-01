@@ -142,22 +142,26 @@ impl MailboxStore {
     }
 
     /// Returns up to `max` oldest live items without removing them.
-    pub fn fetch(&self, id: &MailboxId, max: usize, now: Instant) -> Vec<MailboxItem> {
+    /// The oldest live items, at most `max` of them and (beyond the first)
+    /// at most `max_bytes` of blobs in total.
+    pub fn fetch(&self, id: &MailboxId, max: usize, max_bytes: usize, now: Instant) -> Vec<MailboxItem> {
         let ttl = self.limits.ttl;
-        self.boxes
-            .get(id)
-            .map(|mb| {
-                mb.items
-                    .iter()
-                    .filter(|i| now.duration_since(i.stored_at) < ttl)
-                    .take(max)
-                    .map(|i| MailboxItem {
-                        seq: i.seq,
-                        blob: i.blob.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Some(mb) = self.boxes.get(id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut bytes = 0;
+        for i in mb.items.iter().filter(|i| now.duration_since(i.stored_at) < ttl) {
+            if out.len() == max || (!out.is_empty() && bytes + i.blob.len() > max_bytes) {
+                break;
+            }
+            bytes += i.blob.len();
+            out.push(MailboxItem {
+                seq: i.seq,
+                blob: i.blob.clone(),
+            });
+        }
+        out
     }
 
     /// Removes every item with `seq <= up_to`. Returns how many were removed.
@@ -239,17 +243,17 @@ mod tests {
         assert_eq!(s.put([3; 16], vec![5; 4], t0), Err(PutError::UnknownMailbox));
 
         // Fetch does not delete.
-        assert_eq!(s.fetch(&[1; 16], 10, t0).len(), 2);
-        assert_eq!(s.fetch(&[1; 16], 1, t0)[0].seq, a);
-        assert_eq!(s.fetch(&[1; 16], 10, t0).len(), 2);
+        assert_eq!(s.fetch(&[1; 16], 10, 1000, t0).len(), 2);
+        assert_eq!(s.fetch(&[1; 16], 1, 1000, t0)[0].seq, a);
+        assert_eq!(s.fetch(&[1; 16], 10, 1000, t0).len(), 2);
 
         // Partial ack.
         assert_eq!(s.ack(&[1; 16], a), 1);
-        let rest = s.fetch(&[1; 16], 10, t0);
+        let rest = s.fetch(&[1; 16], 10, 1000, t0);
         assert_eq!(rest.len(), 1);
         assert_eq!(rest[0].blob, vec![2; 4]);
         assert_eq!(s.ack(&[1; 16], b), 1);
-        assert!(s.fetch(&[1; 16], 10, t0).is_empty());
+        assert!(s.fetch(&[1; 16], 10, 1000, t0).is_empty());
         assert_eq!(s.stats(), (2, 4));
     }
 
@@ -262,7 +266,7 @@ mod tests {
         s.ack(&[1; 16], a);
         let b = s.put([1; 16], vec![2], t0).unwrap();
         assert_eq!(s.ack(&[1; 16], a), 0);
-        assert_eq!(s.fetch(&[1; 16], 10, t0)[0].seq, b);
+        assert_eq!(s.fetch(&[1; 16], 10, 1000, t0)[0].seq, b);
     }
 
     #[test]
@@ -271,7 +275,7 @@ mod tests {
         let mut s = MailboxStore::new(small());
         s.register([1; 16], t0);
         s.put([1; 16], vec![1; 4], t0).unwrap();
-        assert!(s.fetch(&[1; 16], 10, t0 + Duration::from_secs(11)).is_empty());
+        assert!(s.fetch(&[1; 16], 10, 1000, t0 + Duration::from_secs(11)).is_empty());
         s.expire(t0 + Duration::from_secs(11));
         assert_eq!(s.stats(), (1, 0));
         // Lease over: the mailbox is gone and refuses deposits.
@@ -281,6 +285,23 @@ mod tests {
             s.put([1; 16], vec![1], t0 + Duration::from_secs(101)),
             Err(PutError::UnknownMailbox)
         );
+    }
+
+    #[test]
+    fn fetch_is_limited_in_bytes() {
+        let t0 = Instant::now();
+        let mut s = MailboxStore::new(Limits {
+            max_per_mailbox: 10,
+            ..small()
+        });
+        s.register([1; 16], t0);
+        for _ in 0..3 {
+            s.put([1; 16], vec![1; 6], t0).unwrap();
+        }
+        assert_eq!(s.fetch(&[1; 16], 10, 12, t0).len(), 2);
+        assert_eq!(s.fetch(&[1; 16], 10, 11, t0).len(), 1);
+        // The first item always comes, even when larger than the budget.
+        assert_eq!(s.fetch(&[1; 16], 10, 1, t0).len(), 1);
     }
 
     #[test]

@@ -154,6 +154,13 @@ pub enum MessageKind {
     /// Protocol message (e.g. routes update); stored for de-duplication and
     /// delivery, hidden from history. `body` holds the encoded content.
     Control = 1,
+    /// User-visible file. `body` is the 16-byte file id; the file is
+    /// `(sender_account, file id)` in the files table.
+    File = 2,
+    /// One piece of a file being sent, hidden from history. Outgoing: `body`
+    /// is the file id followed by the chunk index (u32 big-endian); the data
+    /// is read from the files table when sealing. Incoming: empty.
+    FileChunk = 3,
 }
 
 impl MessageKind {
@@ -161,6 +168,8 @@ impl MessageKind {
         Ok(match v {
             0 => Self::Text,
             1 => Self::Control,
+            2 => Self::File,
+            3 => Self::FileChunk,
             _ => return Err(StorageError::Corrupt("message kind")),
         })
     }
@@ -223,6 +232,47 @@ pub struct OutboxItem {
     pub sealed: Option<Vec<u8>>,
     /// The target is one of our own devices (a sync copy, not the recipient).
     pub own_device: bool,
+}
+
+/// Whether all of a file's chunks are here and match its hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileStatus {
+    Incomplete = 0,
+    Complete = 1,
+    /// Every chunk arrived, but together they do not match the hash.
+    Corrupt = 2,
+}
+
+impl FileStatus {
+    fn from_i64(v: i64) -> Result<Self> {
+        Ok(match v {
+            0 => Self::Incomplete,
+            1 => Self::Complete,
+            2 => Self::Corrupt,
+            _ => return Err(StorageError::Corrupt("file status")),
+        })
+    }
+}
+
+/// What the sender says about a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileMeta {
+    pub name: String,
+    pub size: u64,
+    pub sha256: [u8; 32],
+    pub chunks: u32,
+}
+
+/// A file (sent or received) and how much of it is here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFile {
+    pub owner_account: Id16,
+    pub file_id: Id16,
+    /// `None` while only chunks have arrived.
+    pub meta: Option<FileMeta>,
+    pub status: FileStatus,
+    /// Chunks stored so far.
+    pub received: u32,
 }
 
 pub struct Store {
@@ -580,6 +630,8 @@ impl Store {
             "SELECT count(*) || coalesce(group_concat(hex(used_by_account), ','), '') FROM invite_tokens",
             "SELECT hex(account_id) FROM local_account",
             "SELECT length(olm_account) || '/' || routes_version || '/' || coalesce(hex(link_token), '') FROM local_device",
+            "SELECT group_concat(hex(file_id) || coalesce(name, '') || coalesce(size, '') || status, ',') FROM files",
+            "SELECT count(*) || '/' || coalesce(sum(length(data)), 0) FROM file_chunks",
         ];
         let mut out = String::new();
         for q in QUERIES {
@@ -714,6 +766,13 @@ impl Store {
         tx.execute(
             "DELETE FROM outbox WHERE target_device IN
                 (SELECT device_id FROM contact_devices WHERE account_id = ?1)",
+            [&account_id[..]],
+        )?;
+        // Their files, and the files of this conversation (ours included).
+        tx.execute(
+            "DELETE FROM files WHERE owner_account = ?1 OR EXISTS
+                (SELECT 1 FROM messages m WHERE m.peer_account = ?1 AND m.kind = 2
+                    AND m.sender_account = files.owner_account AND m.body = files.file_id)",
             [&account_id[..]],
         )?;
         tx.execute("DELETE FROM messages WHERE peer_account = ?1", [&account_id[..]])?;
@@ -1216,10 +1275,10 @@ impl Store {
     const MSG_COLS: &'static str = "m.message_id, m.peer_account, m.sender_account, m.sender_device, m.counter, \
          m.outgoing, m.body, m.sent_at_ms, m.received_at_ms, m.state, m.hlc, m.kind";
 
-    /// Latest `limit` text messages of a conversation, oldest first.
+    /// Latest `limit` user-visible messages (text and files) of a conversation, oldest first.
     pub fn history(&self, peer_account: &Id16, limit: u32) -> Result<Vec<StoredMessage>> {
         let sql = format!(
-            "SELECT * FROM (SELECT {} FROM messages m WHERE m.peer_account = ?1 AND m.kind = 0
+            "SELECT * FROM (SELECT {} FROM messages m WHERE m.peer_account = ?1 AND m.kind IN (0, 2)
                             ORDER BY m.hlc DESC, m.message_id DESC LIMIT ?2)
              ORDER BY hlc ASC, message_id ASC",
             Self::MSG_COLS
@@ -1227,6 +1286,172 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![&peer_account[..], limit], Self::row_to_message)?;
         rows.map(|r| r?.into_message()).collect()
+    }
+
+    // ---------------- files ----------------
+
+    /// Records a file's description. Returns `false` (and changes nothing) if
+    /// the file already has one.
+    pub fn set_file_meta(&self, owner: &Id16, file_id: &Id16, meta: &FileMeta, now_ms: u64) -> Result<bool> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO files (owner_account, file_id, created_at_ms) VALUES (?1, ?2, ?3)",
+            params![&owner[..], &file_id[..], now_ms as i64],
+        )?;
+        let n = self.conn.execute(
+            "UPDATE files SET name = ?3, size = ?4, sha256 = ?5, chunks = ?6
+             WHERE owner_account = ?1 AND file_id = ?2 AND name IS NULL",
+            params![
+                &owner[..],
+                &file_id[..],
+                meta.name,
+                meta.size as i64,
+                &meta.sha256[..],
+                meta.chunks
+            ],
+        )?;
+        if n == 1 {
+            // Chunks that arrived first but lie beyond the file can never be used.
+            self.conn.execute(
+                "DELETE FROM file_chunks WHERE owner_account = ?1 AND file_id = ?2 AND idx >= ?3",
+                params![&owner[..], &file_id[..], meta.chunks],
+            )?;
+        }
+        Ok(n == 1)
+    }
+
+    /// Stores one chunk (a repeated chunk is ignored).
+    pub fn put_file_chunk(&self, owner: &Id16, file_id: &Id16, idx: u32, data: &[u8], now_ms: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO files (owner_account, file_id, created_at_ms) VALUES (?1, ?2, ?3)",
+            params![&owner[..], &file_id[..], now_ms as i64],
+        )?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO file_chunks (owner_account, file_id, idx, data) VALUES (?1, ?2, ?3, ?4)",
+            params![&owner[..], &file_id[..], idx, data],
+        )?;
+        Ok(())
+    }
+
+    pub fn file(&self, owner: &Id16, file_id: &Id16) -> Result<Option<StoredFile>> {
+        type Row = (Option<String>, Option<i64>, Option<Vec<u8>>, Option<u32>, i64, u32);
+        let row: Option<Row> = self
+            .conn
+            .query_row(
+                "SELECT name, size, sha256, chunks, status,
+                        (SELECT count(*) FROM file_chunks c
+                          WHERE c.owner_account = f.owner_account AND c.file_id = f.file_id)
+                 FROM files f WHERE owner_account = ?1 AND file_id = ?2",
+                params![&owner[..], &file_id[..]],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((name, size, sha256, chunks, status, received)) = row else {
+            return Ok(None);
+        };
+        let meta = match (name, size, sha256, chunks) {
+            (Some(name), Some(size), Some(sha256), Some(chunks)) => Some(FileMeta {
+                name,
+                size: size as u64,
+                sha256: sha256.try_into().map_err(|_| StorageError::Corrupt("file hash"))?,
+                chunks,
+            }),
+            _ => None,
+        };
+        Ok(Some(StoredFile {
+            owner_account: *owner,
+            file_id: *file_id,
+            meta,
+            status: FileStatus::from_i64(status)?,
+            received,
+        }))
+    }
+
+    /// Size of one stored chunk, if present (without loading it).
+    pub fn file_chunk_len(&self, owner: &Id16, file_id: &Id16, idx: u32) -> Result<Option<u64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT length(data) FROM file_chunks WHERE owner_account = ?1 AND file_id = ?2 AND idx = ?3",
+                params![&owner[..], &file_id[..], idx],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|n| n as u64))
+    }
+
+    pub fn file_chunk(&self, owner: &Id16, file_id: &Id16, idx: u32) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT data FROM file_chunks WHERE owner_account = ?1 AND file_id = ?2 AND idx = ?3",
+                params![&owner[..], &file_id[..], idx],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Every stored chunk of a file, concatenated in order.
+    pub fn file_data(&self, owner: &Id16, file_id: &Id16) -> Result<Vec<u8>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT data FROM file_chunks WHERE owner_account = ?1 AND file_id = ?2 ORDER BY idx")?;
+        let rows = stmt.query_map(params![&owner[..], &file_id[..]], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.extend_from_slice(&r?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_file_status(&self, owner: &Id16, file_id: &Id16, status: FileStatus) -> Result<()> {
+        self.conn.execute(
+            "UPDATE files SET status = ?3 WHERE owner_account = ?1 AND file_id = ?2",
+            params![&owner[..], &file_id[..], status as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The message that describes a file.
+    pub fn file_message(&self, owner: &Id16, file_id: &Id16) -> Result<Option<StoredMessage>> {
+        let sql = format!(
+            "SELECT {} FROM messages m WHERE m.kind = 2 AND m.sender_account = ?1 AND m.body = ?2",
+            Self::MSG_COLS
+        );
+        self.conn
+            .query_row(&sql, params![&owner[..], &file_id[..]], Self::row_to_message)
+            .optional()?
+            .map(RawMessage::into_message)
+            .transpose()
+    }
+
+    pub fn message(&self, message_id: &Uuid) -> Result<Option<StoredMessage>> {
+        let sql = format!("SELECT {} FROM messages m WHERE m.message_id = ?1", Self::MSG_COLS);
+        self.conn
+            .query_row(&sql, [&message_id.as_bytes()[..]], Self::row_to_message)
+            .optional()?
+            .map(RawMessage::into_message)
+            .transpose()
+    }
+
+    /// The file messages of a conversation (oldest first), each with its file.
+    pub fn conversation_files(&self, peer_account: &Id16) -> Result<Vec<(StoredMessage, StoredFile)>> {
+        let sql = format!(
+            "SELECT {} FROM messages m WHERE m.peer_account = ?1 AND m.kind = 2 ORDER BY m.hlc, m.message_id",
+            Self::MSG_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![&peer_account[..]], Self::row_to_message)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let m = r?.into_message()?;
+            let Ok(file_id) = Id16::try_from(m.body.as_slice()) else {
+                continue;
+            };
+            if let Some(f) = self.file(&m.sender_account, &file_id)? {
+                out.push((m, f));
+            }
+        }
+        Ok(out)
     }
 
     // ---------------- outbox ----------------

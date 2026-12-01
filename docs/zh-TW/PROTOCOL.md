@@ -1,4 +1,4 @@
-# SealTor 協定規格（協定 v6、資料庫 schema v8）
+# SealTor 協定規格（協定 v6、資料庫 schema v9）
 
 [English](../PROTOCOL.md) | **繁體中文**
 
@@ -65,7 +65,8 @@ Frame =
   Reject { message_id, reason }          接收端永久拒收，寄件端停止重試
   Error { reason }                       協定層錯誤，之後關閉連線
   MailboxPut { mailbox_id, blob }        → MailboxPutOk | Error
-  MailboxFetch { secret, max }           → MailboxItems { items: [{seq, blob}] }（不刪除；同時註冊/續約信箱）
+  MailboxFetch { secret, max }           → MailboxItems { items: [{seq, blob}] }（不刪除；同時註冊/續約信箱；
+                                           最多 100 項、blob 合計 192 KiB，但至少一項，確保回應放得進一個 frame）
   MailboxAck { secret, up_to_seq }       → MailboxAckOk（刪除 seq ≤ up_to_seq）
   MailboxClose { secret }                → MailboxClosed（刪除整個信箱）
 ```
@@ -114,10 +115,24 @@ Content =
   Contact(ContactSync)                      │ 只能來自自己帳號的其他裝置
   ContactRemoved(AccountId)                 ┘
   Link(Link)                                只能送給等待連結的新裝置
+  File(FileOffer)                           給聯絡人的檔案（見 §2.4）
+  SentFile { peer, file: FileOffer }        只能來自自己帳號的其他裝置
+  FileChunk { file_id, index: u32, data }   寄件帳號某個檔案的第 [index × 48 KiB, …) 位元組
+FileOffer   { file_id: [u8;16], name, size: u64, sha256: [u8;32], chunks: u32 }
 ContactSync { account, name, verified, list: Option<DeviceList>, devices: [DeviceInfo] }
 DeviceInfo  { bundle, routes, intro_token: Option<[u8;16]> }
 Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
 ```
+
+### 2.4 檔案
+檔案以一般訊息傳送，所以加密、封裝、投遞、重送與去重都和文字訊息完全相同：
+- 寄件端切成每塊 48 KiB 的 `FileChunk`（最後一塊可較短）。每塊都填滿最大的信封（64 KiB），因此信封只透露「有幾塊」；
+- 一則 `File` 訊息描述這個檔案，也是對話中顯示的那一則。它排在所有區塊之後送出，但可能比區塊早到、夾在中間或最後才到；
+- 檔案以 `(寄件帳號, file_id)` 識別，區塊只能屬於「同一個寄件帳號」的檔案；
+- 上限 16 MiB（342 塊）；`name` 必須是單一路徑元件、不含控制字元、最長 255 位元組、不以 `.` 開頭；
+- 描述與所有區塊都到齊後，接收端檢查大小與 SHA-256，標記為完整或損壞。只有完整的檔案能儲存。檔案留在資料庫中，直到使用者另存一份。
+
+不支援檔案的舊版 client 會把這些訊息當成格式錯誤的 payload 拒收。
 
 ---
 
@@ -171,8 +186,10 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
 | 無 intro 的未知裝置 | 拒收 |
 
 內容限制：
-- `Text` 不可來自自己的裝置；
-- `SentText`、`Contact`、`ContactRemoved` 只能來自自己的裝置，且 `Contact` / `ContactRemoved` 不可指向自己帳號；
+- `Text` 與 `File` 不可來自自己的裝置；
+- `SentText`、`SentFile`、`Contact`、`ContactRemoved` 只能來自自己的裝置，且 `Contact` / `ContactRemoved` 不可指向自己帳號；
+- `File` / `SentFile`：`size` ≤ 16 MiB、`chunks` = ⌈size / 48 KiB⌉、`name` 已是乾淨的名稱（§2.4）；同一檔案不可已有描述；
+- `FileChunk`：不可為空、≤ 48 KiB、`index` < 342；已知描述時，`index` < `chunks` 且長度必須剛好等於該塊應有的長度；
 - `DeviceList` 的 account_pub 必須等於寄件帳號公鑰且簽章有效；
 - `Link` 走 §4.2，出現在這裡一律拒收。
 
@@ -183,8 +200,10 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
    - `Routes`：更新寄件裝置的位址與信箱（版本較新時）；
    - `DeviceList`：`apply_device_list`，若自己帳號的新清單不含本裝置，發出「本裝置已被移除」事件；
    - `Contact`：合併——帳號公鑰前 16 位元組須等於 `account`，裝置須通過 bundle 簽章、屬於該帳號且在清單上；新認識的裝置會收到我們的自我介紹；
-   - `ContactRemoved`：刪除該聯絡人，並輪換自己的路由（§5）。
-4. 存 Olm session（與更新後的 Olm account），存訊息（`SentText` 存成該對話中的「我送出的」訊息）。
+   - `ContactRemoved`：刪除該聯絡人，並輪換自己的路由（§5）；
+   - `File` / `SentFile`：存描述（先前收到、超出 `chunks` 的區塊會刪除）；`FileChunk`：存區塊。
+4. 存 Olm session（與更新後的 Olm account），存訊息（`SentText` 與 `SentFile` 存成該對話中的「我送出的」訊息；`FileChunk` 只存訊息本身、不存資料，用來辨認重送）。
+   若這則訊息讓某個檔案到齊，就檢查雜湊並回報完整或損壞。
 5. 若寄件裝置原本未知：回送我們的路由（同時確認 session）。
 6. 若聯絡人（非自己帳號）的裝置集合有變：把該聯絡人同步給自己的其他裝置。
 
@@ -205,6 +224,7 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
 | 每連線 frame 速率 | 突發 500、每秒 50 |
 | 每信箱投遞速率 | 突發 300、每秒 2 |
 | 單一 blob | 64 KiB |
+| 單次 fetch 回應 | 100 項、blob 合計 192 KiB（至少一項） |
 | 每信箱項目數 | 1000 |
 | 總記憶體 | 256 MiB |
 | 項目存活 | 7 天 |
@@ -218,3 +238,4 @@ Client 端 onion listener：同時 32 條連線；每連線突發 200、每秒 2
 - 密碼模式：Argon2id，桌面預設 m = 64 MiB、t = 3、p = 1；salt 與參數存在 `sealtor.kdf`（非機密）。
 - 更換密碼：先寫 `sealtor.kdf.new` → rekey → rename，中途當機下次開啟時自動復原。
 - 所有寫入以 SAVEPOINT 包成交易；訊息與其 Olm 狀態一起提交或一起回滾。
+- 檔案（送出與收到的）存在資料庫內，和訊息一樣靜態加密；另存出去的副本就是一般檔案，不再受 SealTor 保護。刪除聯絡人時，該對話的檔案一併刪除。

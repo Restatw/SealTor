@@ -158,4 +158,28 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE local_device ADD COLUMN fallback_rotated_ms INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v9 — file transfer. A file is identified by (owner account, file id);
+    // its chunks may arrive before its description.
+    r#"
+    CREATE TABLE files (
+        owner_account   BLOB NOT NULL,   -- account that sent the file
+        file_id         BLOB NOT NULL,
+        name            TEXT,            -- NULL until the description arrives
+        size            INTEGER,
+        sha256          BLOB,
+        chunks          INTEGER,
+        status          INTEGER NOT NULL DEFAULT 0,  -- 0 incomplete, 1 complete, 2 corrupt
+        created_at_ms   INTEGER NOT NULL,
+        PRIMARY KEY (owner_account, file_id)
+    );
+
+    CREATE TABLE file_chunks (
+        owner_account   BLOB NOT NULL,
+        file_id         BLOB NOT NULL,
+        idx             INTEGER NOT NULL,
+        data            BLOB NOT NULL,
+        PRIMARY KEY (owner_account, file_id, idx),
+        FOREIGN KEY (owner_account, file_id) REFERENCES files(owner_account, file_id) ON DELETE CASCADE
+    );
+    "#,
 ];

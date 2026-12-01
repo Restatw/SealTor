@@ -1,4 +1,4 @@
-# SealTor Protocol Specification (protocol v6, database schema v8)
+# SealTor Protocol Specification (protocol v6, database schema v9)
 
 **English** | [繁體中文](zh-TW/PROTOCOL.md)
 
@@ -69,7 +69,8 @@ Frame =
   Reject { message_id, reason }          permanent refusal; the sender stops retrying
   Error { reason }                       protocol error; the connection is closed afterwards
   MailboxPut { mailbox_id, blob }        → MailboxPutOk | Error
-  MailboxFetch { secret, max }           → MailboxItems { items: [{seq, blob}] } (does not delete; also registers / renews the mailbox)
+  MailboxFetch { secret, max }           → MailboxItems { items: [{seq, blob}] } (does not delete; also registers / renews the mailbox;
+                                           at most 100 items and 192 KiB of blobs, but always at least one item, so the reply fits a frame)
   MailboxAck { secret, up_to_seq }       → MailboxAckOk (deletes seq ≤ up_to_seq)
   MailboxClose { secret }                → MailboxClosed (deletes the whole mailbox)
 ```
@@ -120,10 +121,32 @@ Content =
   Contact(ContactSync)                      │ only from other devices of my own account
   ContactRemoved(AccountId)                 ┘
   Link(Link)                                only to a new device waiting to be linked
+  File(FileOffer)                           a file for a contact (see §2.4)
+  SentFile { peer, file: FileOffer }        only from other devices of my own account
+  FileChunk { file_id, index: u32, data }   bytes [index × 48 KiB, …) of a file of the sender's account
+FileOffer   { file_id: [u8;16], name, size: u64, sha256: [u8;32], chunks: u32 }
 ContactSync { account, name, verified, list: Option<DeviceList>, devices: [DeviceInfo] }
 DeviceInfo  { bundle, routes, intro_token: Option<[u8;16]> }
 Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
 ```
+
+### 2.4 Files
+A file is sent as ordinary messages, so it is encrypted, sealed, delivered,
+retried and de-duplicated exactly like text:
+- the sender splits it into `FileChunk`s of 48 KiB (the last one shorter): each
+  one fills the largest envelope (64 KiB), so the envelopes show only how many
+  chunks there are;
+- one `File` message describes it; it is what the conversation shows. It is
+  queued after the chunks but may arrive before, between or after them;
+- a file is identified by `(sender account, file_id)`, so chunks can only
+  belong to files of their own sender's account;
+- at most 16 MiB (342 chunks); `name` is a single path component without
+  control characters, at most 255 bytes, not starting with `.`;
+- once the description and every chunk are here, the receiver checks the
+  size and SHA-256 and marks the file complete or corrupt. Only complete
+  files can be saved. Files stay in the database until the user saves a copy.
+
+Clients that predate files refuse these messages as a malformed payload.
 
 ---
 
@@ -183,8 +206,10 @@ the contact row of that account (the hidden self row for our own account).
 | Unknown device without an intro | refuse |
 
 Content restrictions:
-- `Text` must not come from one of our own devices;
-- `SentText`, `Contact`, `ContactRemoved` only from our own devices, and `Contact` / `ContactRemoved` must not point at our own account;
+- `Text` and `File` must not come from one of our own devices;
+- `SentText`, `SentFile`, `Contact`, `ContactRemoved` only from our own devices, and `Contact` / `ContactRemoved` must not point at our own account;
+- `File` / `SentFile`: `size` ≤ 16 MiB, `chunks` = ⌈size / 48 KiB⌉, `name` already clean (§2.4); no earlier description of the same file;
+- `FileChunk`: non-empty, ≤ 48 KiB, `index` < 342; once the description is known, `index` < `chunks` and the length is exactly that chunk's;
 - `DeviceList`: its account_pub must equal the sender account key and its signature must be valid;
 - `Link` is handled by §4.2 and always refused here.
 
@@ -195,8 +220,10 @@ Content restrictions:
    - `Routes`: update the sender device's address and mailboxes (when newer);
    - `DeviceList`: `apply_device_list`; if a new list of our own account no longer contains this device, emit a "this device was removed" event;
    - `Contact`: merge — the first 16 bytes of the account key must equal `account`; devices must pass the bundle signature check, belong to that account and be on its list; newly learned devices receive our introduction;
-   - `ContactRemoved`: delete that contact and rotate our own routes (§5).
-4. Store the Olm session (and the updated Olm account) and the message (`SentText` is stored as a message "sent by me" in that conversation).
+   - `ContactRemoved`: delete that contact and rotate our own routes (§5);
+   - `File` / `SentFile`: store the description (chunks stored earlier beyond `chunks` are dropped); `FileChunk`: store the chunk.
+4. Store the Olm session (and the updated Olm account) and the message (`SentText` and `SentFile` are stored as messages "sent by me" in that conversation; a `FileChunk` is stored without its data, only to recognize redeliveries).
+   If this completed a file, check its hash and report it complete or corrupt.
 5. If the sender device was previously unknown: send back our routes (this also confirms the session).
 6. If the device set of a contact (not our own account) changed: sync that contact to our other devices.
 
@@ -217,6 +244,7 @@ Content restrictions:
 | Frame rate per connection | burst 500, 50/s |
 | Deposit rate per mailbox | burst 300, 2/s |
 | Single blob | 64 KiB |
+| One fetch reply | 100 items, 192 KiB of blobs (at least one item) |
 | Items per mailbox | 1000 |
 | Total memory | 256 MiB |
 | Item lifetime | 7 days |
@@ -230,3 +258,5 @@ Client onion listener: 32 concurrent connections; per connection burst 200, 20 e
 - Passphrase mode: Argon2id, desktop default m = 64 MiB, t = 3, p = 1; salt and parameters are stored in `sealtor.kdf` (not secret).
 - Changing the passphrase: write `sealtor.kdf.new` → rekey → rename; a crash midway is recovered automatically on the next open.
 - All writes are wrapped in SAVEPOINT transactions; a message and its Olm state commit or roll back together.
+- Files (sent and received) are kept in the database, so they are encrypted at rest like messages; a saved copy is an ordinary file outside SealTor's control.
+  Removing a contact deletes the files of that conversation.

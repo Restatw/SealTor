@@ -14,6 +14,7 @@
 | 高 | `crates/crypto/src/lib.rs`、`crates/crypto/src/olm.rs` | Cert、Bundle、DeviceList 簽章格式；救援詞；Olm 包裝；安全碼 |
 | 中 | `crates/core/src/lib.rs` | 連結、撤銷、輪換、救援流程；fallback key 輪換 |
 | 中 | `crates/core/src/invite.rs` | 邀請碼、連結碼 |
+| 中 | `crates/core/src/files.rs` | 檔案區塊：檢查、完成判定、檔名清理 |
 | 中 | `crates/storage/src/lib.rs` | 交易邊界、token 兌換、清單版本、SQLCipher 初始化 |
 | 中 | `crates/relay/src/` | 信箱註冊、租約、限制 |
 | 低 | `crates/core/src/net.rs`、`crates/transport/` | 傳輸、重試、速率限制 |
@@ -65,7 +66,7 @@
 | invite unknown, already used or expired | `invite_admits_exactly_one_device`、`removed_contact_cannot_come_back_with_old_invite` |
 | unknown sender | `rules_for_unknown_devices` |
 | plain text from an own device | `rules_for_own_devices` |
-| sync message from another account | `rules_for_a_known_contact_device`、`fuzzing::tests::authorization_by_sender_and_content` |
+| sync message from another account | `rules_for_a_known_contact_device`、`rules_for_files`、`fuzzing::tests::authorization_by_sender_and_content` |
 | sync of our own account | `rules_for_own_devices` |
 | invalid device list | `rules_for_a_known_contact_device`、`rules_for_linking` |
 | link without introduction | `rules_for_linking` |
@@ -73,6 +74,10 @@
 | this device already has contacts | `rules_for_linking` |
 | cert is not for this device | `rules_for_linking` |
 | cert is not from the sender's account | `rules_for_linking` |
+| file from an own device | `rules_for_files_from_own_devices` |
+| invalid file description | `rules_for_files` |
+| file id already used | `rules_for_files` |
+| invalid file chunk | `rules_for_files` |
 
 **結構上不可達**（保留作縱深防禦，請審計員確認推論）：
 

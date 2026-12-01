@@ -573,4 +573,5 @@ async fn account_is_restored_on_a_new_device_from_the_phrase() {
     assert_eq!(texts(&pump(&[&restored, &bob]).await), ["welcome back"]);
 }
 
+mod files;
 mod rules;

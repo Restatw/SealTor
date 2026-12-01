@@ -81,4 +81,32 @@ pub(crate) enum Content {
     Contact(ContactSync),
     ContactRemoved(AccountId),
     Link(Link),
+    // ---- files (new variants go last: earlier ones keep their encoding) ----
+    /// A file for the recipient; its data follows (or precedes) in `FileChunk`s.
+    File(FileOffer),
+    /// Copy of a file one of our devices sent to `peer` (own devices only).
+    SentFile {
+        peer: AccountId,
+        file: FileOffer,
+    },
+    /// One piece of a file of the sender's account: bytes
+    /// `[index * CHUNK_SIZE, ..)` of it.
+    FileChunk {
+        file_id: [u8; 16],
+        index: u32,
+        data: Vec<u8>,
+    },
+}
+
+/// Describes a file. Chunks are matched to it by the sender's account and `file_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FileOffer {
+    /// Random, chosen by the sending device.
+    pub file_id: [u8; 16],
+    pub name: String,
+    pub size: u64,
+    /// SHA-256 of the whole file, checked once every chunk is here.
+    pub sha256: [u8; 32],
+    /// `size` split into chunks of `CHUNK_SIZE` bytes (the last may be shorter).
+    pub chunks: u32,
 }

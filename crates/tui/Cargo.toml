@@ -31,3 +31,6 @@ base64.workspace = true
 zeroize.workspace = true
 ratatui = "0.29"
 unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

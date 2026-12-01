@@ -49,6 +49,11 @@ pub fn mailbox_id_for(secret: &FetchSecret) -> MailboxId {
 /// Maximum items returned by one `MailboxFetch`.
 pub const MAX_FETCH_ITEMS: u32 = 100;
 
+/// Maximum total blob bytes in one `MailboxItems` reply (at least one item is
+/// always returned), so the reply fits in [`MAX_FRAME_LEN`] with room for the
+/// encoding overhead.
+pub const MAX_FETCH_BYTES: usize = 192 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Frame {
     /// First frame from the connecting side. Carries no identity: each
@@ -207,6 +212,21 @@ mod tests {
         drop(a);
         assert_eq!(read_frame(&mut b).await.unwrap(), Some(frame));
         assert_eq!(read_frame(&mut b).await.unwrap(), None);
+    }
+
+    #[test]
+    fn a_full_fetch_reply_fits_in_a_frame() {
+        // Largest envelopes (64 KiB), as many as the byte budget allows.
+        let blob = vec![0xff; 64 * 1024];
+        let n = MAX_FETCH_BYTES / blob.len();
+        let items = (0..n)
+            .map(|i| MailboxItem {
+                seq: u64::MAX - i as u64,
+                blob: blob.clone(),
+            })
+            .collect();
+        let len = encode(&Frame::MailboxItems { items }).unwrap().len();
+        assert!(len <= MAX_FRAME_LEN as usize, "{len}");
     }
 
     #[tokio::test]

@@ -255,3 +255,44 @@ async fn removing_a_contact_rotates_mailboxes() {
     assert!(matches!(ev, Event::MessageReceived { body, .. } if body == "still friends"));
     let _ = (&mut brx, &mut crx);
 }
+
+/// A file to a mobile device goes through its mailbox: more large envelopes
+/// than one fetch reply may carry. Then one back, directly.
+#[tokio::test(flavor = "multi_thread")]
+async fn file_through_a_mailbox_and_back_directly() {
+    let relay = start_relay().await;
+    let (da, dc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (alice, mut arx) = make(da.path(), "alice", Mode::Full);
+    let (carol, mut crx) = make(dc.path(), "carol", Mode::Mobile);
+    alice.start().await.unwrap();
+    carol.add_relay(&relay).await.unwrap();
+    alice
+        .add_contact(&carol.invite().await.unwrap(), "carol")
+        .await
+        .unwrap();
+
+    let content: Vec<u8> = (0..300 * 1024).map(|i| (i % 253) as u8).collect();
+    let sent = alice.send_file("carol", "photo.jpg", content.clone()).await.unwrap();
+    assert_eq!(sent.chunks, 7);
+    wait_for(
+        &mut arx,
+        |e| matches!(e, Event::MessageRelayed { message_id, .. } if *message_id == sent.message_id),
+    )
+    .await;
+
+    // Only the file counts as new (not the contact request, not the chunks).
+    assert_eq!(carol.fetch_once(Duration::from_secs(20)).await.unwrap(), 1);
+    let Event::FileReceived { from, name, size, .. } =
+        wait_for(&mut crx, |e| matches!(e, Event::FileReceived { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!((name.as_str(), size), ("photo.jpg", content.len() as u64));
+    wait_for(&mut crx, |e| matches!(e, Event::FileComplete { ok: true, .. })).await;
+    assert_eq!(carol.file_data(sent.message_id).await.unwrap().1, content);
+
+    let back = carol.send_file(&from, "reply.txt", b"thanks".to_vec()).await.unwrap();
+    carol.fetch_once(Duration::from_secs(20)).await.unwrap();
+    wait_for(&mut arx, |e| matches!(e, Event::FileComplete { ok: true, .. })).await;
+    assert_eq!(alice.file_data(back.message_id).await.unwrap().1, b"thanks");
+}

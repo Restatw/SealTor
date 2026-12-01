@@ -22,3 +22,6 @@ anyhow.workspace = true
 rpassword = "7"
 zeroize.workspace = true
 rand_core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

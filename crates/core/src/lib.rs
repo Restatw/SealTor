@@ -9,6 +9,7 @@
 //! The core never prints, never reads stdin and never picks paths on its own.
 
 mod e2ee;
+mod files;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
 mod hlc;
@@ -17,16 +18,17 @@ mod keyfile;
 mod net;
 mod payload;
 
+pub use files::{CHUNK_SIZE, MAX_FILE_BYTES, clean_name};
 pub use invite::{INVITE_TTL_MS, Invite, InviteError, LINK_TTL_MS, LinkRequest};
 pub use sealtor_crypto::kdf::KdfParams;
-pub use sealtor_storage::{Contact, MessageState, MyMailbox, StoredMessage};
+pub use sealtor_storage::{Contact, FileStatus, MessageKind, MessageState, MyMailbox, StoredMessage};
 
 use hlc::Hlc;
 use keyfile::{KDF_FILE, KDF_FILE_NEW, KeyFile};
 use payload::{Content, Link};
 use rand_core::RngCore;
 use sealtor_crypto::{AccountKey, DeviceBundle, DeviceCert, DeviceKey, DeviceList, OlmAccount};
-use sealtor_storage::{ContactDevice, DbKey, LocalIdentity, MessageKind, StorageError, Store};
+use sealtor_storage::{ContactDevice, DbKey, FileMeta, LocalIdentity, StorageError, Store, StoredFile};
 use sealtor_transport::Transport;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -82,6 +84,14 @@ pub enum CoreError {
     UnknownDevice(String),
     #[error("message too long (max {MAX_TEXT_BYTES} bytes)")]
     TooLong,
+    #[error("file too large (max {} MiB)", MAX_FILE_BYTES / (1024 * 1024))]
+    FileTooLarge,
+    #[error("no such file")]
+    NoSuchFile,
+    #[error("the file has not fully arrived yet")]
+    FileIncomplete,
+    #[error("the file arrived damaged (it does not match its hash)")]
+    FileCorrupt,
     #[error("that recovery phrase belongs to another account")]
     WrongAccount,
     #[error("internal: {0}")]
@@ -142,6 +152,28 @@ pub enum Event {
     ContactRemoved {
         name: String,
     },
+    /// A contact sent a file. Its data may still be arriving: see
+    /// [`Event::FileComplete`] and [`Core::files`].
+    FileReceived {
+        from: String,
+        message_id: Uuid,
+        name: String,
+        size: u64,
+        sent_at_ms: u64,
+    },
+    /// One of our other devices sent a file (its copy reached us).
+    FileSentFromOtherDevice {
+        to: String,
+        message_id: Uuid,
+        name: String,
+        size: u64,
+        sent_at_ms: u64,
+    },
+    /// Every chunk of a received file arrived: `ok` if it matches its hash.
+    FileComplete {
+        message_id: Uuid,
+        ok: bool,
+    },
     /// This device joined the account (hex id) after its link code was entered
     /// on the primary device.
     Linked {
@@ -158,6 +190,40 @@ pub struct OwnDevice {
     pub this_device: bool,
     /// Has a direct address or a mailbox we can reach it through.
     pub reachable: bool,
+}
+
+/// A file in a conversation, sent or received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileInfo {
+    /// The message that carries it; also how to refer to it ([`Core::file_data`]).
+    pub message_id: Uuid,
+    pub name: String,
+    pub size: u64,
+    /// Chunks here so far, out of `chunks`.
+    pub received: u32,
+    pub chunks: u32,
+    pub status: FileStatus,
+    pub outgoing: bool,
+    pub sent_at_ms: u64,
+    /// Delivery state of the message (for files we sent).
+    pub state: MessageState,
+}
+
+impl FileInfo {
+    fn new(m: &StoredMessage, f: &StoredFile) -> Option<Self> {
+        let meta = f.meta.as_ref()?;
+        Some(Self {
+            message_id: m.message_id,
+            name: meta.name.clone(),
+            size: meta.size,
+            received: f.received.min(meta.chunks),
+            chunks: meta.chunks,
+            status: f.status,
+            outgoing: m.outgoing,
+            sent_at_ms: m.sent_at_ms,
+            state: m.state,
+        })
+    }
 }
 
 /// What unlocks the local database.
@@ -1144,11 +1210,9 @@ impl Core {
         self.inner.db(|s| s.contacts()).await
     }
 
-    /// Queues a text message to every known device of the contact.
-    pub async fn send(&self, contact: &str, text: &str) -> Result<Uuid> {
-        if text.len() > MAX_TEXT_BYTES {
-            return Err(CoreError::TooLong);
-        }
+    /// A contact and every device a message to it goes to: all of theirs,
+    /// and our other devices (so the conversation is complete everywhere).
+    async fn recipients(&self, contact: &str) -> Result<(Contact, Vec<[u8; 16]>)> {
         let name = contact.to_owned();
         let c = self
             .inner
@@ -1159,7 +1223,6 @@ impl Core {
             return Err(CoreError::NoDevices(contact.to_owned()));
         }
         let mut targets: Vec<[u8; 16]> = c.devices.iter().map(|d| d.device_id).collect();
-        // Our other devices get a copy, so the conversation is complete everywhere.
         targets.extend(
             self.inner
                 .db(|s| s.self_contact())
@@ -1168,6 +1231,15 @@ impl Core {
                 .flat_map(|c| c.devices)
                 .map(|d| d.device_id),
         );
+        Ok((c, targets))
+    }
+
+    /// Queues a text message to every known device of the contact.
+    pub async fn send(&self, contact: &str, text: &str) -> Result<Uuid> {
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(CoreError::TooLong);
+        }
+        let (c, targets) = self.recipients(contact).await?;
         let id = Uuid::new_v4();
         let me = self.inner.me();
         let (acct, dev) = (me.account_id, me.device_id);
@@ -1191,6 +1263,101 @@ impl Core {
             .await?;
         self.inner.outbox_wake.notify_one();
         Ok(id)
+    }
+
+    /// Queues a file (at most [`MAX_FILE_BYTES`]) to every known device of the
+    /// contact. `name` is cleaned with [`clean_name`]. The file is kept in the
+    /// database, like received ones.
+    pub async fn send_file(&self, contact: &str, name: &str, data: Vec<u8>) -> Result<FileInfo> {
+        if data.len() > MAX_FILE_BYTES {
+            return Err(CoreError::FileTooLarge);
+        }
+        let (c, targets) = self.recipients(contact).await?;
+        let mut file_id = [0u8; 16];
+        rand_core::OsRng.fill_bytes(&mut file_id);
+        let meta = FileMeta {
+            name: clean_name(name),
+            size: data.len() as u64,
+            sha256: files::sha256(&data),
+            chunks: files::chunk_count(data.len() as u64),
+        };
+        let id = Uuid::new_v4();
+        let me = self.inner.me();
+        let (acct, dev) = (me.account_id, me.device_id);
+        let inner = self.inner.clone();
+        let info = self
+            .inner
+            .db_core(move |s| {
+                s.atomic(|s| {
+                    let now = now_ms();
+                    s.set_file_meta(&acct, &file_id, &meta, now)?;
+                    // Chunks first, so the description usually arrives last,
+                    // when the file is already complete.
+                    for (i, chunk) in data.chunks(CHUNK_SIZE).enumerate() {
+                        let i = i as u32;
+                        s.put_file_chunk(&acct, &file_id, i, chunk, now)?;
+                        let mut body = file_id.to_vec();
+                        body.extend_from_slice(&i.to_be_bytes());
+                        let hlc = inner.hlc.lock().unwrap().tick(now);
+                        s.insert_outgoing(
+                            MessageKind::FileChunk,
+                            Uuid::new_v4(),
+                            &c.account_id,
+                            &acct,
+                            &dev,
+                            &body,
+                            now,
+                            hlc,
+                            &targets,
+                        )?;
+                    }
+                    s.set_file_status(&acct, &file_id, FileStatus::Complete)?;
+                    let hlc = inner.hlc.lock().unwrap().tick(now);
+                    let m = s.insert_outgoing(
+                        MessageKind::File,
+                        id,
+                        &c.account_id,
+                        &acct,
+                        &dev,
+                        &file_id,
+                        now,
+                        hlc,
+                        &targets,
+                    )?;
+                    let f = s.file(&acct, &file_id)?.ok_or(CoreError::NoSuchFile)?;
+                    FileInfo::new(&m, &f).ok_or(CoreError::NoSuchFile)
+                })
+            })
+            .await?;
+        self.inner.outbox_wake.notify_one();
+        Ok(info)
+    }
+
+    /// Every file of a conversation, oldest first.
+    pub async fn files(&self, contact: &str) -> Result<Vec<FileInfo>> {
+        let c = self.contact(contact).await?;
+        let list = self.inner.db(move |s| s.conversation_files(&c.account_id)).await?;
+        Ok(list.iter().filter_map(|(m, f)| FileInfo::new(m, f)).collect())
+    }
+
+    /// The name and content of a file that has fully arrived (or that we sent).
+    pub async fn file_data(&self, message_id: Uuid) -> Result<(String, Vec<u8>)> {
+        self.inner
+            .db_core(move |s| {
+                let m = s
+                    .message(&message_id)?
+                    .filter(|m| m.kind == MessageKind::File)
+                    .ok_or(CoreError::NoSuchFile)?;
+                let file_id: [u8; 16] = m.body.as_slice().try_into().map_err(|_| CoreError::NoSuchFile)?;
+                let f = s.file(&m.sender_account, &file_id)?.ok_or(CoreError::NoSuchFile)?;
+                let meta = f.meta.ok_or(CoreError::NoSuchFile)?;
+                match f.status {
+                    FileStatus::Complete => Ok((meta.name, s.file_data(&m.sender_account, &file_id)?)),
+                    FileStatus::Incomplete => Err(CoreError::FileIncomplete),
+                    FileStatus::Corrupt => Err(CoreError::FileCorrupt),
+                }
+            })
+            .await
     }
 
     pub async fn history(&self, contact: &str, limit: u32) -> Result<Vec<StoredMessage>> {

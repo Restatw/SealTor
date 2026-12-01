@@ -129,6 +129,91 @@ pub fn secret(data_dir: &Path, given: Option<&String>, confirm: bool) -> Result<
     Ok(DbSecret::passphrase(prompt_passphrase(given, "Passphrase", confirm)?))
 }
 
+/// A size for people: `512 B`, `48.0 KB`, `1.2 MB` (powers of 1024).
+pub fn human_size(n: u64) -> String {
+    match n {
+        0..1024 => format!("{n} B"),
+        1024..1_048_576 => format!("{:.1} KB", n as f64 / 1024.0),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+    }
+}
+
+/// A path the user typed or pasted (terminals paste dropped files in many
+/// forms): surrounding quotes removed, `file://` dropped, `\ ` unescaped
+/// (not on Windows) and a leading `~` expanded.
+pub fn user_path(s: &str) -> PathBuf {
+    let mut s = s.trim();
+    for q in ['\'', '"'] {
+        if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
+            s = &s[1..s.len() - 1];
+        }
+    }
+    let s = s.strip_prefix("file://").unwrap_or(s);
+    let s = if cfg!(windows) {
+        s.to_owned()
+    } else {
+        s.replace("\\ ", " ")
+    };
+    match (s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")), home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ if s == "~" => home_dir().unwrap_or_else(|| PathBuf::from(s)),
+        _ => PathBuf::from(s),
+    }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Where received files are saved by default: `~/Downloads` if it exists,
+/// otherwise the current directory.
+pub fn download_dir() -> PathBuf {
+    home_dir()
+        .map(|h| h.join("Downloads"))
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Writes a received file and returns where. `dest` is a folder (the file goes
+/// in under its own name) or a file path; `None` is [`download_dir`]. Never
+/// overwrites: `name (1).ext`, `name (2).ext`, ... are tried instead.
+pub fn save_file(dest: Option<&Path>, name: &str, data: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let target = match dest {
+        Some(d) if !d.is_dir() => d.to_path_buf(),
+        Some(d) => d.join(sealtor_core::clean_name(name)),
+        None => download_dir().join(sealtor_core::clean_name(name)),
+    };
+    let (stem, ext) = match (target.file_stem(), target.extension()) {
+        (Some(s), Some(e)) => (s.to_string_lossy().into_owned(), format!(".{}", e.to_string_lossy())),
+        (Some(s), None) => (s.to_string_lossy().into_owned(), String::new()),
+        _ => ("file".to_owned(), String::new()),
+    };
+    for i in 0..1000 {
+        let path = if i == 0 {
+            target.clone()
+        } else {
+            target.with_file_name(format!("{stem} ({i}){ext}"))
+        };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                f.write_all(data)?;
+                f.sync_all()?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "too many files with that name",
+    ))
+}
+
 /// Strips control characters from text that came from the network, so a peer
 /// cannot inject terminal escape sequences.
 pub fn clean(s: &str) -> String {
@@ -149,6 +234,30 @@ mod tests {
     fn clean_strips_escapes() {
         assert_eq!(clean("hi\x1b[2Jthere\n"), "hi[2Jthere");
         assert_eq!(clean("你好"), "你好");
+    }
+
+    #[test]
+    fn sizes_and_paths() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(48 * 1024), "48.0 KB");
+        assert_eq!(human_size(1_258_291), "1.2 MB");
+        assert_eq!(user_path("'/tmp/a b.png'"), PathBuf::from("/tmp/a b.png"));
+        assert_eq!(user_path("file:///tmp/x"), PathBuf::from("/tmp/x"));
+        #[cfg(unix)]
+        assert_eq!(user_path("/tmp/a\\ b"), PathBuf::from("/tmp/a b"));
+    }
+
+    #[test]
+    fn saving_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = save_file(Some(dir.path()), "../r.txt", b"1").unwrap();
+        let b = save_file(Some(dir.path()), "r.txt", b"2").unwrap();
+        assert_eq!(a, dir.path().join("r.txt"));
+        assert_eq!(b, dir.path().join("r (1).txt"));
+        let c = save_file(Some(&dir.path().join("named.bin")), "ignored", b"3").unwrap();
+        assert_eq!(c, dir.path().join("named.bin"));
+        assert_eq!(std::fs::read(&a).unwrap(), b"1");
+        assert_eq!(std::fs::read(&b).unwrap(), b"2");
     }
 
     #[test]

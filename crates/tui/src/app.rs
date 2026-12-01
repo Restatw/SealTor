@@ -97,6 +97,8 @@ pub struct App {
     history_pos: Option<usize>,
     /// Statuses that arrived before the message entry did.
     early_status: HashMap<Uuid, Status>,
+    /// Files still arriving: message id → (from, name).
+    incoming_files: HashMap<Uuid, (String, String)>,
 }
 
 impl App {
@@ -120,6 +122,7 @@ impl App {
             history: Vec::new(),
             history_pos: None,
             early_status: HashMap::new(),
+            incoming_files: HashMap::new(),
         }
     }
 
@@ -267,6 +270,57 @@ impl App {
                 self.primary = false;
                 contacts_changed = true;
             }
+            Event::FileReceived {
+                from,
+                message_id,
+                name,
+                size,
+                sent_at_ms,
+            } => {
+                let from = clean(&from);
+                if self.chat.as_deref() != Some(from.as_str()) {
+                    *self.unread.entry(from.clone()).or_default() += 1;
+                }
+                self.incoming_files.insert(message_id, (from.clone(), name.clone()));
+                self.push(Entry::Msg {
+                    time: sent_at_ms,
+                    who: Who::Them,
+                    peer: from,
+                    body: commands::file_label(&name, size),
+                    status: None,
+                    id: Some(message_id),
+                });
+            }
+            Event::FileSentFromOtherDevice {
+                to,
+                message_id,
+                name,
+                size,
+                sent_at_ms,
+            } => self.push(Entry::Msg {
+                time: sent_at_ms,
+                who: Who::MyOtherDevice,
+                peer: clean(&to),
+                body: commands::file_label(&name, size),
+                status: None,
+                id: Some(message_id),
+            }),
+            Event::FileComplete { message_id, ok } => {
+                let (from, name) = self
+                    .incoming_files
+                    .remove(&message_id)
+                    .map(|(f, n)| (f, clean(&n)))
+                    .unwrap_or_else(|| ("對方".into(), "檔案".into()));
+                if ok {
+                    self.note(format!(
+                        "📎 {name}（來自 {from}）已收齊：/files 看編號，/save <編號> 儲存"
+                    ));
+                } else {
+                    self.warn(format!(
+                        "{name}（來自 {from}）收到的內容與雜湊不符，已標記為損壞，無法儲存"
+                    ));
+                }
+            }
             Event::Warning(w) => self.warn(w),
         }
         contacts_changed
@@ -317,6 +371,11 @@ impl App {
     }
 
     pub fn paste(&mut self, s: &str) {
+        // A file dropped into the terminal pastes its path: offer to send it.
+        if self.input.is_empty() && self.chat.is_some() && !s.contains('\n') && sealtor_app::user_path(s).is_file() {
+            self.set_input(&format!("/file {}", s.trim()));
+            return;
+        }
         // Pasted newlines would submit; a pasted code should stay one line.
         let s: String = s
             .chars()
@@ -642,6 +701,42 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn dropped_file_becomes_a_file_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a b.txt");
+        std::fs::write(&path, b"x").unwrap();
+        let pasted = format!("'{}'", path.display());
+        let mut a = app();
+        a.paste(&pasted);
+        assert_eq!(a.input_string(), pasted, "no chat open: pasted as is");
+        let mut a = app();
+        a.apply(Out::Chat("bob".into()));
+        a.paste(&pasted);
+        assert_eq!(a.input_string(), format!("/file {pasted}"));
+        assert!(matches!(enter(&mut a), Action::Run(l) if l == format!("/file {pasted}")));
+    }
+
+    #[test]
+    fn file_events_show_in_the_transcript() {
+        let mut a = app();
+        let id = Uuid::new_v4();
+        a.event(Event::FileReceived {
+            from: "carol".into(),
+            message_id: id,
+            name: "a.pdf".into(),
+            size: 2048,
+            sent_at_ms: 0,
+        });
+        assert_eq!(a.unread.get("carol"), Some(&1));
+        assert!(matches!(a.entries.last(), Some(Entry::Msg { body, .. }) if body == "📎 a.pdf（2.0 KB）"));
+        a.event(Event::FileComplete {
+            message_id: id,
+            ok: true,
+        });
+        assert!(a.incoming_files.is_empty());
     }
 
     #[test]

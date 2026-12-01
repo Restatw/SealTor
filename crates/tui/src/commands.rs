@@ -8,8 +8,9 @@ use crate::ui::pad;
 use anyhow::{Context, Result, bail};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use sealtor_app::clean;
-use sealtor_core::{Core, MessageState, StoredMessage};
+use sealtor_app::{clean, human_size};
+use sealtor_core::{Core, FileInfo, FileStatus, MessageKind, MessageState, StoredMessage};
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -58,6 +59,24 @@ pub const COMMANDS: &[Command] = &[
         usage: "/msg <名字> <文字>",
         help: "傳訊息給某人（不切換對話）",
         arg: Arg::Contact,
+    },
+    Command {
+        name: "/file",
+        usage: "/file <路徑>",
+        help: "傳檔案給目前對話對象（最大 16 MiB；也可把檔案拖進視窗）",
+        arg: Arg::Other,
+    },
+    Command {
+        name: "/files",
+        usage: "/files [名字]",
+        help: "對話中的檔案、編號與接收進度",
+        arg: Arg::Contact,
+    },
+    Command {
+        name: "/save",
+        usage: "/save <編號> [目的地]",
+        help: "儲存 /files 列出的檔案（預設 ~/Downloads，不覆蓋同名檔）",
+        arg: Arg::Other,
     },
     Command {
         name: "/invite",
@@ -218,15 +237,37 @@ pub fn status_of(m: &StoredMessage) -> Option<Status> {
     })
 }
 
-pub fn history_entries(name: &str, msgs: Vec<StoredMessage>) -> Vec<Entry> {
+/// How a file shows in the transcript.
+pub fn file_label(name: &str, size: u64) -> String {
+    format!("📎 {}（{}）", clean(name), human_size(size))
+}
+
+fn file_state(f: &FileInfo) -> String {
+    match f.status {
+        FileStatus::Complete if f.outgoing => "已傳送".into(),
+        FileStatus::Complete => "已收齊".into(),
+        FileStatus::Corrupt => "損壞".into(),
+        FileStatus::Incomplete => format!("接收中 {}/{}", f.received, f.chunks),
+    }
+}
+
+pub fn history_entries(name: &str, msgs: Vec<StoredMessage>, files: &[FileInfo]) -> Vec<Entry> {
+    let files: HashMap<Uuid, &FileInfo> = files.iter().map(|f| (f.message_id, f)).collect();
     msgs.into_iter()
-        .map(|m| Entry::Msg {
-            time: m.sent_at_ms,
-            who: if m.outgoing { Who::Me } else { Who::Them },
-            peer: name.to_owned(),
-            body: clean(&String::from_utf8_lossy(&m.body)),
-            status: status_of(&m),
-            id: Some(m.message_id),
+        .map(|m| {
+            let body = match (m.kind, files.get(&m.message_id)) {
+                (MessageKind::File, Some(f)) => file_label(&f.name, f.size),
+                (MessageKind::File, None) => "📎（檔案）".into(),
+                _ => clean(&String::from_utf8_lossy(&m.body)),
+            };
+            Entry::Msg {
+                time: m.sent_at_ms,
+                who: if m.outgoing { Who::Me } else { Who::Them },
+                peer: name.to_owned(),
+                body,
+                status: status_of(&m),
+                id: Some(m.message_id),
+            }
         })
         .collect()
 }
@@ -250,13 +291,14 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
         "/chat" => {
             let name = rest.split_whitespace().next().context("用法：/chat <名字>")?;
             let msgs = core.history(name, 20).await?;
+            let files = core.files(name).await?;
             out.push(Out::Chat(name.to_owned()));
             if msgs.is_empty() {
                 lines.push(dim(format!("（和 {name} 還沒有訊息，直接輸入文字開始聊天）")));
             } else {
                 lines.push(dim(format!("── 與 {name} 的最近 {} 則訊息 ──", msgs.len())));
                 out.push(Out::Lines(std::mem::take(&mut lines)));
-                out.push(Out::Entries(history_entries(name, msgs)));
+                out.push(Out::Entries(history_entries(name, msgs, &files)));
             }
         }
         "/history" => {
@@ -269,13 +311,98 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
                 (None, _) => (chat.clone().context("用法：/history <名字> [n]")?, 20),
             };
             let msgs = core.history(&name, n).await?;
+            let files = core.files(&name).await?;
             lines.push(dim(format!("── 與 {name} 的最近 {} 則訊息 ──", msgs.len())));
             out.push(Out::Lines(std::mem::take(&mut lines)));
-            out.push(Out::Entries(history_entries(&name, msgs)));
+            out.push(Out::Entries(history_entries(&name, msgs, &files)));
         }
         "/msg" => {
             let (name, text) = rest.split_once(' ').context("用法：/msg <名字> <文字>")?;
             out.push(send(&core, name, text.trim()).await?);
+        }
+        "/file" => {
+            let to = chat.context("先用 /chat <名字> 選擇對話對象，再 /file <路徑>")?;
+            if rest.is_empty() {
+                bail!("用法：/file <路徑>");
+            }
+            let path = sealtor_app::user_path(rest);
+            let size = std::fs::metadata(&path)
+                .with_context(|| format!("讀不到 {}", path.display()))?
+                .len();
+            if size > sealtor_core::MAX_FILE_BYTES as u64 {
+                bail!(
+                    "檔案太大：{}（上限 {}）",
+                    human_size(size),
+                    human_size(sealtor_core::MAX_FILE_BYTES as u64)
+                );
+            }
+            let p = path.clone();
+            let data = tokio::task::spawn_blocking(move || std::fs::read(p))
+                .await?
+                .with_context(|| format!("讀不到 {}", path.display()))?;
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let f = core.send_file(&to, &name, data).await?;
+            out.push(Out::Entries(vec![Entry::Msg {
+                time: now_ms(),
+                who: Who::Me,
+                peer: to.clone(),
+                body: file_label(&f.name, f.size),
+                status: Some(Status::Pending),
+                id: Some(f.message_id),
+            }]));
+        }
+        "/files" => {
+            let name = rest
+                .split_whitespace()
+                .next()
+                .map(str::to_owned)
+                .or(chat)
+                .context("用法：/files <名字>")?;
+            let files = core.files(&name).await?;
+            if files.is_empty() {
+                lines.push(dim(format!("（和 {name} 之間還沒有檔案）")));
+            }
+            for (i, f) in files.iter().enumerate() {
+                let color = match f.status {
+                    FileStatus::Complete => Color::Green,
+                    FileStatus::Corrupt => Color::Red,
+                    FileStatus::Incomplete => Color::Yellow,
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{:>3}  ", i + 1), Style::new().fg(Color::Cyan)),
+                    Span::styled(if f.outgoing { "→ " } else { "← " }, Style::new().fg(Color::DarkGray)),
+                    Span::raw(format!("{}  ", file_label(&f.name, f.size))),
+                    Span::styled(file_state(f), Style::new().fg(color)),
+                ]));
+            }
+            if !files.is_empty() {
+                lines.push(dim("儲存：/save <編號> [目的地]（在與對方的對話中）"));
+            }
+        }
+        "/save" => {
+            let peer = chat.context("先用 /chat <名字> 進入對話，再 /save <編號>")?;
+            let (n, dest) = match rest.split_once(' ') {
+                Some((n, d)) => (n, Some(d.trim())),
+                None => (rest, None),
+            };
+            let n: usize = n
+                .parse()
+                .ok()
+                .filter(|n| *n > 0)
+                .context("用法：/save <編號> [目的地]（編號見 /files）")?;
+            let files = core.files(&peer).await?;
+            let f = files
+                .get(n - 1)
+                .with_context(|| format!("沒有第 {n} 個檔案（/files 查看）"))?;
+            let (name, data) = core.file_data(f.message_id).await?;
+            let dest = dest.filter(|d| !d.is_empty()).map(sealtor_app::user_path);
+            let path = tokio::task::spawn_blocking(move || sealtor_app::save_file(dest.as_deref(), &name, &data))
+                .await?
+                .context("無法寫入檔案")?;
+            lines.push(ok(format!("已儲存到 {}", path.display())));
         }
         "/contacts" => {
             let cs = core.contacts().await?;
@@ -543,6 +670,7 @@ pub fn help() -> Vec<Line<'static>> {
     for (k, v) in [
         ("/", "開啟指令選單；↑↓ 選擇、Tab 補完、Enter 執行"),
         ("直接打字 + Enter", "傳給目前對話對象（先 /chat <名字>）"),
+        ("拖放檔案", "在對話中把檔案拖進視窗，會帶出 /file <路徑>，按 Enter 傳送"),
         ("↑ ↓", "輸入歷史"),
         ("PgUp PgDn", "捲動畫面（End 回到最底）"),
         ("Esc", "關閉選單／清空輸入"),

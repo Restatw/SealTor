@@ -40,6 +40,7 @@ A relay sees: mailbox ids, deposit and fetch times, the envelope size class (1/4
 - **Not protected**:
   - dropping or delaying messages — the sender retries and deposits to every relay of the recipient, but a single relay can make its own path fail;
   - timing correlation: "mailbox X was emptied a few seconds after a deposit";
+  - the approximate size of a file: it arrives as a burst of full 64 KiB envelopes, one per 48 KiB chunk;
   - per-mailbox traffic statistics by mailbox id;
   - several relays colluding to compare timings.
 
@@ -96,6 +97,16 @@ An invite contains: your bundle, device list, a one-time token, relay mailbox id
     but that only hands protection to the login session: programs running as the same user can usually read it too;
   - Android Keystore / iOS Keychain are not wired up yet (they need the app shells).
 
+### J. A contact sending files
+- **Protected**:
+  - files are refused unless they come from a contact (the same rules as text);
+  - a chunk can only belong to a file of its own sender's account; a file is handed out only once its size and SHA-256 match;
+  - the file name is reduced to one path component without control characters, and saving never overwrites an existing file.
+- **Not protected**:
+  - storage: a contact can send many files (up to 16 MiB each) and fill your disk; there is no per-contact quota yet;
+  - harmful content: SealTor does not inspect files. Opening one is up to you and the program you open it with;
+  - a saved copy is an ordinary file, no longer protected by the database encryption.
+
 ## 4. What contacts and your own other devices can see
 
 | Who | Sees |
@@ -121,8 +132,9 @@ An invite contains: your bundle, device list, a one-time token, relay mailbox id
 | `crates/crypto/src/sealed.rs` | envelope |
 | `crates/crypto/src/olm.rs`, `crates/crypto/src/lib.rs` | bundle, cert, device list, safety number |
 | `crates/core/src/invite.rs` | invites, link codes |
+| `crates/core/src/files.rs` | file chunking, checks and completion |
 | `crates/core/src/lib.rs` | linking, revocation, rotation flows |
 | `crates/storage/src/lib.rs` | transaction boundaries, token redemption, list versions |
 | `crates/relay/src/` | mailbox registration, limits |
 
-About 5,000 lines in total (including tests).
+About 5,500 lines in total (including tests).

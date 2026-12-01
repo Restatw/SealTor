@@ -6,7 +6,7 @@ use super::*;
 use crate::payload::{ContactSync, Link};
 use sealtor_crypto::OlmSession;
 
-fn payload(from: &Core, content: Content) -> Payload {
+pub(super) fn payload(from: &Core, content: Content) -> Payload {
     Payload {
         message_id: Uuid::new_v4(),
         sender_account: from.inner.me().account_id,
@@ -88,12 +88,12 @@ async fn raw_bytes(
         .unwrap()
 }
 
-async fn raw(from: &Core, to: &Core, p: &Payload) -> Opening {
+pub(super) async fn raw(from: &Core, to: &Core, p: &Payload) -> Opening {
     raw_bytes(from, to, postcard::to_stdvec(p).unwrap(), p.message_id, None, |_| {}).await
 }
 
 #[track_caller]
-fn refused(r: &Opening, why: &str) {
+pub(super) fn refused(r: &Opening, why: &str) {
     match r {
         Err(got) => assert!(got.contains(why), "refused for {got:?}, expected {why:?}"),
         Ok(_) => panic!("accepted, expected refusal: {why:?}"),
@@ -101,7 +101,7 @@ fn refused(r: &Opening, why: &str) {
 }
 
 /// Alice and Bob are contacts; Mallory is a stranger with her own account.
-async fn trio(dirs: &[tempfile::TempDir]) -> (Core, Core, Core) {
+pub(super) async fn trio(dirs: &[tempfile::TempDir]) -> (Core, Core, Core) {
     let (alice, bob, mallory) = (
         reachable(dirs[0].path(), "alice").await,
         reachable(dirs[1].path(), "bob").await,

@@ -421,7 +421,7 @@ async fn deliver_batch(inner: &Arc<Inner>, device: [u8; 16], items: Vec<OutboxIt
         }
     };
     let kinds: HashMap<Uuid, MessageKind> = batch.iter().map(|o| (o.message_id, o.kind)).collect();
-    let visible = |id: &Uuid| !own_device && kinds.get(id) == Some(&MessageKind::Text);
+    let visible = |id: &Uuid| !own_device && matches!(kinds.get(id), Some(MessageKind::Text | MessageKind::File));
     let mut done: HashSet<Uuid> = HashSet::new();
 
     if let Some(address) = &address {

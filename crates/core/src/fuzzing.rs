@@ -236,7 +236,11 @@ impl Harness {
             assert!(
                 !matches!(
                     payload.content,
-                    Content::SentText { .. } | Content::Contact(_) | Content::ContactRemoved(_) | Content::Link(_)
+                    Content::SentText { .. }
+                        | Content::SentFile { .. }
+                        | Content::Contact(_)
+                        | Content::ContactRemoved(_)
+                        | Content::Link(_)
                 ),
                 "accepted an own-device-only message from a contact"
             );

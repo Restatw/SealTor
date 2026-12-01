@@ -16,6 +16,7 @@ design is described in [PROTOCOL.md](PROTOCOL.md) and
 | High | `crates/crypto/src/lib.rs`, `crates/crypto/src/olm.rs` | Cert, Bundle, DeviceList signature formats; recovery phrase; Olm wrapper; safety number |
 | Medium | `crates/core/src/lib.rs` | linking, revocation, rotation, recovery flows; fallback key rotation |
 | Medium | `crates/core/src/invite.rs` | invites, link codes |
+| Medium | `crates/core/src/files.rs` | file chunks: validation, completion, name cleaning |
 | Medium | `crates/storage/src/lib.rs` | transaction boundaries, token redemption, list versions, SQLCipher initialization |
 | Medium | `crates/relay/src/` | mailbox registration, leases, limits |
 | Low | `crates/core/src/net.rs`, `crates/transport/` | transport, retries, rate limits |
@@ -69,7 +70,7 @@ overall invariants.
 | invite unknown, already used or expired | `invite_admits_exactly_one_device`, `removed_contact_cannot_come_back_with_old_invite` |
 | unknown sender | `rules_for_unknown_devices` |
 | plain text from an own device | `rules_for_own_devices` |
-| sync message from another account | `rules_for_a_known_contact_device`, `fuzzing::tests::authorization_by_sender_and_content` |
+| sync message from another account | `rules_for_a_known_contact_device`, `rules_for_files`, `fuzzing::tests::authorization_by_sender_and_content` |
 | sync of our own account | `rules_for_own_devices` |
 | invalid device list | `rules_for_a_known_contact_device`, `rules_for_linking` |
 | link without introduction | `rules_for_linking` |
@@ -77,6 +78,10 @@ overall invariants.
 | this device already has contacts | `rules_for_linking` |
 | cert is not for this device | `rules_for_linking` |
 | cert is not from the sender's account | `rules_for_linking` |
+| file from an own device | `rules_for_files_from_own_devices` |
+| invalid file description | `rules_for_files` |
+| file id already used | `rules_for_files` |
+| invalid file chunk | `rules_for_files` |
 
 **Structurally unreachable** (kept as defense in depth; auditors, please confirm the reasoning):
 

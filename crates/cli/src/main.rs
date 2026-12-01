@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use sealtor_core::{Core, CoreConfig, DbSecret, Event, Mode};
+use sealtor_core::{Core, CoreConfig, DbSecret, Event, FileStatus, Mode};
 use sealtor_transport::{LazyTransport, TcpTransport, Transport};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -204,6 +204,9 @@ commands:
   /remove <name>            delete a contact and its history (rotates your address/mailboxes)
   /msg <name> <text...>     send an end-to-end encrypted message
   /history <name> [n]       show last n messages (default 20)
+  /file <name> <path>       send a file (up to 16 MiB), end-to-end encrypted
+  /files <name>             list the files of a conversation, numbered
+  /save <name> <n> [dest]   save file n of /files (default ~/Downloads; never overwrites)
   /relay add|rm <addr>      manage your relay mailboxes
   /relay                    list your relays
   /rotate                   new onion address + relay mailboxes (contacts are told, encrypted)
@@ -218,7 +221,7 @@ commands:
   /help                     this text
   /quit                     exit";
 
-use sealtor_app::{clean, fmt_time};
+use sealtor_app::{clean, fmt_time, human_size};
 
 async fn repl(core: Core, mut events: Receiver<Event>) -> Result<()> {
     core.start().await?;
@@ -292,6 +295,42 @@ fn print_event(ev: Event) {
         Event::ContactRemoved { name } => println!("* contact {} removed on your other device", clean(&name)),
         Event::Linked { account } => {
             println!("* this device joined account {account}; contacts and devices are syncing")
+        }
+        Event::FileReceived {
+            from,
+            name,
+            size,
+            sent_at_ms,
+            ..
+        } => {
+            let from = clean(&from);
+            println!(
+                "[{} UTC] <{from}> [file] {} ({})  (receiving; /files {from})",
+                fmt_time(sent_at_ms),
+                clean(&name),
+                human_size(size)
+            )
+        }
+        Event::FileSentFromOtherDevice {
+            to,
+            name,
+            size,
+            sent_at_ms,
+            ..
+        } => println!(
+            "[{} UTC] <me → {}> [file] {} ({})  (from your other device)",
+            fmt_time(sent_at_ms),
+            clean(&to),
+            clean(&name),
+            human_size(size)
+        ),
+        Event::FileComplete { message_id, ok } => {
+            let id = &message_id.to_string()[..8];
+            if ok {
+                println!("* file {id} fully received: /files <name>, then /save <name> <n>")
+            } else {
+                println!("! file {id} arrived damaged (does not match its hash); it cannot be saved")
+            }
         }
         Event::Warning(w) => println!("! {w}"),
     }
@@ -416,6 +455,78 @@ async fn handle(core: &Core, line: &str) -> Result<bool> {
             core.rotate_routes().await?;
             println!("* new address and mailboxes in use; contacts are being told (encrypted)");
         }
+        "/file" => {
+            let (name, path) = rest.split_once(' ').context("usage: /file <name> <path>")?;
+            let path = sealtor_app::user_path(path);
+            let size = std::fs::metadata(&path)
+                .with_context(|| format!("cannot read {}", path.display()))?
+                .len();
+            if size > sealtor_core::MAX_FILE_BYTES as u64 {
+                bail!(
+                    "file too large: {} (max {})",
+                    human_size(size),
+                    human_size(sealtor_core::MAX_FILE_BYTES as u64)
+                );
+            }
+            let data = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let f = core.send_file(name, &file_name, data).await?;
+            println!(
+                "* queued {} ({}, {} chunks) as {}",
+                clean(&f.name),
+                human_size(f.size),
+                f.chunks,
+                &f.message_id.to_string()[..8]
+            );
+        }
+        "/files" => {
+            let name = rest.split_whitespace().next().context("usage: /files <name>")?;
+            let files = core.files(name).await?;
+            if files.is_empty() {
+                println!("(no files with {name})");
+            }
+            for (i, f) in files.iter().enumerate() {
+                let state = match f.status {
+                    FileStatus::Complete if f.outgoing => "sent".to_owned(),
+                    FileStatus::Complete => "received".to_owned(),
+                    FileStatus::Corrupt => "DAMAGED".to_owned(),
+                    FileStatus::Incomplete => format!("receiving {}/{}", f.received, f.chunks),
+                };
+                println!(
+                    "{:>3}  {} {} ({})  {state}",
+                    i + 1,
+                    if f.outgoing { "→" } else { "←" },
+                    clean(&f.name),
+                    human_size(f.size)
+                );
+            }
+        }
+        "/save" => {
+            let mut parts = rest.splitn(3, ' ');
+            let (Some(name), Some(n)) = (parts.next(), parts.next()) else {
+                bail!("usage: /save <name> <n> [dest]");
+            };
+            let n: usize = n
+                .parse()
+                .ok()
+                .filter(|n| *n > 0)
+                .context("usage: /save <name> <n> [dest]")?;
+            let files = core.files(name).await?;
+            let f = files
+                .get(n - 1)
+                .with_context(|| format!("no file {n} (see /files {name})"))?;
+            let (file_name, data) = core.file_data(f.message_id).await?;
+            let dest = parts
+                .next()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(sealtor_app::user_path);
+            let path = sealtor_app::save_file(dest.as_deref(), &file_name, &data).context("cannot write the file")?;
+            println!("* saved to {}", path.display());
+        }
         "/msg" => {
             let (name, text) = rest.split_once(' ').context("usage: /msg <name> <text>")?;
             let id = core.send(name, text.trim()).await?;
@@ -425,19 +536,20 @@ async fn handle(core: &Core, line: &str) -> Result<bool> {
             let mut parts = rest.split_whitespace();
             let name = parts.next().context("usage: /history <name> [n]")?;
             let n = parts.next().map(str::parse).transpose()?.unwrap_or(20);
+            let files = core.files(name).await?;
             for m in core.history(name, n).await? {
                 let who = if m.outgoing { "me" } else { name };
+                let body = match files.iter().find(|f| f.message_id == m.message_id) {
+                    Some(f) => format!("[file] {} ({})", clean(&f.name), human_size(f.size)),
+                    None => clean(&String::from_utf8_lossy(&m.body)),
+                };
                 let mark = match (m.outgoing, m.state) {
                     (true, sealtor_core::MessageState::Pending) => " (pending)",
                     (true, sealtor_core::MessageState::Relayed) => " (in relay)",
                     (true, sealtor_core::MessageState::Failed) => " (REFUSED by recipient)",
                     _ => "",
                 };
-                println!(
-                    "[{} UTC] <{who}> {}{mark}",
-                    fmt_time(m.sent_at_ms),
-                    clean(&String::from_utf8_lossy(&m.body))
-                );
+                println!("[{} UTC] <{who}> {body}{mark}", fmt_time(m.sent_at_ms));
             }
         }
         "/relay" => {

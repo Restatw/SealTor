@@ -7,6 +7,15 @@ break compatibility).
 
 ## [Unreleased]
 
+### Added
+
+- File transfer, up to 16 MiB per file: sent as 48 KiB chunks in ordinary end-to-end encrypted messages (direct or through relays, retried like text), checked against the file's SHA-256, and kept in the encrypted database until saved.
+  TUI: `/file <path>` (or drop a file onto the window), `/files`, `/save <n> [dest]`; CLI: `/file`, `/files`, `/save`. Copies reach your other devices. Database schema v9.
+
+### Fixed
+
+- A relay could reply to a mailbox fetch with more than one frame can hold (several 64 KiB envelopes), which made that mailbox unreadable. Replies are now limited to 192 KiB of items (at least one).
+
 ### Changed
 
 - Releases contain only the desktop binaries (Linux, Windows, macOS). The Android / iOS libraries are still built in CI as a compile check, but are no longer published: they have no bindings yet, and the mobile apps will ship through the app stores.

@@ -139,6 +139,10 @@ pub fn welcome(device: &str) -> Vec<Line<'static>> {
             Span::styled("/chat 名字   ", c),
             Span::raw("開始對話，之後直接打字就會傳送"),
         ]),
+        Line::from(vec![
+            Span::styled("/file 路徑   ", c),
+            Span::raw("在對話中傳檔案（或直接把檔案拖進視窗）"),
+        ]),
         Line::from(vec![Span::styled("/            ", c), Span::raw("看所有指令")]),
         Line::raw(""),
     ]

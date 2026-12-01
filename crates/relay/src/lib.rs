@@ -19,7 +19,7 @@
 pub mod store;
 
 use sealtor_proto::limit::TokenBucket;
-use sealtor_proto::{Frame, MAX_FETCH_ITEMS, mailbox_id_for, read_frame, write_frame};
+use sealtor_proto::{Frame, MAX_FETCH_BYTES, MAX_FETCH_ITEMS, mailbox_id_for, read_frame, write_frame};
 use sealtor_transport::{BoxStream, Listener};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -104,7 +104,7 @@ async fn serve_conn(mut s: BoxStream, store: Shared) -> Result<(), Box<dyn std::
                 let mut st = store.lock().await;
                 if st.register(id, now) {
                     Frame::MailboxItems {
-                        items: st.fetch(&id, max, now),
+                        items: st.fetch(&id, max, MAX_FETCH_BYTES, now),
                     }
                 } else {
                     err("relay full")

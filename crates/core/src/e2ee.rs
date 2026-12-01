@@ -20,12 +20,15 @@
 //! sessions, routes and the outbox work the same for them. Only they may send
 //! sync messages (sent-message copies, contact changes).
 
+use crate::files;
 use crate::invite::{contact_device, list_covers, mailboxes_of};
-use crate::payload::{ContactSync, Content, DeviceInfo, Intro, Link, Payload};
+use crate::payload::{ContactSync, Content, DeviceInfo, FileOffer, Intro, Link, Payload};
 use crate::{CoreError, Event, Identity, Inner};
 use sealtor_crypto::{DeviceBundle, DeviceCert, DeviceKey, DeviceList, OlmAccount, OlmCiphertext, OlmSession};
 use sealtor_proto::{AccountId, DeviceId, Routes, Sealed};
-use sealtor_storage::{Contact, ContactDevice, MessageKind, MessageState, OutboxItem, Store, StoredMessage};
+use sealtor_storage::{
+    Contact, ContactDevice, FileStatus, MessageKind, MessageState, OutboxItem, Store, StoredMessage,
+};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -231,6 +234,41 @@ pub(crate) fn seal(s: &mut Store, inner: &Inner, item: &OutboxItem, now: u64) ->
             }
         }
         MessageKind::Control => postcard::from_bytes(&m.body)?,
+        MessageKind::File => {
+            let file_id = file_id_of(&m.body)?;
+            let meta = s
+                .file(&m.sender_account, &file_id)?
+                .and_then(|f| f.meta)
+                .ok_or_else(|| CoreError::Internal("file to send vanished".into()))?;
+            let file = FileOffer {
+                file_id,
+                name: meta.name,
+                size: meta.size,
+                sha256: meta.sha256,
+                chunks: meta.chunks,
+            };
+            if dev_account == me.account_id {
+                Content::SentFile {
+                    peer: m.peer_account,
+                    file,
+                }
+            } else {
+                Content::File(file)
+            }
+        }
+        MessageKind::FileChunk => {
+            let file_id = file_id_of(&m.body)?;
+            let index = m
+                .body
+                .get(16..20)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_be_bytes)
+                .ok_or_else(|| CoreError::Internal("bad chunk reference".into()))?;
+            let data = s
+                .file_chunk(&m.sender_account, &file_id, index)?
+                .ok_or_else(|| CoreError::Internal("file chunk to send vanished".into()))?;
+            Content::FileChunk { file_id, index, data }
+        }
     };
     let intro = if session.confirmed() && !dev.send_intro {
         None
@@ -267,6 +305,12 @@ pub(crate) fn seal(s: &mut Store, inner: &Inner, item: &OutboxItem, now: u64) ->
     let envelope = sealtor_crypto::seal_envelope(&recipient_pub, &inner_bytes)?;
     s.set_outbox_sealed(&m.message_id, &dev_id, &envelope)?;
     Ok(envelope)
+}
+
+fn file_id_of(body: &[u8]) -> Result<[u8; 16]> {
+    body.get(..16)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| CoreError::Internal("bad file reference".into()))
 }
 
 /// Removes the sealed-sender envelope. `None`: not for us, or garbage.
@@ -515,8 +559,22 @@ fn accept(
     };
     match &payload.content {
         Content::Text(_) if is_self => refuse!("plain text from an own device"),
-        Content::SentText { .. } | Content::Contact(_) | Content::ContactRemoved(_) if !is_self => {
+        Content::File(_) if is_self => refuse!("file from an own device"),
+        Content::SentText { .. } | Content::SentFile { .. } | Content::Contact(_) | Content::ContactRemoved(_)
+            if !is_self =>
+        {
             refuse!("sync message from another account")
+        }
+        Content::File(f) | Content::SentFile { file: f, .. } if !files::valid_offer(f) => {
+            refuse!("invalid file description")
+        }
+        Content::File(f) | Content::SentFile { file: f, .. }
+            if s.file(&account, &f.file_id)?.is_some_and(|x| x.meta.is_some()) =>
+        {
+            refuse!("file id already used")
+        }
+        Content::FileChunk { file_id, index, data } if !files::valid_chunk(s, &account, file_id, *index, data)? => {
+            refuse!("invalid file chunk")
         }
         Content::Contact(c) if c.account == me.account_id => refuse!("sync of our own account"),
         Content::DeviceList(l) if l.account_pub != account_pub || l.verify().is_err() => {
@@ -571,6 +629,10 @@ fn accept(
                 rotate = true;
             }
         }
+        Content::File(f) | Content::SentFile { file: f, .. } => {
+            s.set_file_meta(&account, &f.file_id, &files::meta_of(f), now)?;
+        }
+        Content::FileChunk { file_id, index, data } => s.put_file_chunk(&account, file_id, *index, data, now)?,
         Content::Text(_) | Content::SentText { .. } | Content::Link(_) => {}
     }
     s.save_olm_session(&sender, &d.session.session_id(), &d.session.to_pickle()?, now)?;
@@ -602,9 +664,35 @@ fn accept(
             });
             (*peer, true, MessageKind::Text, text.as_bytes().to_vec())
         }
+        Content::File(f) => {
+            events.push(Event::FileReceived {
+                from: from.clone(),
+                message_id: payload.message_id,
+                name: f.name.clone(),
+                size: f.size,
+                sent_at_ms: payload.sent_at_ms,
+            });
+            (account, false, MessageKind::File, f.file_id.to_vec())
+        }
+        Content::SentFile { peer, file } => {
+            let to = s
+                .contact_by_account(peer)?
+                .map(|c| c.name)
+                .unwrap_or_else(|| crate::short_hex(peer));
+            events.push(Event::FileSentFromOtherDevice {
+                to,
+                message_id: payload.message_id,
+                name: file.name.clone(),
+                size: file.size,
+                sent_at_ms: payload.sent_at_ms,
+            });
+            (*peer, true, MessageKind::File, file.file_id.to_vec())
+        }
+        // Kept only to recognize redeliveries; the data is in the file.
+        Content::FileChunk { .. } => (account, false, MessageKind::FileChunk, Vec::new()),
         c => (account, false, MessageKind::Control, postcard::to_stdvec(c)?),
     };
-    let new_text = kind == MessageKind::Text;
+    let new_text = matches!(kind, MessageKind::Text | MessageKind::File);
     s.insert_incoming(
         &StoredMessage {
             message_id: payload.message_id,
@@ -623,6 +711,21 @@ fn accept(
         },
         now,
     )?;
+    // The last piece of a file (description or chunk) completes it.
+    let file = match &payload.content {
+        Content::File(f) | Content::SentFile { file: f, .. } => Some(f.file_id),
+        Content::FileChunk { file_id, .. } => Some(*file_id),
+        _ => None,
+    };
+    if let Some(file_id) = file
+        && let Some(status) = files::try_complete(s, &account, &file_id)?
+        && let Some(m) = s.file_message(&account, &file_id)?
+    {
+        events.push(Event::FileComplete {
+            message_id: m.message_id,
+            ok: status == FileStatus::Complete,
+        });
+    }
     // A device we just met learns our routes, and its session gets confirmed.
     if known.is_none() {
         queue_routes(s, inner, &account, &[sender], now)?;

@@ -4290,6 +4290,7 @@ dependencies = [
  "sealtor-core",
  "sealtor-platform",
  "sealtor-transport",
+ "tempfile",
  "zeroize",
 ]
 
@@ -4326,6 +4327,7 @@ dependencies = [
  "sealtor-storage",
  "sealtor-transport",
  "serde",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4447,6 +4449,7 @@ dependencies = [
  "sealtor-core",
  "sealtor-platform",
  "sealtor-transport",
+ "tempfile",
  "tokio",
  "tracing-subscriber",
  "unicode-width 0.2.0",

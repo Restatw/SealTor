@@ -22,6 +22,7 @@
 - **End-to-end encryption** — Olm double ratchet (vodozemac) between every pair of devices, safety numbers to detect a man in the middle.
 - **Metadata protection** — sealed-sender envelopes padded to fixed sizes: relays see neither sender, nor message id, nor length.
 - **Invite-only contacts** — one-time invites (7 days, one account); strangers, removed contacts and impersonators are refused.
+- **Files** — send files up to 16 MiB, end-to-end encrypted, directly or through relays; checked against their SHA-256 and kept encrypted until you save them.
 - **Multi-device** — link devices with a short-lived code; the account key signs a versioned device list; messages and contacts sync across devices; lost devices can be revoked.
 - **Recovery** — a 24-word recovery phrase restores the account on any device.
 - **Encrypted storage** — SQLCipher with Argon2id, or a random key in the OS key store (Keychain, Credential Manager, Secret Service).
@@ -62,6 +63,7 @@ sealtor-tui --relay <relay.onion:7100>   # first run asks for a device name and 
 2. Alice: `/add <invite> bob`.
 3. Both: `/verify bob` (or `alice`) and compare the safety numbers in person or by call; if equal, `/verify bob ok`.
 4. `/chat bob`, then just type. Press `/` for the command menu.
+5. Files: `/file <path>` (or drop a file onto the window) sends one to the open chat; `/files` lists the conversation's files and `/save <n> [dest]` saves one (to `~/Downloads` by default, never overwriting).
 
 Delivery marks: `◌ sending`, `✓ delivered`, `✉ in relay` (recipient offline), `✗ refused`.
 The TUI's own text is in Traditional Chinese for now. The TUI and the CLI share the same data directory. Logs go to `sealtor-tui.log` in the data directory.
@@ -78,6 +80,7 @@ sealtor run --relay <relay.onion:7100>
 | `/id` | your ids and a new one-time invite |
 | `/add <invite> <name>` | add a contact |
 | `/msg <name> <text>` | send a message (up to 16 KiB) |
+| `/file <name> <path>`, `/files <name>`, `/save <name> <n> [dest]` | send, list and save files (up to 16 MiB) |
 | `/history <name> [n]` | last n messages |
 | `/contacts`, `/verify <name> [ok\|reset]`, `/remove <name>` | manage contacts |
 | `/devices`, `/link [code]`, `/revoke <device>` | manage devices |
