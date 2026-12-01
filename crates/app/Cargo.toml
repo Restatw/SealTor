@@ -16,6 +16,7 @@ os-keystore = ["sealtor-platform/os-keystore"]
 
 [dependencies]
 sealtor-core.workspace = true
+sealtor-api.workspace = true
 sealtor-transport.workspace = true
 sealtor-platform.workspace = true
 anyhow.workspace = true

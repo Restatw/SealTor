@@ -5,6 +5,7 @@ use crate::commands::{self, Arg, COMMANDS, Out, dim};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
+use sealtor_api::AppEvent;
 use sealtor_app::clean;
 use sealtor_core::Event;
 use std::collections::{BTreeMap, HashMap};
@@ -195,6 +196,34 @@ impl App {
             }
             Out::Copy(text) => self.clipboard = Some(text),
         }
+    }
+
+    /// Turns an event into transcript entries / status changes. Returns
+    /// whether the contact list may have changed.
+    pub fn app_event(&mut self, ev: AppEvent) -> bool {
+        match ev {
+            AppEvent::Core(e) => return self.event(e),
+            AppEvent::TorProgress { pct, what } => self.net.tor = Tor::Starting(pct, what),
+            AppEvent::TorReady => {
+                self.net.tor = Tor::Ready;
+                self.note("Tor 已就緒，正在發布 onion 服務（約 30–60 秒後別人才連得到）");
+            }
+            AppEvent::MailboxCreated { relay } => self.note(format!("已在 relay {} 建立信箱", clean(&relay))),
+            AppEvent::Started => {
+                self.net.started = true;
+                self.note(format!(
+                    "網路已啟動（{}模式）",
+                    if self.mobile { "行動" } else { "完整" }
+                ));
+            }
+            AppEvent::NetFailed(e) => {
+                if matches!(self.net.tor, Tor::Starting(..)) {
+                    self.net.tor = Tor::Failed(e.clone());
+                }
+                self.error(format!("網路啟動失敗：{e}"));
+            }
+        }
+        false
     }
 
     /// Turns a core event into transcript entries / status changes.

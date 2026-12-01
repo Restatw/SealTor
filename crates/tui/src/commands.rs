@@ -1,5 +1,5 @@
 //! Slash commands: the table behind the completion popup, and the work each
-//! command does against the core. Commands that touch the network or the
+//! command does against the api. Commands that touch the network or the
 //! database run as background tasks and report back as [`Out`] values, so the
 //! screen never freezes.
 
@@ -8,8 +8,8 @@ use crate::ui::pad;
 use anyhow::{Context, Result, bail};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use sealtor_api::{Api, FileData, FileInfo, FileStatus, MessageInfo, MessageKind, MessageState};
 use sealtor_app::{clean, human_size};
-use sealtor_core::{Core, FileInfo, FileStatus, MessageKind, MessageState, StoredMessage};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -228,7 +228,7 @@ pub fn code(s: impl Into<String>) -> Line<'static> {
     Line::styled(s.into(), Style::new().fg(Color::Yellow))
 }
 
-pub fn status_of(m: &StoredMessage) -> Option<Status> {
+pub fn status_of(m: &MessageInfo) -> Option<Status> {
     m.outgoing.then_some(match m.state {
         MessageState::Pending => Status::Pending,
         MessageState::Delivered | MessageState::Received => Status::Delivered,
@@ -251,14 +251,14 @@ fn file_state(f: &FileInfo) -> String {
     }
 }
 
-pub fn history_entries(name: &str, msgs: Vec<StoredMessage>, files: &[FileInfo]) -> Vec<Entry> {
+pub fn history_entries(name: &str, msgs: Vec<MessageInfo>, files: &[FileInfo]) -> Vec<Entry> {
     let files: HashMap<Uuid, &FileInfo> = files.iter().map(|f| (f.message_id, f)).collect();
     msgs.into_iter()
         .map(|m| {
             let body = match (m.kind, files.get(&m.message_id)) {
                 (MessageKind::File, Some(f)) => file_label(&f.name, f.size),
                 (MessageKind::File, None) => "📎（檔案）".into(),
-                _ => clean(&String::from_utf8_lossy(&m.body)),
+                _ => clean(&m.body),
             };
             Entry::Msg {
                 time: m.sent_at_ms,
@@ -272,8 +272,8 @@ pub fn history_entries(name: &str, msgs: Vec<StoredMessage>, files: &[FileInfo])
         .collect()
 }
 
-pub async fn contact_names(core: &Core) -> Result<Vec<String>> {
-    Ok(core.contacts().await?.into_iter().map(|c| c.name).collect())
+pub async fn contact_names(api: &dyn Api) -> Result<Vec<String>> {
+    Ok(api.contacts().await?.into_iter().map(|c| c.name).collect())
 }
 
 /// Removes all whitespace: long codes copied from a wrapped terminal line
@@ -282,16 +282,16 @@ fn squash(s: &str) -> String {
     s.split_whitespace().collect()
 }
 
-/// Runs one command that needs the core. `line` is the full input.
-pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<Vec<Out>> {
+/// Runs one command that needs the api. `line` is the full input.
+pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Result<Vec<Out>> {
     let (cmd, rest) = line.split_once(' ').map(|(c, r)| (c, r.trim())).unwrap_or((&line, ""));
     let mut out = Vec::new();
     let mut lines = Vec::new();
     match cmd {
         "/chat" => {
             let name = rest.split_whitespace().next().context("用法：/chat <名字>")?;
-            let msgs = core.history(name, 20).await?;
-            let files = core.files(name).await?;
+            let msgs = api.history(name, 20).await?;
+            let files = api.files(name).await?;
             out.push(Out::Chat(name.to_owned()));
             if msgs.is_empty() {
                 lines.push(dim(format!("（和 {name} 還沒有訊息，直接輸入文字開始聊天）")));
@@ -310,15 +310,15 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
                 (Some(name), None) => (name.to_owned(), parts.next().map(str::parse).transpose()?.unwrap_or(20)),
                 (None, _) => (chat.clone().context("用法：/history <名字> [n]")?, 20),
             };
-            let msgs = core.history(&name, n).await?;
-            let files = core.files(&name).await?;
+            let msgs = api.history(&name, n).await?;
+            let files = api.files(&name).await?;
             lines.push(dim(format!("── 與 {name} 的最近 {} 則訊息 ──", msgs.len())));
             out.push(Out::Lines(std::mem::take(&mut lines)));
             out.push(Out::Entries(history_entries(&name, msgs, &files)));
         }
         "/msg" => {
             let (name, text) = rest.split_once(' ').context("用法：/msg <名字> <文字>")?;
-            out.push(send(&core, name, text.trim()).await?);
+            out.push(send(api.as_ref(), name, text.trim()).await?);
         }
         "/file" => {
             let to = chat.context("先用 /chat <名字> 選擇對話對象，再 /file <路徑>")?;
@@ -344,7 +344,7 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let f = core.send_file(&to, &name, data).await?;
+            let f = api.send_file(&to, &name, data).await?;
             out.push(Out::Entries(vec![Entry::Msg {
                 time: now_ms(),
                 who: Who::Me,
@@ -361,7 +361,7 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
                 .map(str::to_owned)
                 .or(chat)
                 .context("用法：/files <名字>")?;
-            let files = core.files(&name).await?;
+            let files = api.files(&name).await?;
             if files.is_empty() {
                 lines.push(dim(format!("（和 {name} 之間還沒有檔案）")));
             }
@@ -393,11 +393,11 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
                 .ok()
                 .filter(|n| *n > 0)
                 .context("用法：/save <編號> [目的地]（編號見 /files）")?;
-            let files = core.files(&peer).await?;
+            let files = api.files(&peer).await?;
             let f = files
                 .get(n - 1)
                 .with_context(|| format!("沒有第 {n} 個檔案（/files 查看）"))?;
-            let (name, data) = core.file_data(f.message_id).await?;
+            let FileData { name, data } = api.file_data(f.message_id).await?;
             let dest = dest.filter(|d| !d.is_empty()).map(sealtor_app::user_path);
             let path = tokio::task::spawn_blocking(move || sealtor_app::save_file(dest.as_deref(), &name, &data))
                 .await?
@@ -405,7 +405,7 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
             lines.push(ok(format!("已儲存到 {}", path.display())));
         }
         "/contacts" => {
-            let cs = core.contacts().await?;
+            let cs = api.contacts().await?;
             if cs.is_empty() {
                 lines.push(dim("（還沒有聯絡人：用 /invite 產生邀請碼，或 /add 對方的邀請碼）"));
             }
@@ -429,14 +429,14 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
                 .next()
                 .or(chat.as_deref())
                 .context("用法：/info <名字>")?;
-            let c = core
+            let c = api
                 .contacts()
                 .await?
                 .into_iter()
                 .find(|c| c.name == name)
                 .with_context(|| format!("沒有名為 {name} 的聯絡人"))?;
             lines.push(title(clean(&c.name)));
-            lines.push(kv("帳號", hex(&c.account_id), 8));
+            lines.push(kv("帳號", c.account_id.clone(), 8));
             lines.push(kv(
                 "驗證",
                 if c.verified {
@@ -446,13 +446,12 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
                 },
                 8,
             ));
-            if let Ok(sn) = core.safety_number(name).await {
+            if let Ok(sn) = api.safety_number(name).await {
                 lines.push(kv("安全碼", sn, 8));
             }
             lines.push(kv("裝置清單", format!("第 {} 版", c.device_list_version), 8));
             for d in &c.devices {
-                let id = hex(&d.device_id);
-                lines.push(kv("裝置", id[..8].to_owned(), 8));
+                lines.push(kv("裝置", d.device_id.chars().take(8).collect::<String>(), 8));
                 lines.push(kv(
                     "  直連",
                     d.address
@@ -461,32 +460,32 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
                         .unwrap_or_else(|| "無（離線或行動模式）".into()),
                     8,
                 ));
-                if d.mailboxes.is_empty() {
+                if d.relays.is_empty() {
                     lines.push(kv("  信箱", "無", 8));
                 }
-                for mb in &d.mailboxes {
-                    lines.push(kv("  信箱", format!("relay {}", clean(&mb.relay_address)), 8));
+                for relay in &d.relays {
+                    lines.push(kv("  信箱", format!("relay {}", clean(relay)), 8));
                 }
             }
         }
         "/invite" | "/id" => {
-            let invite = core.invite().await?;
+            let invite = api.invite().await?;
             lines.push(title("一次性邀請碼（7 天內有效，只交給一個人）"));
             lines.push(code(invite.clone()));
             lines.push(dim("對方輸入：/add <這串邀請碼> <幫你取的名字>"));
             lines.push(dim(COPIED));
             out.push(Out::Copy(invite));
-            if !core.is_primary() {
+            if !api.info().await?.primary {
                 lines.push(dim("（在連結裝置產生的邀請碼對整個帳號有效）"));
             }
         }
         "/add" => {
             // The name is the last word; everything before it is the invite.
             let (invite, name) = rest.rsplit_once(' ').context("用法：/add <邀請碼> <名字>")?;
-            let stored = core.add_contact(&squash(invite), name.trim()).await?;
+            let stored = api.add_contact(&squash(invite), name.trim()).await?;
             lines.push(ok(format!("已加入 {stored}，對方上線後就會收到請求")));
             lines.push(dim(format!("記得當面比對安全碼：/verify {stored}")));
-            out.push(Out::Contacts(contact_names(&core).await?));
+            out.push(Out::Contacts(contact_names(api.as_ref()).await?));
         }
         "/verify" => {
             let mut parts = rest.split_whitespace();
@@ -497,15 +496,15 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
             match parts.next() {
                 None => {
                     lines.push(title(format!("與 {name} 的安全碼")));
-                    lines.push(code(core.safety_number(name).await?));
+                    lines.push(code(api.safety_number(name).await?));
                     lines.push(dim(format!("當面或電話比對，雙方完全一致才確認：/verify {name} ok")));
                 }
                 Some("ok") => {
-                    core.set_verified(name, true).await?;
+                    api.set_verified(name, true).await?;
                     lines.push(ok(format!("{name} 已標記為已驗證")));
                 }
                 Some("reset") => {
-                    core.set_verified(name, false).await?;
+                    api.set_verified(name, false).await?;
                     lines.push(ok(format!("{name} 已改回未驗證")));
                 }
                 Some(_) => bail!("用法：/verify <名字> [ok|reset]"),
@@ -513,28 +512,29 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
         }
         "/remove" => {
             let name = rest.split_whitespace().next().context("用法：/remove <名字>")?;
-            core.remove_contact(name).await?;
+            api.remove_contact(name).await?;
             lines.push(ok(format!("已刪除 {name} 與對話紀錄")));
             lines.push(dim("你的位址與信箱已更換，其他聯絡人會收到加密的新位址"));
-            out.push(Out::Contacts(contact_names(&core).await?));
+            out.push(Out::Contacts(contact_names(api.as_ref()).await?));
         }
         "/me" => {
-            lines.push(kv("裝置名稱", clean(&core.device_name()), 8));
-            lines.push(kv("裝置 id", core.device_id_hex(), 8));
-            lines.push(kv("帳號 id", core.account_id_hex(), 8));
+            let info = api.info().await?;
+            lines.push(kv("裝置名稱", clean(&info.device_name), 8));
+            lines.push(kv("裝置 id", info.device_id, 8));
+            lines.push(kv("帳號 id", info.account_id, 8));
             lines.push(kv(
                 "角色",
-                if core.is_primary() {
+                if info.primary {
                     "主裝置（持有帳號金鑰）"
                 } else {
                     "已連結裝置"
                 },
                 8,
             ));
-            lines.push(kv("模式", format!("{:?}", core.mode()), 8));
+            lines.push(kv("模式", format!("{:?}", info.mode), 8));
         }
         "/devices" => {
-            for d in core.devices().await? {
+            for d in api.devices().await? {
                 let mut spans = vec![
                     Span::styled(format!("{}  ", &d.device_id[..8]), Style::new().fg(Color::DarkGray)),
                     Span::styled(clean(&d.name), Style::new().add_modifier(Modifier::BOLD)),
@@ -547,14 +547,14 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
                 }
                 lines.push(Line::from(spans));
             }
-            lines.push(dim(if core.is_primary() {
+            lines.push(dim(if api.info().await?.primary {
                 "本機是主裝置：可用 /link <碼> 加入、/revoke 移除裝置"
             } else {
                 "本機是已連結裝置：由主裝置管理裝置"
             }));
         }
         "/link" if rest.is_empty() => {
-            let code_s = core.link_code().await?;
+            let code_s = api.link_code().await?;
             lines.push(title("連結碼（10 分鐘內有效）"));
             lines.push(code(code_s.clone()));
             lines.push(dim("在主裝置輸入：/link <這串連結碼>；完成後這裡會顯示「已加入帳號」"));
@@ -562,16 +562,16 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
             out.push(Out::Copy(code_s));
         }
         "/link" => {
-            let name = core.link_device(&squash(rest)).await?;
+            let name = api.link_device(&squash(rest)).await?;
             lines.push(ok(format!("正在連結「{}」，對方連上後會收到你的聯絡人", clean(&name))));
         }
         "/revoke" => {
             let which = rest.split_whitespace().next().context("用法：/revoke <裝置名或 id>")?;
-            let name = core.revoke_device(which).await?;
+            let name = api.revoke_device(which).await?;
             lines.push(ok(format!("已移除裝置 {}，聯絡人會收到新的簽章裝置清單", clean(&name))));
         }
         "/recovery" => {
-            let phrase = core.recovery_phrase().await?;
+            let phrase = api.recovery_phrase().await?;
             lines.push(title("救援詞：抄在紙上離線保存，不要輸入到任何其他地方"));
             let words: Vec<&str> = phrase.split(' ').collect();
             for (row, chunk) in words.chunks(6).enumerate() {
@@ -585,14 +585,14 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
             lines.push(dim("擁有這些字的人就能控制你的帳號。看完建議 /clear"));
         }
         "/recover" => {
-            core.promote_to_primary(rest).await?;
+            api.promote_to_primary(rest).await?;
             lines.push(ok("本機已成為主裝置；用 /revoke <名字> 移除遺失的裝置"));
         }
         "/relay" => {
             let mut parts = rest.split_whitespace();
             match (parts.next(), parts.next()) {
                 (None, _) => {
-                    let relays = core.relays();
+                    let relays = api.relays().await?;
                     if relays.is_empty() {
                         lines.push(dim("（沒有 relay：別人只能在你在線時直連）"));
                     }
@@ -600,12 +600,12 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
                         lines.push(Line::raw(r));
                     }
                 }
-                (Some("add"), Some(addr)) => lines.push(if core.add_relay(addr).await? {
+                (Some("add"), Some(addr)) => lines.push(if api.add_relay(addr).await? {
                     ok(format!("已在 {addr} 建立信箱，聯絡人會收到加密通知"))
                 } else {
                     dim(format!("已經在使用 {addr}"))
                 }),
-                (Some("rm"), Some(addr)) => lines.push(if core.remove_relay(addr).await? {
+                (Some("rm"), Some(addr)) => lines.push(if api.remove_relay(addr).await? {
                     ok(format!("已移除 {addr}"))
                 } else {
                     dim(format!("沒有使用 {addr}"))
@@ -614,11 +614,11 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
             }
         }
         "/rotate" => {
-            core.rotate_routes().await?;
+            api.rotate_routes().await?;
             lines.push(ok("已換上新的位址與信箱，正在加密通知聯絡人"));
         }
         "/fetch" => {
-            let n = core.fetch_once(std::time::Duration::from_secs(60)).await?;
+            let n = api.fetch_once(std::time::Duration::from_secs(60)).await?;
             lines.push(ok(format!("從 relay 收到 {n} 則新訊息")));
         }
         _ => bail!("未知指令 {cmd}，輸入 /help 查看所有指令"),
@@ -630,11 +630,11 @@ pub async fn run(core: Arc<Core>, chat: Option<String>, line: String) -> Result<
 }
 
 /// Sends `text` to `name` and returns the entry to show (status: pending).
-pub async fn send(core: &Core, name: &str, text: &str) -> Result<Out> {
+pub async fn send(api: &dyn Api, name: &str, text: &str) -> Result<Out> {
     if text.is_empty() {
         bail!("訊息是空的");
     }
-    let id: Uuid = core.send(name, text).await?;
+    let id: Uuid = api.send(name, text).await?;
     Ok(Out::Entries(vec![Entry::Msg {
         time: now_ms(),
         who: Who::Me,
@@ -650,10 +650,6 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// The `/help` text.

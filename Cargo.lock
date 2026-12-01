@@ -4281,12 +4281,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "sealtor-api"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "hex",
+ "sealtor-core",
+ "sealtor-transport",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "sealtor-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "rand_core 0.6.4",
  "rpassword",
+ "sealtor-api",
  "sealtor-core",
  "sealtor-platform",
  "sealtor-transport",
@@ -4410,6 +4429,7 @@ name = "sealtor-storage"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
@@ -4445,6 +4465,7 @@ dependencies = [
  "base64",
  "clap",
  "ratatui",
+ "sealtor-api",
  "sealtor-app",
  "sealtor-core",
  "sealtor-platform",

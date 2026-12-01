@@ -147,7 +147,8 @@ pub struct Contact {
     pub device_list_version: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MessageKind {
     /// User-visible text.
     Text = 0,
@@ -175,7 +176,8 @@ impl MessageKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MessageState {
     Pending = 0,
     /// Acked directly by at least one recipient device.
@@ -235,7 +237,8 @@ pub struct OutboxItem {
 }
 
 /// Whether all of a file's chunks are here and match its hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FileStatus {
     Incomplete = 0,
     Complete = 1,

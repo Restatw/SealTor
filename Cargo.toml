@@ -7,6 +7,7 @@ members = [
     "crates/storage",
     "crates/platform",
     "crates/core",
+    "crates/api",
     "crates/app",
     "crates/cli",
     "crates/tui",
@@ -31,6 +32,7 @@ sealtor-platform = { path = "crates/platform" }
 sealtor-core = { path = "crates/core" }
 sealtor-relay = { path = "crates/relay" }
 sealtor-app = { path = "crates/app" }
+sealtor-api = { path = "crates/api" }
 
 # external
 anyhow = "1"

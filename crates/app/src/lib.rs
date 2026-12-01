@@ -3,8 +3,9 @@
 //! Tor, and small display helpers. No user interface lives here.
 
 use anyhow::{Context, Result, bail};
+use sealtor_api::{AppEvent, Local};
 use sealtor_core::DbSecret;
-use sealtor_transport::Transport;
+use sealtor_transport::{LazyTransport, TcpTransport, Transport};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -50,6 +51,53 @@ pub async fn bootstrap_tor(
     _progress: impl Fn(u8, String) + Send + 'static,
 ) -> Result<Arc<dyn Transport>> {
     bail!("this build has no Tor support; rebuild with `--features tor` or use --transport tcp")
+}
+
+/// How to bring the network up.
+pub struct NetConfig {
+    pub data_dir: PathBuf,
+    /// Tor onion services; otherwise plain TCP (development only).
+    pub tor: bool,
+    /// TCP: bind address of the inbound listener.
+    pub listen: String,
+    /// TCP: address advertised to peers.
+    pub advertise: Option<String>,
+    /// Relay to keep a mailbox on (added if missing).
+    pub relay: Option<String>,
+    /// Extra Arti config (TOML).
+    pub arti_config: Option<PathBuf>,
+}
+
+/// Tor (or TCP), then the relay, then [`sealtor_core::Core::start`];
+/// progress and the outcome go out as [`AppEvent`]s on `local`. `lazy` must
+/// be the transport the core was opened with.
+pub async fn start_network(local: &Arc<Local>, lazy: &LazyTransport, cfg: NetConfig) -> Result<()> {
+    let res: Result<()> = async {
+        if cfg.tor {
+            let l = local.clone();
+            let t = bootstrap_tor(&cfg.data_dir, cfg.arti_config, move |pct, what| {
+                l.emit(AppEvent::TorProgress { pct, what })
+            })
+            .await?;
+            lazy.set(t);
+            local.emit(AppEvent::TorReady);
+        } else {
+            lazy.set(Arc::new(TcpTransport::new(cfg.listen, cfg.advertise)));
+        }
+        if let Some(r) = cfg.relay
+            && local.core().add_relay(&r).await?
+        {
+            local.emit(AppEvent::MailboxCreated { relay: r });
+        }
+        local.core().start().await?;
+        local.emit(AppEvent::Started);
+        Ok(())
+    }
+    .await;
+    if let Err(e) = &res {
+        local.emit(AppEvent::NetFailed(format!("{e:#}")));
+    }
+    res
 }
 
 /// `given`, or asks on the terminal (twice if `confirm`).

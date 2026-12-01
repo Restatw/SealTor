@@ -168,3 +168,24 @@ async fn wrong_passphrase_fails() {
     });
     assert!(r.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_process_per_data_dir() {
+    let d = tempfile::tempdir().unwrap();
+    let (core, _rx) = common::make(d.path(), "x", Mode::Mobile);
+    let second = Core::open(CoreConfig {
+        data_dir: d.path().to_path_buf(),
+        secret: DbSecret::passphrase("pw"),
+        transport: Arc::new(TcpTransport::new("127.0.0.1:0", None)),
+        mode: Mode::Mobile,
+    });
+    assert!(matches!(second, Err(sealtor_core::CoreError::Busy)));
+    drop(core);
+    let reopened = Core::open(CoreConfig {
+        data_dir: d.path().to_path_buf(),
+        secret: DbSecret::passphrase("pw"),
+        transport: Arc::new(TcpTransport::new("127.0.0.1:0", None)),
+        mode: Mode::Mobile,
+    });
+    assert!(reopened.is_ok(), "the lock is released when the core is dropped");
+}

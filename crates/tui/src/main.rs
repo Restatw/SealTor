@@ -15,8 +15,9 @@ use clap::{Parser, ValueEnum};
 use commands::Out;
 use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, KeyEventKind};
 use ratatui::crossterm::execute;
-use sealtor_core::{Core, CoreConfig, Event, Mode};
-use sealtor_transport::{LazyTransport, TcpTransport};
+use sealtor_api::{Api, AppEvent, Local};
+use sealtor_core::{Core, CoreConfig, Mode};
+use sealtor_transport::LazyTransport;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -67,14 +68,9 @@ enum TransportKind {
 /// Everything the UI task reacts to.
 enum Msg {
     Term(TermEvent),
-    Core(Event),
+    App(AppEvent),
     /// A background command finished.
     Done(Result<Vec<Out>>),
-    TorProgress(u8, String),
-    TorReady,
-    Started,
-    NetFailed(String),
-    Info(String),
     Contacts(Vec<String>),
 }
 
@@ -145,16 +141,48 @@ fn create(args: &Args, data_dir: &std::path::Path) -> Result<()> {
 async fn run(args: Args, data_dir: PathBuf, secret: sealtor_core::DbSecret) -> Result<()> {
     let mode = if args.mobile { Mode::Mobile } else { Mode::Full };
     let lazy = Arc::new(LazyTransport::default());
-    let (core, mut events) = Core::open(CoreConfig {
+    let (core, events) = Core::open(CoreConfig {
         data_dir: data_dir.clone(),
         secret,
         transport: lazy.clone(),
         mode,
     })
     .context("cannot open database (wrong passphrase?)")?;
-    let core = Arc::new(core);
-    let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
+    let local = Local::new(Arc::new(core), events);
+    let events = local.events();
+    let api: Arc<dyn Api> = local.clone();
 
+    let info = api.info().await?;
+    let mut app = App::new(info.device_name, info.primary, args.mobile);
+    app.lines(ui::welcome(&app.device));
+    let tor = args.transport == TransportKind::Tor;
+    if tor {
+        app.net.tor = Tor::Starting(0, "啟動中".into());
+    } else {
+        app.warn("TCP 開發模式：不匿名，只能用在本機測試");
+    }
+    // Network: Tor (or TCP), then the relay, then start. Progress arrives as events.
+    {
+        let (local, lazy) = (local.clone(), lazy.clone());
+        let cfg = sealtor_app::NetConfig {
+            data_dir,
+            tor,
+            listen: args.listen,
+            advertise: args.advertise,
+            relay: args.relay,
+            arti_config: args.arti_config,
+        };
+        tokio::spawn(async move { sealtor_app::start_network(&local, &lazy, cfg).await });
+    }
+
+    let result = ui(&mut app, api, events).await;
+    local.core().pause().await?;
+    result
+}
+
+/// Runs the screen until the user quits.
+async fn ui(app: &mut App, api: Arc<dyn Api>, mut events: mpsc::UnboundedReceiver<AppEvent>) -> Result<()> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     // Terminal input on its own thread (crossterm's reader blocks).
     {
         let tx = tx.clone();
@@ -166,78 +194,33 @@ async fn run(args: Args, data_dir: PathBuf, secret: sealtor_core::DbSecret) -> R
             }
         });
     }
-    // Core events.
     {
         let tx = tx.clone();
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
-                if tx.send(Msg::Core(ev)).is_err() {
+                if tx.send(Msg::App(ev)).is_err() {
                     break;
                 }
             }
         });
     }
-    // Network: Tor (or TCP), then the relay, then start.
-    let mut app = App::new(core.device_name(), core.is_primary(), args.mobile);
-    app.lines(ui::welcome(&app.device));
-    match args.transport {
-        TransportKind::Tcp => {
-            lazy.set(Arc::new(TcpTransport::new(args.listen.clone(), args.advertise.clone())));
-            app.warn("TCP 開發模式：不匿名，只能用在本機測試");
-        }
-        TransportKind::Tor => app.net.tor = Tor::Starting(0, "啟動中".into()),
-    }
-    {
-        let (tx, core, lazy) = (tx.clone(), core.clone(), lazy.clone());
-        let (tor, relay, arti_config) = (
-            args.transport == TransportKind::Tor,
-            args.relay.clone(),
-            args.arti_config,
-        );
-        tokio::spawn(async move {
-            let res: Result<()> = async {
-                if tor {
-                    let p = tx.clone();
-                    let t = sealtor_app::bootstrap_tor(&data_dir, arti_config, move |pct, what| {
-                        let _ = p.send(Msg::TorProgress(pct, what));
-                    })
-                    .await?;
-                    lazy.set(t);
-                    let _ = tx.send(Msg::TorReady);
-                }
-                if let Some(r) = relay
-                    && core.add_relay(&r).await?
-                {
-                    let _ = tx.send(Msg::Info(format!("已在 relay {r} 建立信箱")));
-                }
-                core.start().await?;
-                let _ = tx.send(Msg::Started);
-                Ok(())
-            }
-            .await;
-            if let Err(e) = res {
-                let _ = tx.send(Msg::NetFailed(format!("{e:#}")));
-            }
-        });
-    }
-    match commands::contact_names(&core).await {
+    match commands::contact_names(api.as_ref()).await {
         Ok(c) => app.contacts = c,
         Err(e) => app.error(format!("{e:#}")),
     }
 
     let mut term = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
-    let result = ui_loop(&mut term, &mut app, &core, &tx, &mut rx).await;
+    let result = ui_loop(&mut term, app, &api, &tx, &mut rx).await;
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
-    core.pause().await?;
     result
 }
 
 async fn ui_loop(
     term: &mut ratatui::DefaultTerminal,
     app: &mut App,
-    core: &Arc<Core>,
+    api: &Arc<dyn Api>,
     tx: &mpsc::UnboundedSender<Msg>,
     rx: &mut mpsc::UnboundedReceiver<Msg>,
 ) -> Result<()> {
@@ -262,14 +245,14 @@ async fn ui_loop(
             Msg::Term(TermEvent::Key(k)) if k.kind != KeyEventKind::Release => match app.key(k, page) {
                 Action::None => {}
                 Action::Quit => return Ok(()),
-                Action::Run(line) => spawn(app, core, tx, line, None),
-                Action::Send { to, text } => spawn(app, core, tx, text, Some(to)),
+                Action::Run(line) => spawn(app, api, tx, line, None),
+                Action::Send { to, text } => spawn(app, api, tx, text, Some(to)),
             },
             Msg::Term(TermEvent::Paste(s)) => app.paste(&s),
             Msg::Term(_) => {}
-            Msg::Core(ev) => {
-                if app.event(ev) {
-                    refresh_contacts(core, tx);
+            Msg::App(ev) => {
+                if app.app_event(ev) {
+                    refresh_contacts(api, tx);
                 }
             }
             Msg::Done(res) => {
@@ -279,38 +262,19 @@ async fn ui_loop(
                     Err(e) => app.error(format!("{e:#}")),
                 }
             }
-            Msg::TorProgress(p, what) => app.net.tor = Tor::Starting(p, what),
-            Msg::TorReady => {
-                app.net.tor = Tor::Ready;
-                app.note("Tor 已就緒，正在發布 onion 服務（約 30–60 秒後別人才連得到）");
-            }
-            Msg::Started => {
-                app.net.started = true;
-                app.note(format!(
-                    "網路已啟動（{}模式）",
-                    if app.mobile { "行動" } else { "完整" }
-                ));
-            }
-            Msg::NetFailed(e) => {
-                if matches!(app.net.tor, Tor::Starting(..)) {
-                    app.net.tor = Tor::Failed(e.clone());
-                }
-                app.error(format!("網路啟動失敗：{e}"));
-            }
-            Msg::Info(s) => app.note(s),
             Msg::Contacts(c) => app.apply(Out::Contacts(c)),
         }
     }
 }
 
 /// Runs a command (or, with `to`, sends a message) in the background.
-fn spawn(app: &mut App, core: &Arc<Core>, tx: &mpsc::UnboundedSender<Msg>, line: String, to: Option<String>) {
+fn spawn(app: &mut App, api: &Arc<dyn Api>, tx: &mpsc::UnboundedSender<Msg>, line: String, to: Option<String>) {
     app.busy += 1;
-    let (core, tx, chat) = (core.clone(), tx.clone(), app.chat.clone());
+    let (api, tx, chat) = (api.clone(), tx.clone(), app.chat.clone());
     tokio::spawn(async move {
         let res = match to {
-            Some(to) => commands::send(&core, &to, &line).await.map(|o| vec![o]),
-            None => commands::run(core, chat, line).await,
+            Some(to) => commands::send(api.as_ref(), &to, &line).await.map(|o| vec![o]),
+            None => commands::run(api, chat, line).await,
         };
         let _ = tx.send(Msg::Done(res));
     });
@@ -326,10 +290,10 @@ fn copy_to_clipboard(text: &str) {
     let _ = out.flush();
 }
 
-fn refresh_contacts(core: &Arc<Core>, tx: &mpsc::UnboundedSender<Msg>) {
-    let (core, tx) = (core.clone(), tx.clone());
+fn refresh_contacts(api: &Arc<dyn Api>, tx: &mpsc::UnboundedSender<Msg>) {
+    let (api, tx) = (api.clone(), tx.clone());
     tokio::spawn(async move {
-        if let Ok(c) = commands::contact_names(&core).await {
+        if let Ok(c) = commands::contact_names(api.as_ref()).await {
             let _ = tx.send(Msg::Contacts(c));
         }
     });

@@ -30,6 +30,7 @@ use rand_core::RngCore;
 use sealtor_crypto::{AccountKey, DeviceBundle, DeviceCert, DeviceKey, DeviceList, OlmAccount};
 use sealtor_storage::{ContactDevice, DbKey, FileMeta, LocalIdentity, StorageError, Store, StoredFile};
 use sealtor_transport::Transport;
+use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -92,6 +93,8 @@ pub enum CoreError {
     FileIncomplete,
     #[error("the file arrived damaged (it does not match its hash)")]
     FileCorrupt,
+    #[error("the data directory is in use by another SealTor process (a daemon or another window)")]
+    Busy,
     #[error("that recovery phrase belongs to another account")]
     WrongAccount,
     #[error("internal: {0}")]
@@ -101,7 +104,8 @@ pub enum CoreError {
 pub type Result<T> = std::result::Result<T, CoreError>;
 
 /// How the core participates in the network.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// Desktop / Android foreground service: runs an inbound listener (onion service).
     Full,
@@ -109,7 +113,8 @@ pub enum Mode {
     Mobile,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Event {
     Listening {
         address: String,
@@ -183,7 +188,7 @@ pub enum Event {
 }
 
 /// One device of our account, as shown by [`Core::devices`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnDevice {
     pub device_id: String,
     pub name: String,
@@ -193,7 +198,7 @@ pub struct OwnDevice {
 }
 
 /// A file in a conversation, sent or received.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileInfo {
     /// The message that carries it; also how to refer to it ([`Core::file_data`]).
     pub message_id: Uuid,
@@ -493,6 +498,25 @@ impl Inner {
 pub struct Core {
     inner: Arc<Inner>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Exclusive lock on [`LOCK_FILE`], held while the core is open.
+    _lock: std::fs::File,
+}
+
+/// Locked while a [`Core`] has the data directory open, so two processes
+/// (say a daemon and a terminal UI) never share one database.
+pub const LOCK_FILE: &str = "sealtor.lock";
+
+fn lock_data_dir(dir: &Path) -> Result<std::fs::File> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK_FILE))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => Err(CoreError::Busy),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 /// Opens the database, handling key-file recovery and the M1 → M2 key upgrade.
@@ -621,6 +645,7 @@ impl Core {
         if !Self::is_initialized(&cfg.data_dir) {
             return Err(CoreError::NotInitialized);
         }
+        let lock = lock_data_dir(&cfg.data_dir)?;
         let mut store = unlock(&cfg.data_dir, &cfg.secret)?;
         let hlc = Hlc::new(store.max_hlc()?);
         let my_mailboxes = store.my_mailboxes()?;
@@ -694,6 +719,7 @@ impl Core {
             Self {
                 inner,
                 tasks: Mutex::new(Vec::new()),
+                _lock: lock,
             },
             rx,
         ))
