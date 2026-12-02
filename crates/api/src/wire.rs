@@ -141,6 +141,9 @@ pub enum Request {
         action: GroupAction,
     },
     GroupLeave,
+    GroupSetDirect {
+        on: bool,
+    },
     Personas,
     CreatePersona {
         label: String,
@@ -261,6 +264,7 @@ pub async fn dispatch(api: &dyn Api, req: Request) -> Result<Value, ApiError> {
         R::GroupHistory { limit } => json(api.group_history(limit).await?),
         R::GroupAdmin { action } => json(api.group_admin(action).await?),
         R::GroupLeave => json(api.group_leave().await?),
+        R::GroupSetDirect { on } => json(api.group_set_direct(on).await?),
     }
 }
 

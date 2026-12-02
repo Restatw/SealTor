@@ -267,4 +267,8 @@ impl Api for Local {
     async fn group_leave(&self) -> Result<()> {
         Ok(self.core.group_leave().await?)
     }
+
+    async fn group_set_direct(&self, on: bool) -> Result<()> {
+        Ok(self.core.group_set_direct(on).await?)
+    }
 }

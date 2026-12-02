@@ -130,6 +130,8 @@ pub trait Api: Send + Sync {
     async fn group_history(&self, limit: u32) -> Result<Vec<MessageInfo>>;
     async fn group_admin(&self, action: GroupAction) -> Result<Vec<GroupChange>>;
     async fn group_leave(&self) -> Result<()>;
+    /// Our own onion service in a group with direct connections.
+    async fn group_set_direct(&self, on: bool) -> Result<()>;
 }
 
 /// The main account and its personas.

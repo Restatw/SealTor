@@ -45,6 +45,9 @@ pub(crate) const RETIRED_MAILBOX_GRACE_MS: u64 = 24 * 3600 * 1000;
 const OUTBOX_BATCH: u32 = 200;
 const BACKOFF_BASE_MS: u64 = 2_000;
 const BACKOFF_MAX_MS: u64 = 5 * 60_000;
+/// After a failed direct attempt, a device with mailboxes gets its messages
+/// through them for this long.
+const UNREACHABLE_MS: u64 = 5 * 60_000;
 /// Inbound connections served at once; more are dropped right away.
 const MAX_INBOUND_CONNS: usize = 32;
 /// Per inbound connection: burst / sustained envelopes per second.
@@ -82,8 +85,18 @@ async fn accept_sealed(inner: &Arc<Inner>, sealed: Sealed) -> Result<bool, Rejec
             new_text,
             rotate,
         }) => {
+            let joined = events.iter().any(|e| matches!(e, Event::GroupJoined { .. }));
             for e in events {
                 inner.emit(e);
+            }
+            if joined {
+                // A group with direct connections: start our onion service.
+                let i = inner.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = i.apply_group_transport().await {
+                        i.emit(Event::Warning(format!("cannot start the group's onion service: {e}")));
+                    }
+                });
             }
             if rotate {
                 // Detached: rotating restarts the listener this message may have come through.
@@ -471,12 +484,28 @@ async fn deliver_batch(inner: &Arc<Inner>, device: [u8; 16], items: Vec<OutboxIt
             Err(e) => tracing::debug!("fast path to {} failed: {e}", short_hex(&device)),
         }
     }
+    // A device we just failed to reach is sent to through its relays for a
+    // while, instead of waiting for every message to time out (GROUPS.md §8.1).
+    let skip_direct = !mailboxes.is_empty()
+        && inner
+            .unreachable
+            .lock()
+            .unwrap()
+            .get(&device)
+            .is_some_and(|t| now_ms().saturating_sub(*t) < UNREACHABLE_MS);
     if answered.is_none()
+        && !skip_direct
         && let Some(address) = &address
     {
         match try_direct(inner, address, &batch).await {
-            Ok(outcome) => answered = Some(outcome),
-            Err(e) => tracing::debug!("direct delivery to {} failed: {e}", short_hex(&device)),
+            Ok(outcome) => {
+                inner.unreachable.lock().unwrap().remove(&device);
+                answered = Some(outcome)
+            }
+            Err(e) => {
+                inner.unreachable.lock().unwrap().insert(device, now_ms());
+                tracing::debug!("direct delivery to {} failed: {e}", short_hex(&device))
+            }
         }
     }
     if let Some(outcome) = answered {

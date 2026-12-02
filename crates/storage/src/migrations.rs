@@ -229,7 +229,9 @@ pub const MIGRATIONS: &[&str] = &[
         state           INTEGER NOT NULL,   -- 0 joining (waiting for the Welcome), 1 member, 2 left
         my_name         TEXT NOT NULL,      -- the name asked for when joining
         inviter         BLOB,               -- account we joined through (while joining)
-        created_at_ms   INTEGER NOT NULL
+        created_at_ms   INTEGER NOT NULL,
+        transport       INTEGER NOT NULL DEFAULT 0, -- 0 relay, 1 mixed, 2 Tor (from the roster or the invite)
+        direct          INTEGER NOT NULL DEFAULT 1  -- our own onion service on, where the transport allows it
     );
 
     CREATE TABLE group_rosters (

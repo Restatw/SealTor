@@ -20,6 +20,11 @@ struct Person {
 }
 
 async fn person(dir: &Path, relay: &str) -> Person {
+    person_on(dir, Some(relay)).await
+}
+
+/// A person whose persona has a mailbox on `relay`, or none at all.
+async fn person_on(dir: &Path, relay: Option<&str>) -> Person {
     let (main, _) = make(dir, "laptop", Mode::Full);
     let open = main.create_persona("group").await.unwrap();
     let (p, rx) = Core::open(CoreConfig {
@@ -30,7 +35,9 @@ async fn person(dir: &Path, relay: &str) -> Person {
     })
     .unwrap();
     p.test_without_send_delays().await.unwrap();
-    p.add_relay(relay).await.unwrap();
+    if let Some(relay) = relay {
+        p.add_relay(relay).await.unwrap();
+    }
     p.start().await.unwrap();
     Person {
         _main: main,
@@ -120,7 +127,10 @@ async fn invite_join_and_talk() {
     let gi = sealtor_core::group::GroupInvite::decode(&code, 0).unwrap();
     assert_eq!(gi.transport, Transport::Relay);
     assert_eq!(gi.relays, vec![relay.clone()]);
-    assert!(gi.invite.routes.address.is_none(), "no onion address in a relay-only group");
+    assert!(
+        gi.invite.routes.address.is_none(),
+        "no onion address in a relay-only group"
+    );
     // Members cannot invite.
     assert_eq!(bob.p.join_group(&code, "bob").await.unwrap(), "book club");
     assert_eq!(bob.p.group_info().await.unwrap().unwrap().state, GroupState::Joining);
@@ -283,4 +293,89 @@ async fn admins_mute_suspend_approve_and_members_leave() {
     })
     .await;
     assert_eq!(names(&eve).await, ["ann", "cat", "eve"]);
+}
+
+/// Mixed: members online at the same time talk directly; a member who keeps
+/// its onion off is written to through its relay.
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_groups_talk_directly_when_they_can() {
+    let relay = start_relay().await;
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut ann = person(dirs[0].path(), &relay).await;
+    let mut bob = person(dirs[1].path(), &relay).await;
+    ann.p.create_group("club", "ann", Transport::Mixed).await.unwrap();
+    let code = ann.p.group_invite(1, false).await.unwrap();
+    let gi = sealtor_core::group::GroupInvite::decode(&code, 0).unwrap();
+    assert_eq!(gi.transport, Transport::Mixed);
+    assert!(
+        gi.invite.routes.address.is_some(),
+        "the admin's onion address comes along"
+    );
+    bob.p.join_group(&code, "bob").await.unwrap();
+    until("bob is in", &mut [&mut ann, &mut bob], |p| {
+        got(p[1], |e| matches!(e, Event::GroupJoined { .. }))
+    })
+    .await;
+    assert!(bob.p.group_info().await.unwrap().unwrap().direct);
+
+    // Both online with their onions: the copy goes directly.
+    let id = bob.p.group_send("straight to you").await.unwrap();
+    until("ann reads it", &mut [&mut ann, &mut bob], |p| {
+        said(p[0], "bob", "straight to you")
+    })
+    .await;
+    assert!(got(
+        &bob,
+        |e| matches!(e, Event::MessageDelivered { message_id, .. } if *message_id == id)
+    ));
+
+    // Bob switches his onion off: ann writes to him through his relay.
+    bob.p.group_set_direct(false).await.unwrap();
+    assert!(!bob.p.group_info().await.unwrap().unwrap().direct);
+    for _ in 0..20 {
+        round(&mut [&mut ann, &mut bob]).await;
+        let known = ann.p.contacts().await.unwrap();
+        if known
+            .iter()
+            .any(|c| c.name == "bob" && c.devices.iter().all(|d| d.address.is_none()))
+        {
+            break;
+        }
+    }
+    let id = ann.p.group_send("via your relay").await.unwrap();
+    until("bob reads it", &mut [&mut ann, &mut bob], |p| {
+        said(p[1], "ann", "via your relay")
+    })
+    .await;
+    assert!(got(
+        &ann,
+        |e| matches!(e, Event::MessageRelayed { message_id, .. } if *message_id == id)
+    ));
+}
+
+/// Tor only: no relay anywhere; members online at the same time still talk.
+#[tokio::test(flavor = "multi_thread")]
+async fn tor_only_groups_need_no_relay() {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut ann = person_on(dirs[0].path(), None).await;
+    let mut bob = person_on(dirs[1].path(), None).await;
+    ann.p.create_group("no relays", "ann", Transport::Tor).await.unwrap();
+    assert!(ann.p.relays().is_empty());
+    let code = ann.p.group_invite(1, false).await.unwrap();
+    bob.p.join_group(&code, "bob").await.unwrap();
+    until("bob is in", &mut [&mut ann, &mut bob], |p| {
+        got(p[1], |e| matches!(e, Event::GroupJoined { .. }))
+    })
+    .await;
+    // The onion service cannot be switched off here.
+    assert!(matches!(
+        bob.p.group_set_direct(false).await,
+        Err(CoreError::GroupNeedsDirect)
+    ));
+    bob.p.group_send("no relay needed").await.unwrap();
+    ann.p.group_send("indeed").await.unwrap();
+    until("both read", &mut [&mut ann, &mut bob], |p| {
+        said(p[0], "bob", "no relay needed") && said(p[1], "ann", "indeed")
+    })
+    .await;
 }

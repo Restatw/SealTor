@@ -296,6 +296,10 @@ pub struct GroupRow {
     pub state: u8,
     pub my_name: String,
     pub inviter: Option<Id16>,
+    /// 0 relay, 1 mixed, 2 Tor.
+    pub transport: u8,
+    /// Our own onion service on, where the transport allows it.
+    pub direct: bool,
 }
 
 /// A join request (`manual`: waiting for an admin).
@@ -693,7 +697,7 @@ impl Store {
     pub fn group(&self) -> Result<Option<GroupRow>> {
         self.conn
             .query_row(
-                "SELECT group_id, state, my_name, inviter FROM groups ORDER BY created_at_ms LIMIT 1",
+                "SELECT group_id, state, my_name, inviter, transport, direct FROM groups ORDER BY created_at_ms LIMIT 1",
                 [],
                 |r| {
                     Ok((
@@ -701,16 +705,20 @@ impl Store {
                         r.get::<_, i64>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<Vec<u8>>>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
                     ))
                 },
             )
             .optional()?
-            .map(|(id, state, my_name, inviter)| {
+            .map(|(id, state, my_name, inviter, transport, direct)| {
                 Ok(GroupRow {
                     group_id: id16(id)?,
                     state: state as u8,
                     my_name,
                     inviter: inviter.map(id16).transpose()?,
+                    transport: transport as u8,
+                    direct: direct != 0,
                 })
             })
             .transpose()
@@ -718,14 +726,25 @@ impl Store {
 
     pub fn add_group(&self, g: &GroupRow, now_ms: u64) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO groups (group_id, state, my_name, inviter, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO groups (group_id, state, my_name, inviter, created_at_ms, transport, direct)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 &g.group_id[..],
                 g.state as i64,
                 g.my_name,
                 g.inviter.as_ref().map(|i| i.to_vec()),
-                now_ms as i64
+                now_ms as i64,
+                g.transport as i64,
+                g.direct as i64
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_group_direct(&self, group_id: &Id16, direct: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE groups SET direct = ?2 WHERE group_id = ?1",
+            params![&group_id[..], direct as i64],
         )?;
         Ok(())
     }
@@ -2122,6 +2141,8 @@ mod tests {
             state: 1,
             my_name: "ann".into(),
             inviter: None,
+            transport: 1,
+            direct: true,
         };
         s.add_group(&g, 0).unwrap();
         assert_eq!(s.group().unwrap(), Some(g));

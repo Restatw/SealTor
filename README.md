@@ -158,6 +158,7 @@ Every group gets its own persona, so the members never learn your real account, 
 
 ```sh
 /group new ann Book club          # start a group as "ann" (a new persona; you are its admin)
+                                  #   --mode relay|mixed|tor (default relay), --relay <addr>,… (your persona's relays)
 /group invite 5                   # an invite for 5 people (add "manual" to approve each)
 /group join <code> bob            # join as "bob" (a new persona; an admin lets you in)
 /group                            # members, admins, mutes; symbols next to names are key fingerprints
@@ -165,6 +166,7 @@ Every group gets its own persona, so the members never learn your real account, 
 ```
 
 In a group's persona, just type to write to every member. Each copy is sent on its own, so a relay sees the same as for one-to-one messages.
+A group's transport is chosen when it is made: **relay** (members never see when you are online), **mixed** (directly between members who are both online, through relays otherwise; `/group direct off` keeps your onion off) or **tor** (no relay at all, but only members online at the same time can talk). Joining a group with direct connections asks you to confirm.
 
 ### Run a relay
 

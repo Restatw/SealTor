@@ -22,6 +22,36 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;
 
+fn transport_code(t: Transport) -> u8 {
+    match t {
+        Transport::Relay => 0,
+        Transport::Mixed => 1,
+        Transport::Tor => 2,
+    }
+}
+
+fn transport_of(code: u8) -> Transport {
+    match code {
+        1 => Transport::Mixed,
+        2 => Transport::Tor,
+        _ => Transport::Relay,
+    }
+}
+
+/// Whether a persona with this group runs an onion service: the transport
+/// allows direct connections and (except for Tor-only groups, which need it)
+/// the member has not switched it off.
+pub(crate) fn wants_onion(g: Option<&GroupRow>) -> bool {
+    g.is_some_and(|g| {
+        g.state != LEFT
+            && match transport_of(g.transport) {
+                Transport::Relay => false,
+                Transport::Mixed => g.direct,
+                Transport::Tor => true,
+            }
+    })
+}
+
 /// Edits one member of the next roster: (member, roster time, our key).
 type MemberEdit = Box<dyn FnOnce(&mut Member, u64, [u8; 32])>;
 
@@ -47,6 +77,8 @@ pub struct GroupInfo {
     pub members: Vec<MemberInfo>,
     /// Join requests waiting for an admin (manual invites).
     pub requests: Vec<String>,
+    /// Our own onion service is on (only matters with direct connections).
+    pub direct: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,6 +557,8 @@ fn apply_now(
                     .map(|(_, m)| m.name.clone())
                     .unwrap_or_default(),
                 inviter: None,
+                transport: transport_code(r.body.policy.transport),
+                direct: true,
             };
             s.add_group(&row, now)?;
             s.put_roster(&row.group_id, r.body.version, &encode(r)?)?;
@@ -756,7 +790,8 @@ impl Core {
             return Err(CoreError::BadGroupName);
         }
         let inner = self.inner.clone();
-        self.inner
+        let info = self
+            .inner
             .db_core(move |s| {
                 if s.group()?.is_some() {
                     return Err(CoreError::GroupExists);
@@ -795,6 +830,8 @@ impl Core {
                             state: MEMBER,
                             my_name,
                             inviter: None,
+                            transport: transport_code(transport),
+                            direct: true,
                         },
                         now_ms(),
                     )?;
@@ -805,7 +842,9 @@ impl Core {
                 })?;
                 info(s, &inner)
             })
-            .await
+            .await?;
+        self.inner.apply_group_transport().await?;
+        Ok(info)
     }
 
     /// This persona's group, if it has one.
@@ -889,6 +928,16 @@ impl Core {
             return Err(CoreError::SelfInvite);
         }
         let dev = invite::contact_device(&gi.invite.bundle, &gi.invite.routes, Some(gi.invite.token))?;
+        // A group with direct connections: our onion address goes out with
+        // our first routes, so the admin can answer that way.
+        if gi.transport.direct() && self.inner.started.load(std::sync::atomic::Ordering::Relaxed) {
+            self.inner
+                .persona_direct
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            if self.inner.listener.lock().unwrap().is_none() {
+                self.inner.start_listener().await?;
+            }
+        }
         let inner = self.inner.clone();
         let name = gi.name.clone();
         self.inner
@@ -904,6 +953,8 @@ impl Core {
                             state: JOINING,
                             my_name: my_name.clone(),
                             inviter: Some(admin),
+                            transport: transport_code(gi.transport),
+                            direct: true,
                         },
                         now,
                     )?;
@@ -922,8 +973,26 @@ impl Core {
                 })
             })
             .await?;
+        self.inner.apply_group_transport().await?;
         self.inner.outbox_wake.notify_one();
         Ok(name)
+    }
+
+    /// Our own onion service in a group with direct connections (docs/GROUPS.md
+    /// §8.1): off, other members send through our relays. Tor-only groups need it.
+    pub async fn group_set_direct(&self, on: bool) -> Result<()> {
+        self.persona_only()?;
+        self.inner
+            .db_core(move |s| {
+                let g = s.group()?.ok_or(CoreError::NoGroup)?;
+                if !on && transport_of(g.transport) == Transport::Tor {
+                    return Err(CoreError::GroupNeedsDirect);
+                }
+                s.set_group_direct(&g.group_id, on)?;
+                Ok(())
+            })
+            .await?;
+        self.inner.apply_group_transport().await
     }
 
     /// Sends `text` to every member (each copy on its own, docs/GROUPS.md §4).
@@ -1144,6 +1213,7 @@ fn info(s: &Store, inner: &Inner) -> Result<GroupInfo> {
         me: my_name,
         version: r.as_ref().map_or(0, |r| r.body.version),
         members,
+        direct: wants_onion(Some(&g)),
         requests: s
             .group_requests(&g.group_id)?
             .into_iter()

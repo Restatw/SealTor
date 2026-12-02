@@ -1021,6 +1021,7 @@ mod tests {
             name: "club".into(),
             state: GroupState::Member,
             transport: Default::default(),
+            direct: false,
             me: "ann".into(),
             version: 3,
             members: vec![member("ann", "🦊"), member("bob", "🐢")],

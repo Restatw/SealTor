@@ -143,6 +143,8 @@ pub enum CoreError {
     GroupMuted,
     #[error("an admin suspended you from this group")]
     GroupSuspended,
+    #[error("this group uses Tor only: without your onion service nobody can reach you")]
+    GroupNeedsDirect,
     #[error(transparent)]
     Group(#[from] group::GroupError),
     #[error("internal: {0}")]
@@ -406,11 +408,55 @@ pub(crate) struct Inner {
     pub fast: fast::Fast,
     /// A persona fetches often until then (ms; its group is on screen).
     pub focus_until: std::sync::atomic::AtomicU64,
+    /// A persona runs an onion service for its group (Mixed or Tor transport,
+    /// docs/GROUPS.md §8.1); see [`Inner::listens`].
+    pub persona_direct: std::sync::atomic::AtomicBool,
+    /// Networking was started (and not paused).
+    pub started: std::sync::atomic::AtomicBool,
+    /// Devices we could not reach directly lately (ms): sent through their
+    /// relays meanwhile.
+    pub unreachable: Mutex<std::collections::HashMap<[u8; 16], u64>>,
     /// Link codes other devices sent for our personas, until taken.
     pub persona_codes: Mutex<std::collections::HashMap<[u8; 16], Vec<String>>>,
 }
 
 impl Inner {
+    /// Whether this account runs an inbound onion service: full mode, or a
+    /// persona whose group allows direct connections and wants them.
+    pub fn listens(&self) -> bool {
+        self.mode == Mode::Full || self.persona_direct.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Starts or stops a persona's onion service to match its group's
+    /// transport and our own switch (docs/GROUPS.md §8.1). Only while running.
+    pub fn apply_group_transport(self: &Arc<Self>) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+        // Boxed: starting the listener leads back to receiving, which calls this.
+        let this = self.clone();
+        Box::pin(async move {
+            if !this.persona {
+                return Ok(());
+            }
+            let want = this.db(|s| Ok(group_ops::wants_onion(s.group()?.as_ref()))).await?;
+            this.persona_direct.store(want, std::sync::atomic::Ordering::Relaxed);
+            if !this.started.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            let running = this.listener.lock().unwrap().is_some();
+            match (want, running) {
+                (true, false) => {
+                    this.start_listener().await?;
+                }
+                (false, true) => {
+                    this.stop_listener();
+                    *this.address.lock().unwrap() = None;
+                    this.publish_routes(Some(None)).await?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+
     pub fn me(&self) -> Arc<Identity> {
         self.me.read().unwrap().clone()
     }
@@ -478,7 +524,7 @@ impl Inner {
             *this.my_mailboxes.lock().unwrap() = all;
             net::register_mailboxes(&this, registering);
             let mut published = false;
-            if this.mode == Mode::Full {
+            if this.listens() {
                 let mut key = Zeroizing::new([0u8; 32]);
                 rand_core::OsRng.fill_bytes(key.as_mut());
                 let k = key.clone();
@@ -753,6 +799,7 @@ impl Core {
         if persona {
             store.set_send_delay(Some(persona::send_delay));
         }
+        let persona_direct = persona && group_ops::wants_onion(store.group()?.as_ref());
         let hlc = Hlc::new(store.max_hlc()?);
         let my_mailboxes = store.my_mailboxes()?;
         let service_key = store.service_key(|| {
@@ -823,6 +870,9 @@ impl Core {
             relay_status: Mutex::new(Default::default()),
             fast: fast::Fast::new(),
             focus_until: Default::default(),
+            persona_direct: std::sync::atomic::AtomicBool::new(persona_direct),
+            started: Default::default(),
+            unreachable: Mutex::new(Default::default()),
             persona_codes: Mutex::new(Default::default()),
         });
         Ok((
@@ -871,7 +921,8 @@ impl Core {
         self.inner.rotate_fallback(false).await?;
         // Devices that need our keys again (e.g. after an upgrade) get an introduction.
         let reintroduce = self.inner.db(|s| s.any_send_intro()).await?;
-        let published = if self.inner.mode == Mode::Full {
+        self.inner.started.store(true, std::sync::atomic::Ordering::Relaxed);
+        let published = if self.inner.listens() {
             self.inner.start_listener().await?
         } else if last_address.is_some() {
             // Switched to mobile mode: stop advertising the old address.
@@ -895,6 +946,7 @@ impl Core {
     /// Stops all network activity and flushes the database.
     /// Shells must call this before the OS suspends the app (iOS/Android background).
     pub async fn pause(&self) -> Result<()> {
+        self.inner.started.store(false, std::sync::atomic::Ordering::Relaxed);
         let handles = std::mem::take(&mut *self.tasks.lock().unwrap());
         for h in &handles {
             h.abort();

@@ -385,4 +385,8 @@ impl Api for RemoteClient {
     async fn group_leave(&self) -> Result<()> {
         self.call(Request::GroupLeave).await
     }
+
+    async fn group_set_direct(&self, on: bool) -> Result<()> {
+        self.call(Request::GroupSetDirect { on }).await
+    }
 }

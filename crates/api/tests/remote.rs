@@ -141,7 +141,15 @@ async fn personas_through_the_daemon() {
 
     // A persona with relays of its own (here: none) does not take the main account's.
     let own = remote.create_persona("own", Some(vec![])).await.unwrap();
-    assert!(remote.account(Some(&own.id)).unwrap().relays().await.unwrap().is_empty());
+    assert!(
+        remote
+            .account(Some(&own.id))
+            .unwrap()
+            .relays()
+            .await
+            .unwrap()
+            .is_empty()
+    );
     remote.delete_persona("own").await.unwrap();
 
     assert_eq!(remote.delete_persona("club").await.unwrap(), club);

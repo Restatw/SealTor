@@ -512,7 +512,7 @@ pub async fn persona(accounts: &dyn Accounts, current: Option<&str>, rest: &str)
     Ok(out)
 }
 
-const GROUP_HELP: [[&str; 2]; 12] = [
+const GROUP_HELP: [[&str; 2]; 13] = [
     ["/group", "/group"],
     ["/group new <我的名字> <群組名稱>", "/group new <my name> <group name>"],
     ["/group join <邀請碼> <我的名字>", "/group join <code> <my name>"],
@@ -524,10 +524,11 @@ const GROUP_HELP: [[&str; 2]; 12] = [
     ["/group approve <名字>", "/group approve <name>"],
     ["/group reject <名字>", "/group reject <name>"],
     ["/group rename <新名稱>", "/group rename <new name>"],
+    ["/group direct on|off", "/group direct on|off"],
     ["/group leave", "/group leave"],
 ];
 
-const GROUP_HELP_TEXT: [[&str; 2]; 12] = [
+const GROUP_HELP_TEXT: [[&str; 2]; 13] = [
     ["成員、管理員、禁言與停權狀態", "members, admins, mutes and suspensions"],
     [
         "建立群組：新的虛擬身分，你是管理員",
@@ -554,6 +555,10 @@ const GROUP_HELP_TEXT: [[&str; 2]; 12] = [
     ["管理員：核准加入申請", "admins: let a request in"],
     ["管理員：拒絕加入申請", "admins: turn a request down"],
     ["管理員：群組改名", "admins: rename the group"],
+    [
+        "混合群組：自己的直連開關（開啟時成員看得到你何時在線）",
+        "mixed groups: your own direct connections (on: members see when you are online)",
+    ],
     [
         "離開群組（之後可以 /persona delete 刪掉這個虛擬身分）",
         "leave (then /persona delete removes the persona)",
@@ -667,6 +672,23 @@ pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result
                 }
             }));
             lines.push(kv(trs!("傳輸方式", "transport"), transport_name(g.transport), 10));
+            if g.transport == GroupTransport::Mixed {
+                lines.push(kv(
+                    trs!("我的直連", "my direct"),
+                    if g.direct {
+                        trs!(
+                            "開啟（成員看得到你何時在線；/group direct off 關閉）",
+                            "on (members see when you are online; /group direct off)"
+                        )
+                    } else {
+                        trs!(
+                            "關閉（別人經 relay 寄給你；/group direct on 開啟）",
+                            "off (others send through your relays; /group direct on)"
+                        )
+                    },
+                    10,
+                ));
+            }
             for (rank, m) in g.members.iter().enumerate() {
                 let mut tags = Vec::new();
                 if m.admin {
@@ -866,6 +888,26 @@ pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result
                 name: name_arg("/group rename <name>")?,
             })
             .await?;
+            out.push(Out::GroupChanged);
+        }
+        "direct" => {
+            let on = match arg {
+                "on" => true,
+                "off" => false,
+                _ => bail!(trs!("用法：/group direct on|off", "usage: /group direct on|off")),
+            };
+            api.group_set_direct(on).await?;
+            lines.push(ok(if on {
+                trs!(
+                    "已開啟直連：在線時成員可以直接連到你（約一分鐘後生效），也看得到你何時在線",
+                    "direct connections on: members reach you directly while you are online (in about a minute), and see when you are"
+                )
+            } else {
+                trs!(
+                    "已關閉直連：成員改經過你的 relay 寄給你",
+                    "direct connections off: members send to you through your relays"
+                )
+            }));
             out.push(Out::GroupChanged);
         }
         "leave" => {
