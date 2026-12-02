@@ -58,8 +58,8 @@ Keys alone do not keep personas apart: personas that share circuits, fetch at th
 | Leak | Rule |
 |---|---|
 | Shared Tor circuits | All traffic of a persona uses its own circuit lanes: one per mailbox for fetching (as for every account, so an old and a new mailbox are not linked after a rotation) and one per relay for deposits (`Lane("persona-deposit", account, relay)`). They are never shared with the main account, other personas or direct connections. Deposits of one persona share a circuit per relay instead of one circuit per mailbox, so a message to 49 members does not open 49 circuits. A relay can link those deposits to each other, but they come from one pseudonym anyway, and the separate fetch lanes keep them apart from the persona's own mailbox. |
-| Fetching at the same moment | Each persona fetches on its own schedule: a random interval (default 1–3 minutes while the app is open), starting at a random offset. Never batched with the main account or other personas. |
-| Sending at the same moment | The copies of a group message are queued in random order, each after its own random delay of 0–30 seconds. |
+| Fetching at the same moment | Each persona fetches on its own schedule: every 10–15 seconds at random (about as often as the main account), starting at a random offset. Never batched with the main account or other personas. What keeps personas apart is that their schedules are independent, not that they fetch seldom. |
+| Sending at the same moment | The copies of a group message are sent at once, without random delays: a persona's deposits to one relay share a circuit anyway (below), so the relay already knows they come from one sender, and delays would only slow every message down. The cost is accepted in §9: a relay sees the copies reach several mailboxes together. |
 | Clock and device details | Persona messages carry time in whole minutes, with a counter for order. Persona devices are named `device` and send no platform or app version. |
 | Relays | A persona chooses its own relays when its group is created or joined (§8.2). Using the main account's relays is allowed but warned about: a rarely used relay that both share is a hint. |
 | Onion service | A persona has an onion address only in a group whose transport allows direct connections (§8.1), and only while the member keeps it on. Anyone who knows an onion address can see when it is online, and the services of one device go up and down together: members can see when your device is online, and members of two groups where you keep it on could compare. |
@@ -233,7 +233,7 @@ Every member is already a contact of every other member. So any member can start
 - The invite shows it, so a newcomer knows before joining what it would reveal.
 - A member may be more private than its group: in a **Mixed** group it can keep its onion off, and the others then send to it through relays. In a **Tor** group every member needs its onion on.
 - **Sending:** directly to devices with an onion address, otherwise through their relays, otherwise the copy waits in the outbox (retried for 7 days). A device that could not be reached directly is sent to through relays for the next 5 minutes, so one member being offline does not slow every message down.
-- **Receiving:** relays are fetched on the persona's schedule (§3); while the group is shown in the client, its persona fetches every 10–15 seconds.
+- **Receiving:** relays are fetched on the persona's schedule (§3), every 10–15 seconds.
 
 ### 8.2 Relays (each member's own)
 
@@ -252,7 +252,7 @@ Every member is already a contact of every other member. So any member can start
 
 | Who | Learns | Cannot |
 |---|---|---|
-| A relay | that some persona mailboxes get one-to-one messages; from bursts at the same time, which mailboxes probably belong to one group and roughly how big it is (the random delays in §3 blur this) | tell that it is a group by any identifier, read anything, or link a persona to an account or to other personas by identifiers |
+| A relay | that some persona mailboxes get one-to-one messages; from bursts at the same time, which mailboxes probably belong to one group and roughly how big it is (accepted: hiding it took delays of up to half a minute on every message) | tell that it is a group by any identifier, read anything, or link a persona to an account or to other personas by identifiers |
 | Several colluding relays | the same, plus timing across relays | link by identifiers or bytes |
 | A member | every member's persona, name, role and rank, all messages since they joined, who sent what, who voted yes or vetoed | learn real accounts, link a persona to other groups, or read what was sent before they joined or after they left |
 | An admin | the same as a member, plus join requests | act on earlier-ranked members, change admins or policy alone, take away a vote by removing someone, act while frozen, post as someone else |
@@ -281,14 +281,14 @@ Every member is already a contact of every other member. So any member can start
 |---|---|---|---|
 | 1 | The persona's relays are the main account's: a rarely used relay shared by both is a hint | a member who is also your contact | to fix: own relays per persona (§8.2) |
 | 2 | The persona has as many devices as the main account (its device list is in every card) | a member who is also your contact | accepted for now; a weak hint |
-| 3 | When you write, compared with when your main account is active | a member watching for a long time | coarse time and random delays (§3); habits remain |
+| 3 | When you write, compared with when your main account is active | a member watching for a long time | coarse time (§3); habits remain |
 | 4 | Writing style and content | people who know you | cannot be prevented |
 | 5 | A compromised device reveals every persona on it | the attacker | cannot be prevented |
 | 6 | Filling your mailbox: members know its id, removed members too | any member or former member | relay limits per mailbox; `/rotate` by hand |
 | 7 | Private messages from members | any member | `/block`: their messages and files are dropped on this device, unseen by them; rosters and votes still count |
 | 8 | Different messages to different members | a malicious member | detected for rosters, not prevented |
 | 9 | Admin abuse (mute, suspend, read everything) | an admin | rank and daily limits; voting admins out in phase 3 |
-| 10 | The group's size and rhythm from bursts | a relay many members share | random delays; members spread over relays (§8.2) |
+| 10 | The group's size and rhythm from bursts | a relay many members share | members spread over relays (§8.2); accepted otherwise |
 | 11 | Timing between a persona and the main account on one relay | that relay | separate circuits and schedules; own relays per persona (§8.2) |
 | 12 | Uptime seen by members (and compared across groups) | members of **Mixed** and **Tor** groups | only if the member keeps its onion on (§8.1) |
 | 13 | No relay: a single relay down stops a **Relay** group; offline members miss **Tor** groups' messages | — | several relays; transport chosen per group |
@@ -303,7 +303,7 @@ Every member is already a contact of every other member. So any member can start
 | Phase | Scope |
 |---|---|
 | 1 | Personas: several profiles in one daemon, switching in the TUI, persona lanes, schedules, coarse clock and neutral device names, adding personas to the user's other devices, deletion. **Done.** |
-| 2 | Groups with text: invites (`Auto`/`Manual`, `max_uses`), roster with admins and ranks, `Welcome` and automatic sessions, sending to everyone with random delays, muting, suspending and leaving, catching up on missed rosters, split detection, name fingerprints. Up to 50 members. **Done**, with these limits: only the device a persona was created or joined on signs (invites, admin actions, leaving); a suspended member is dropped by the next admin change after the week, not on a timer; when two admins change the roster at once, the losing admin is told and redoes the change by hand; after leaving, the persona stays (read-only) until deleted. |
+| 2 | Groups with text: invites (`Auto`/`Manual`, `max_uses`), roster with admins and ranks, `Welcome` and automatic sessions, sending to everyone, muting, suspending and leaving, catching up on missed rosters, split detection, name fingerprints. Up to 50 members. **Done**, with these limits: only the device a persona was created or joined on signs (invites, admin actions, leaving); a suspended member is dropped by the next admin change after the week, not on a timer; when two admins change the roster at once, the losing admin is told and redoes the change by hand; after leaving, the persona stays (read-only) until deleted. |
 | 2b | Transport per group (`Relay`, `Mixed`, `Tor`) shown in invites, personas' own onion services in Mixed and Tor groups, remembering unreachable devices, fast fetching while a group is shown, relays chosen per persona when creating or joining, suggested relays in invites, one-relay-at-random deposits. **Done except the one-relay-at-random deposits.** |
 | 3 | Votes, vetoes and freezing, appeals of suspensions, files in groups, local block, gap detection, a new group with the same members. **Done.** A freeze lifts the frozen admin's suspensions but not its mutes (§6.1). |
 | Later | Named personas shared by several groups; private messages between members; larger groups (Sender Keys or MLS). |

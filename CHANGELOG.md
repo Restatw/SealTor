@@ -8,7 +8,8 @@ break compatibility).
 ## [Unreleased]
 
 ### Changed
-- TUI: groups are conversations like contacts. `/chat #<persona label>` opens a group from any account and writes to it as its persona, without switching to it (`/persona use` stays for the persona's own contacts and settings). The input box names the persona and name you write as, in magenta, and moving between a group and another conversation says who speaks now. Group messages arriving elsewhere are shown with the group's name and counted as `#label(n)`; `/file`, `/files` and `/save` in a group conversation use the group's files; the open group's persona fetches often.
+- Personas no longer slow messages down: copies are sent at once (no random 0–30 s delay: deposits of a persona share a circuit per relay, so the delay hid little) and personas fetch every 10–15 s on their own random schedule instead of every 1–3 minutes, so group messages arrive as fast as one-to-one ones. `Api::focus` and the daemon's `Focus` request are gone. docs/GROUPS.md §3 and §9 state what a relay can now see.
+- TUI: groups are conversations like contacts. `/chat #<persona label>` opens a group from any account and writes to it as its persona, without switching to it (`/persona use` stays for the persona's own contacts and settings). The input box names the persona and name you write as, in magenta, and moving between a group and another conversation says who speaks now. Group messages arriving elsewhere are shown with the group's name and counted as `#label(n)`; `/file`, `/files` and `/save` in a group conversation use the group's files.
 
 ## [0.3.0] - 2026-12-02
 

@@ -256,11 +256,6 @@ impl Api for Local {
         Ok(self.core.create_group(name, my_name, transport).await?)
     }
 
-    async fn focus(&self) -> Result<()> {
-        self.core.focus();
-        Ok(())
-    }
-
     async fn group_invite(&self, max_uses: u8, manual: bool) -> Result<String> {
         Ok(self.core.group_invite(max_uses, manual).await?)
     }

@@ -139,7 +139,6 @@ async fn persona(main: &Core, label: &str, transport: Arc<ArtiTransport>) -> (Co
         mode: Mode::Mobile,
     })
     .unwrap();
-    p.test_without_send_delays().await.unwrap();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let s = seen.clone();
     let who = label.to_owned();

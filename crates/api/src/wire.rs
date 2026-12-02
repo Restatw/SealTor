@@ -134,7 +134,6 @@ pub enum Request {
         #[serde(default)]
         transport: GroupTransport,
     },
-    Focus,
     GroupInvite {
         max_uses: u8,
         manual: bool,
@@ -291,7 +290,6 @@ pub async fn dispatch(api: &dyn Api, req: Request) -> Result<Value, ApiError> {
             my_name,
             transport,
         } => json(api.create_group(&name, &my_name, transport).await?),
-        R::Focus => json(api.focus().await?),
         R::GroupInvite { max_uses, manual } => json(api.group_invite(max_uses, manual).await?),
         R::JoinGroup { code, my_name } => json(api.join_group(&code, &my_name).await?),
         R::GroupSend { text } => json(api.group_send(&text).await?),

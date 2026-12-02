@@ -127,9 +127,6 @@ pub trait Api: Send + Sync {
     /// Groups (docs/GROUPS.md); a persona has at most one.
     async fn group_info(&self) -> Result<Option<GroupInfo>>;
     async fn create_group(&self, name: &str, my_name: &str, transport: GroupTransport) -> Result<GroupInfo>;
-    /// A persona's group is on screen: fetch often for a few minutes. Call it
-    /// again every minute or two while it stays there.
-    async fn focus(&self) -> Result<()>;
     /// Admins: an invite for up to `max_uses` people, valid 7 days.
     async fn group_invite(&self, max_uses: u8, manual: bool) -> Result<String>;
     /// Returns the group's name; [`sealtor_core::Event::GroupJoined`] follows.

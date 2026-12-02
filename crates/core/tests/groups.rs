@@ -34,7 +34,6 @@ async fn person_on(dir: &Path, relay: Option<&str>) -> Person {
         mode: Mode::Mobile,
     })
     .unwrap();
-    p.test_without_send_delays().await.unwrap();
     if let Some(relay) = relay {
         p.add_relay(relay).await.unwrap();
     }

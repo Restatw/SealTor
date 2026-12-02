@@ -283,9 +283,6 @@ pub struct StoredFile {
 
 pub struct Store {
     conn: Connection,
-    /// Picks how long each new outbox row waits before its first attempt
-    /// (personas spread their copies over time; see [`Store::set_send_delay`]).
-    send_delay: Option<fn() -> u64>,
 }
 
 /// A group as its persona keeps it.
@@ -388,7 +385,7 @@ impl Store {
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;",
         )?;
-        let mut store = Self { conn, send_delay: None };
+        let mut store = Self { conn };
         store.migrate()?;
         Ok(store)
     }
@@ -596,11 +593,6 @@ impl Store {
             params![version as i64, last_address],
         )?;
         Ok(())
-    }
-
-    /// Delays every new outbox row by `delay()` milliseconds before its first attempt.
-    pub fn set_send_delay(&mut self, delay: Option<fn() -> u64>) {
-        self.send_delay = delay;
     }
 
     /// Whether this database belongs to a persona.
@@ -1861,10 +1853,9 @@ impl Store {
             ],
         )?;
         for t in targets {
-            let first = now_ms + self.send_delay.map_or(0, |d| d());
             tx.execute(
                 "INSERT INTO outbox (message_id, target_device, attempts, next_attempt_ms) VALUES (?1, ?2, 0, ?3)",
-                params![&message_id.as_bytes()[..], &t[..], first as i64],
+                params![&message_id.as_bytes()[..], &t[..], now_ms as i64],
             )?;
         }
         tx.commit()?;
@@ -2380,41 +2371,6 @@ mod tests {
         assert_eq!(s.redeem_group_invite(&[2; 16], &[5; 16], 10).unwrap(), None, "unknown");
         assert_eq!(s.group_invitee(&[9; 16], &[6; 16]).unwrap(), Some(true));
         assert_eq!(s.group_invitee(&[9; 16], &[7; 16]).unwrap(), None);
-    }
-
-    #[test]
-    fn send_delay_postpones_the_first_attempt() {
-        let mut s = Store::open_in_memory(DbKey::Raw(&K1)).unwrap();
-        s.init_identity(&ident(), 0).unwrap();
-        let (peer, peer_dev) = ([5u8; 16], [6u8; 16]);
-        s.ensure_contact(&peer, "bob", 0).unwrap();
-        s.upsert_contact_device(
-            &peer,
-            &ContactDevice {
-                device_id: peer_dev,
-                device_cert: vec![1],
-                address: Some("h:1".into()),
-                ..Default::default()
-            },
-            0,
-        )
-        .unwrap();
-        s.set_send_delay(Some(|| 7_000));
-        let id = Uuid::new_v4();
-        s.insert_outgoing(
-            MessageKind::Text,
-            id,
-            &peer,
-            &[1; 16],
-            &[2; 16],
-            b"x",
-            1_000,
-            1,
-            &[peer_dev],
-        )
-        .unwrap();
-        assert!(s.due_outbox(7_999, 10).unwrap().is_empty());
-        assert_eq!(s.due_outbox(8_000, 10).unwrap().len(), 1);
     }
 
     #[test]

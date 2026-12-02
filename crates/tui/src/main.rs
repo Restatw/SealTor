@@ -340,8 +340,6 @@ async fn ui_loop(
 ) -> Result<()> {
     let api = &mut api;
     let mut tick = tokio::time::interval(Duration::from_millis(120));
-    // While a persona is shown, it fetches often (renewed every two minutes).
-    let mut focused: Option<tokio::time::Instant> = None;
     loop {
         term.draw(|f| ui::draw(f, app))?;
         if let Some(text) = app.clipboard.take() {
@@ -351,17 +349,6 @@ async fn ui_loop(
         let msg = tokio::select! {
             m = rx.recv() => match m { Some(m) => m, None => return Ok(()) },
             _ = tick.tick() => {
-                // The persona shown, and the one whose group is the open
-                // conversation, fetch often (renewed every two minutes).
-                let on_screen: Vec<String> = app.persona.iter().map(|p| p.id.clone()).chain(app.chat_group()).collect();
-                if !on_screen.is_empty() && focused.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
-                    focused = Some(tokio::time::Instant::now());
-                    for id in on_screen {
-                        if let Ok(a) = accounts.account(Some(&id)) {
-                            tokio::spawn(async move { a.focus().await });
-                        }
-                    }
-                }
                 // Only animate while something is in progress.
                 if app.busy > 0 || matches!(app.net.tor, Tor::Starting(..)) {
                     app.tick += 1;
@@ -425,7 +412,6 @@ async fn ui_loop(
                                             refresh_group(accounts, &p.id, tx);
                                         }
                                         app.switch(to);
-                                        focused = None;
                                         refresh_contacts(api, tx);
                                         refresh_relays(api, tx);
                                     }

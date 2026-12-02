@@ -375,10 +375,6 @@ impl Api for RemoteClient {
         .await
     }
 
-    async fn focus(&self) -> Result<()> {
-        self.call(Request::Focus).await
-    }
-
     async fn group_invite(&self, max_uses: u8, manual: bool) -> Result<String> {
         self.call(Request::GroupInvite { max_uses, manual }).await
     }

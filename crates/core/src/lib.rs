@@ -468,8 +468,6 @@ pub(crate) struct Inner {
     pub relay_status: Mutex<std::collections::HashMap<String, bool>>,
     /// Fast path sessions and negotiation (`fast`).
     pub fast: fast::Fast,
-    /// A persona fetches often until then (ms; its group is on screen).
-    pub focus_until: std::sync::atomic::AtomicU64,
     /// A persona runs an onion service for its group (Mixed or Tor transport,
     /// docs/GROUPS.md §8.1); see [`Inner::listens`].
     pub persona_direct: std::sync::atomic::AtomicBool,
@@ -862,9 +860,6 @@ impl Core {
         let lock = lock_data_dir(&cfg.data_dir)?;
         let mut store = unlock(&cfg.data_dir, &cfg.secret)?;
         let persona = store.is_persona()?;
-        if persona {
-            store.set_send_delay(Some(persona::send_delay));
-        }
         let persona_direct = persona && group_ops::wants_onion(store.group()?.as_ref());
         let relay_access = store.relay_access()?.into_iter().map(|(a, c, r)| (a, (c, r))).collect();
         let hlc = Hlc::new(store.max_hlc()?);
@@ -936,7 +931,6 @@ impl Core {
             mailbox_run: tokio::sync::Mutex::new(()),
             relay_status: Mutex::new(Default::default()),
             fast: fast::Fast::new(),
-            focus_until: Default::default(),
             persona_direct: std::sync::atomic::AtomicBool::new(persona_direct),
             started: Default::default(),
             group_clock_skew: Default::default(),
