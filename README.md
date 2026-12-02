@@ -278,7 +278,7 @@ Next:
 - Android and iOS app shells (UniFFI bindings, platform key stores, background fetch);
 - onion client authorization once it is stable in Arti;
 - reproducible builds for more platforms;
-- an English TUI.
+- group chats where every group gets its own disposable identity and relays see only one-to-one traffic (design: [docs/GROUPS.md](docs/GROUPS.md)).
 
 ## Contributing and security
 

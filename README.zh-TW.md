@@ -276,7 +276,7 @@ M1–M7 全部完成：CLI 傳訊、Argon2id 與更換密碼、relay 信箱、Ar
 - Android 與 iOS App（UniFFI 綁定、平台金鑰庫、背景收信）；
 - Arti 的 onion client authorization 穩定後啟用；
 - 更多平台的可重現建置；
-- 英文版 TUI。
+- 群組聊天：每個群組使用專屬、用完即丟的虛擬身分，relay 只看到一對一流量（設計：[docs/zh-TW/GROUPS.md](docs/zh-TW/GROUPS.md)）。
 
 ## 貢獻與安全
 
