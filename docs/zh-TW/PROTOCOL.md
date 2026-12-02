@@ -134,6 +134,7 @@ Content =
   GroupText { group_id, roster: RosterRef, seq, text }
   GroupLeave(Leave)                         │
   GroupFile { group_id, roster, seq, file } │
+  GroupOffer { group_id, name, code }       │
   GroupProposal(Proposal)                   │
   GroupBallot(Ballot)                       ┘
 FastOffer   { session: [u8;16], cert: QUIC 憑證的 SHA-256, candidates: [FastCandidate]（≤ 16）, expires_ms }
@@ -312,6 +313,7 @@ Card        { list: DeviceList, devices: [DeviceInfo] }
 | `GroupCards`、`GroupHello` | 來自成員 |
 | `GroupText { roster: RosterRef, text }` | 我們是成員；寄件人是成員，未被停權、未離開、未被禁言；文字 ≤ 16 KiB。`RosterRef` 較新或不同時，向寄件人要它的名冊 |
 | `GroupFile { roster, file }` | 同 `GroupText`，且 `file.size` ≤ 群組設定的 `file_max_mib`；檔案區塊是寄件帳號的一般 `FileChunk`，檔案屬於群組的對話 |
+| `GroupOffer { name, code }` | 來自成員，且我們仍是成員；`code`（≤ 8 KiB）是有效的群組邀請碼。顯示給使用者，由他決定是否用新的虛擬身分加入 |
 | `GroupLeave(Leave)` | 簽章有效，且是寄件人自己的離開聲明。能簽署的管理員會立刻把該成員移出 |
 
 **新增的授權情況**（§4.3）：虛擬身分接受兌換了它某個群組邀請碼的陌生帳號（每個 token 依帳號計數，上限 `max_uses`），或是名冊上未被停權的成員。這類聯絡人以名冊上的名稱命名。成員之間雙向建立 session：新成員對 `Welcome` 裡的每張名片送 `GroupHello`，每位成員也對新成員的名片送；哪一則在收件人已有名冊之後送達，就由哪一則建立 session。

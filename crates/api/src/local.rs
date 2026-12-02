@@ -287,6 +287,10 @@ impl Api for Local {
         Ok(self.core.group_set_direct(on).await?)
     }
 
+    async fn group_offer(&self, code: &str, names: Vec<String>) -> Result<usize> {
+        Ok(self.core.group_offer(code, names).await?)
+    }
+
     async fn group_send_file(&self, name: &str, data: Vec<u8>) -> Result<FileInfo> {
         Ok(self.core.group_send_file(name, data).await?)
     }

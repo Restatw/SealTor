@@ -296,6 +296,13 @@ pub enum Event {
         size: u64,
         sent_at_ms: u64,
     },
+    /// A member started a new group and invites us; join it with
+    /// [`Core::join_group`] (from a new persona).
+    GroupOffer {
+        from: String,
+        group: String,
+        code: String,
+    },
     /// Messages from a member's device stayed missing (lost on the way).
     GroupGap {
         from: String,

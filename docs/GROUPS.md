@@ -211,7 +211,7 @@ A new member sees only what is sent after they join, because nothing is stored c
 
 ### 7.3 Starting a new group with the same members
 
-Every member is already a contact of every other member. So any member can start a new group with the members it chooses: the new roster and `Welcome` go directly to them, with no invite code and no admin. The new roster starts its own order, with the starter at rank 1 and the others in their old order. This is the way out of an abusive admin, a senior who vetoes everything, or a group stuck on inactive voters, and it is cheap.
+Every member is already a contact of every other member. So any member can start a new group and invite the members it chooses (`/group fork`): it makes the new group with a new persona, and sends the new group's invite through the old group, privately, to those members (`GroupOffer`), with no admin involved. Each of them joins with a new persona of its own, like any newcomer (a persona has one group), and the new roster starts its own order, with the starter at rank 1. This is the way out of an abusive admin, a senior who vetoes everything, or a group stuck on inactive voters, and it is cheap.
 
 ### 7.4 What admins can and cannot do
 
@@ -305,5 +305,5 @@ Every member is already a contact of every other member. So any member can start
 | 1 | Personas: several profiles in one daemon, switching in the TUI, persona lanes, schedules, coarse clock and neutral device names, adding personas to the user's other devices, deletion. **Done.** |
 | 2 | Groups with text: invites (`Auto`/`Manual`, `max_uses`), roster with admins and ranks, `Welcome` and automatic sessions, sending to everyone with random delays, muting, suspending and leaving, catching up on missed rosters, split detection, name fingerprints. Up to 50 members. **Done**, with these limits: only the device a persona was created or joined on signs (invites, admin actions, leaving); a suspended member is dropped by the next admin change after the week, not on a timer; when two admins change the roster at once, the losing admin is told and redoes the change by hand; after leaving, the persona stays (read-only) until deleted. |
 | 2b | Transport per group (`Relay`, `Mixed`, `Tor`) shown in invites, personas' own onion services in Mixed and Tor groups, remembering unreachable devices, fast fetching while a group is shown, relays chosen per persona when creating or joining, suggested relays in invites, one-relay-at-random deposits. **Done except the one-relay-at-random deposits.** |
-| 3 | Votes, vetoes and freezing, appeals of suspensions, files in groups, local block, gap detection, a new group with the same members. |
+| 3 | Votes, vetoes and freezing, appeals of suspensions, files in groups, local block, gap detection, a new group with the same members. **Done.** A freeze lifts the frozen admin's suspensions but not its mutes (§6.1). |
 | Later | Named personas shared by several groups; private messages between members; larger groups (Sender Keys or MLS). |

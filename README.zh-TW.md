@@ -162,6 +162,9 @@ daemon 和 TUI 會讓所有虛擬身分保持在線；目前沒在看的帳號�
 /group join <邀請碼> bob          # 以「bob」的名義加入（新的虛擬身分；等管理員放行）
 /group                            # 成員、管理員、禁言狀態；名字旁的圖案是金鑰指紋
 /group mute bob 60 · /group remove bob · /group approve dee · /group leave    # 見 /group help
+/group propose admin bob · /group vote <編號> yes|veto · /group proposals     # 投票：三分之二，被否決後六分之五
+/group fork ann 新讀書會          # 另開新群組，邀請碼私下寄給這個群組的成員
+/block bob                        # 在這台裝置上丟棄 bob 的訊息（他看不出來）
 ```
 
 在群組的虛擬身分裡直接打字，就會傳給所有成員。每份副本各自送出，所以 relay 看到的和一對一訊息一樣。

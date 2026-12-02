@@ -486,6 +486,7 @@ pub(crate) fn refusal(
             | C::GroupHello { .. }
             | C::GroupText { .. }
             | C::GroupFile { .. }
+            | C::GroupOffer { .. }
             | C::GroupLeave(_)
     );
     if !group_content {
@@ -563,6 +564,17 @@ pub(crate) fn refusal(
                     Some(m) if m.muted(clock(inner)) => Some("member muted"),
                     Some(_) => None,
                 }
+            }
+        }
+        C::GroupOffer { group_id, name, code } => {
+            if wrong(group_id) || member.is_none() || g.state != MEMBER {
+                Some("offer from outside the group")
+            } else if !group::valid_name(name, group::MAX_GROUP_NAME_CHARS) || code.len() > 8 * 1024 {
+                Some("invalid offer")
+            } else if GroupInvite::decode(code, crate::now_ms()).is_err() {
+                Some("offer with an invalid invite")
+            } else {
+                None
             }
         }
         C::GroupLeave(l) => {
@@ -677,6 +689,16 @@ fn apply_now(
             for card in cards {
                 add_member(s, inner, &current, card, now)?;
             }
+        }
+        Content::GroupOffer { name, code, .. } => {
+            let from = latest(s, &gid)?
+                .and_then(|r| r.member_by_id(account).map(|(_, m)| m.name.clone()))
+                .unwrap_or_default();
+            events.push(Event::GroupOffer {
+                from,
+                group: name.clone(),
+                code: code.clone(),
+            });
         }
         Content::GroupCards { cards, .. } => {
             if let Some(r) = latest(s, &gid)? {
@@ -1208,6 +1230,43 @@ impl Core {
             })
             .await?;
         self.queue_file(gid, targets, name, data, true).await
+    }
+
+    /// Offers members of this group (`names`, or all if empty) an invite to
+    /// another group, made by another persona of ours (docs/GROUPS.md §7.3).
+    /// Returns how many members it went to.
+    pub async fn group_offer(&self, code: &str, names: Vec<String>) -> Result<usize> {
+        self.persona_only()?;
+        let gi = GroupInvite::decode(code, crate::now_ms())?;
+        let code = code.trim().to_owned();
+        let inner = self.inner.clone();
+        let n = self
+            .inner
+            .db_core(move |s| {
+                let (g, r) = joined(s)?;
+                let me = my_key(&inner);
+                for n in &names {
+                    if r.member_by_name(n).is_none() {
+                        return Err(CoreError::UnknownMember(n.clone()));
+                    }
+                }
+                let chosen = |m: &Member| names.is_empty() || names.contains(&m.name);
+                let count = r.body.members.iter().filter(|m| m.account != me && chosen(m)).count();
+                let mut targets = devices_of(s, &r, &me, chosen)?;
+                // Not to our own other devices: the offer is for the others.
+                let own = e2ee::own_devices(s)?;
+                targets.retain(|d| !own.contains(d));
+                let offer = Content::GroupOffer {
+                    group_id: g.group_id,
+                    name: gi.name,
+                    code,
+                };
+                queue(s, &inner, &g.group_id, &targets, &offer, crate::now_ms())?;
+                Ok(count)
+            })
+            .await?;
+        self.inner.outbox_wake.notify_one();
+        Ok(n)
     }
 
     /// The group's files, oldest first.

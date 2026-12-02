@@ -35,6 +35,7 @@ break compatibility).
 
 - Group chats, phase 2 of [docs/GROUPS.md](docs/GROUPS.md): text groups of up to 50 members, each group in its own persona. Group invites for several people (automatic or approved by an admin), a signed roster in joining order, members who become contacts of each other automatically, and messages sent to every member separately. Admins mute (up to 24 hours) and suspend members who joined after them (at most 5 a day; removed for good after a week); members leave with a signed leave; rosters missed are fetched from whoever writes next; key fingerprints next to member names. `/group` in the TUI; group requests in the daemon protocol. Database schema v13.
 
+- `/group fork <my name> <new group>` starts a new group with the same members (or `--only a,b`): its invite goes privately to them through the old group, no admin involved; each joins with a new persona. The way out of an abusive admin or a stuck group.
 - Groups tell you when messages are missing: every device numbers its group messages, and numbers that stay missing for an hour are reported as "N messages from X are missing".
 - Files in groups: `/file` in a group's conversation sends to every member, up to the group's limit (`file_max_mib`, 2 MiB by default, changed by a vote); `/files` and `/save` work there too.
 - `/block <name>` and `/unblock <name>` (TUI; contacts and group members alike): messages and files from a blocked account are acknowledged but dropped on this device, so the sender cannot tell; group rosters and votes still count.

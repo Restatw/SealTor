@@ -134,6 +134,9 @@ pub trait Api: Send + Sync {
     async fn group_leave(&self) -> Result<()>;
     /// Our own onion service in a group with direct connections.
     async fn group_set_direct(&self, on: bool) -> Result<()>;
+    /// Sends members of this group (`names`, or everyone) an invite to
+    /// another group. Returns how many.
+    async fn group_offer(&self, code: &str, names: Vec<String>) -> Result<usize>;
     /// A file for every member (up to the group's limit).
     async fn group_send_file(&self, name: &str, data: Vec<u8>) -> Result<FileInfo>;
     async fn group_files(&self) -> Result<Vec<FileInfo>>;

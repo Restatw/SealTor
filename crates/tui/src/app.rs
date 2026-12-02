@@ -596,6 +596,16 @@ impl App {
                     tr!("{voter} 同意提案 {id}", "{voter} voted yes on proposal {id}")
                 });
             }
+            Event::GroupOffer { from, group, code } => {
+                let (from, group) = (clean(&from), clean(&group));
+                self.lines(vec![
+                    commands::ok(tr!(
+                        "{from} 用同一批成員開了新群組「{group}」並邀請你。要加入：/group join <下面的邀請碼> <你的名字>（會用新的虛擬身分）",
+                        "{from} started a new group \"{group}\" with the same members and invites you. To join: /group join <the code below> <your name> (with a new persona)"
+                    )),
+                    commands::code(code),
+                ]);
+            }
             Event::GroupGap { from, missing } => {
                 let from = clean(&from);
                 self.warn(tr!(

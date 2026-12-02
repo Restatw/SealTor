@@ -527,10 +527,14 @@ pub async fn persona(accounts: &dyn Accounts, current: Option<&str>, rest: &str)
     Ok(out)
 }
 
-const GROUP_HELP: [[&str; 2]; 16] = [
+const GROUP_HELP: [[&str; 2]; 17] = [
     ["/group", "/group"],
     ["/group new <我的名字> <群組名稱>", "/group new <my name> <group name>"],
     ["/group join <邀請碼> <我的名字>", "/group join <code> <my name>"],
+    [
+        "/group fork <我的名字> <新群組名稱>",
+        "/group fork <my name> <new group name>",
+    ],
     ["/group invite [人數] [manual]", "/group invite [uses] [manual]"],
     ["/group mute <名字> [分鐘]", "/group mute <name> [minutes]"],
     ["/group unmute <名字>", "/group unmute <name>"],
@@ -546,7 +550,7 @@ const GROUP_HELP: [[&str; 2]; 16] = [
     ["/group leave", "/group leave"],
 ];
 
-const GROUP_HELP_TEXT: [[&str; 2]; 16] = [
+const GROUP_HELP_TEXT: [[&str; 2]; 17] = [
     ["成員、管理員、禁言與停權狀態", "members, admins, mutes and suspensions"],
     [
         "建立群組：新的虛擬身分，你是管理員",
@@ -555,6 +559,10 @@ const GROUP_HELP_TEXT: [[&str; 2]; 16] = [
     [
         "用邀請碼加入：新的虛擬身分，等管理員放行",
         "join with a code: a new persona, wait for an admin",
+    ],
+    [
+        "用同一批成員另開新群組（--only a,b 只邀部分人），邀請碼私下寄給他們",
+        "a new group with the same members (--only a,b for some), the invite sent to them privately",
     ],
     [
         "管理員：邀請碼（預設 1 人；manual 要逐一核准）",
@@ -794,9 +802,28 @@ pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result
                 "numbers are the joining order (earlier is more senior); the symbols are key fingerprints: same-looking names with different symbols are different people"
             )));
         }
-        "new" => {
+        "new" | "fork" => {
             let mut words: Vec<String> = arg.split_whitespace().map(str::to_owned).collect();
             let relay_flag = take_flag(&mut words, "--relay");
+            // fork: the members of this group (or --only a,b) are invited too.
+            let only: Vec<String> = take_flag(&mut words, "--only")
+                .map(|l| {
+                    l.split(',')
+                        .map(|n| n.trim().to_owned())
+                        .filter(|n| !n.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let invitees = if sub == "fork" {
+                let g = api.group_info().await?.context(trs!(
+                    "/group fork 要在群組的虛擬身分裡使用",
+                    "/group fork works from a group's persona"
+                ))?;
+                let others = g.members.iter().filter(|m| !m.me && !m.suspended).count();
+                Some(if only.is_empty() { others } else { only.len() })
+            } else {
+                None
+            };
             let transport = match take_flag(&mut words, "--mode").as_deref() {
                 None | Some("relay") => GroupTransport::Relay,
                 Some("mixed") => GroupTransport::Mixed,
@@ -830,6 +857,14 @@ pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result
                 "已建立群組「{name}」，用的是新的虛擬身分。/group invite 產生邀請碼",
                 "started the group \"{name}\" with a new persona. /group invite makes an invite"
             )));
+            if let Some(n) = invitees.filter(|n| *n > 0) {
+                let code = a.group_invite(n.min(50) as u8, false).await?;
+                let sent = api.group_offer(&code, only.clone()).await?;
+                lines.push(ok(tr!(
+                    "已把新群組的邀請碼私下寄給舊群組的 {sent} 位成員（不經過管理員）",
+                    "sent the new group's invite privately to {sent} member(s) of the old group (no admin involved)"
+                )));
+            }
             let mode = transport_name(transport);
             lines.push(dim(tr!(
                 "傳輸方式：{mode}（建立後只能由成員投票修改）。其他選項：--mode relay|mixed|tor",

@@ -440,9 +440,12 @@ async fn votes_vetoes_and_freezes() {
         "everyone has the proposal",
         &mut [&mut ann, &mut bob, &mut cat, &mut dan],
         |x| {
-            x[1..3]
-                .iter()
-                .all(|y| got(y, |e| matches!(e, Event::GroupProposed { .. })))
+            x[1..3].iter().all(|y| {
+                got(
+                    y,
+                    |e| matches!(e, Event::GroupProposed { proposal } if proposal.id == p.id),
+                )
+            })
         },
     )
     .await;
@@ -735,4 +738,48 @@ async fn files_go_to_every_member() {
         assert_eq!((name.as_str(), got), ("notes.txt", data.clone()));
     }
     assert_eq!(bob.p.group_files().await.unwrap()[0].message_id, sent.message_id);
+}
+
+/// A new group with the same members: its invite goes to them through the
+/// old group, no admin involved (docs/GROUPS.md §7.3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_group_with_the_same_members() {
+    let relay = start_relay().await;
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut ann = person(dirs[0].path(), &relay).await;
+    let mut bob = person(dirs[1].path(), &relay).await;
+    ann.p.create_group("old", "ann", Transport::Relay).await.unwrap();
+    let code = ann.p.group_invite(1, false).await.unwrap();
+    bob.p.join_group(&code, "bob").await.unwrap();
+    until("bob is in", &mut [&mut ann, &mut bob], |p| {
+        got(p[1], |e| matches!(e, Event::GroupJoined { .. }))
+    })
+    .await;
+    // Bob, a plain member, starts the new group with another persona.
+    let mut bob2 = person(dirs[2].path(), &relay).await;
+    bob2.p.create_group("new", "bob", Transport::Relay).await.unwrap();
+    let new_code = bob2.p.group_invite(1, false).await.unwrap();
+    assert!(bob.p.group_offer(&new_code, vec!["nobody".into()]).await.is_err());
+    assert_eq!(bob.p.group_offer(&new_code, vec![]).await.unwrap(), 1);
+    until("ann gets the offer", &mut [&mut ann, &mut bob], |p| {
+        got(
+            p[0],
+            |e| matches!(e, Event::GroupOffer { from, group, .. } if from == "bob" && group == "new"),
+        )
+    })
+    .await;
+    let offered = ann
+        .events
+        .iter()
+        .find_map(|e| match e {
+            Event::GroupOffer { code, .. } => Some(code.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let mut ann2 = person(dirs[3].path(), &relay).await;
+    ann2.p.join_group(&offered, "ann").await.unwrap();
+    until("ann is in the new group", &mut [&mut ann2, &mut bob2], |p| {
+        got(p[0], |e| matches!(e, Event::GroupJoined { group } if group == "new"))
+    })
+    .await;
 }

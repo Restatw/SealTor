@@ -162,6 +162,12 @@ pub(crate) enum Content {
     GroupProposal(crate::vote::Proposal),
     /// A yes vote or a veto on a proposal.
     GroupBallot(crate::vote::Ballot),
+    /// A member starts a new group and invites us (docs/GROUPS.md §7.3).
+    GroupOffer {
+        group_id: [u8; 16],
+        name: String,
+        code: String,
+    },
     /// A file for the group; its chunks are ordinary `FileChunk`s.
     GroupFile {
         group_id: [u8; 16],

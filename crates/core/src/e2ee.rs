@@ -765,6 +765,7 @@ fn accept(
         | Content::GroupWelcome { .. }
         | Content::GroupCards { .. }
         | Content::GroupHello { .. }
+        | Content::GroupOffer { .. }
         | Content::GroupLeave(_)) => crate::group_ops::apply(s, inner, sender, &account, c, now, &mut events)?,
         Content::Text(_) | Content::SentText { .. } | Content::Link(_) => {}
     }

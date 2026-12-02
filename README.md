@@ -163,6 +163,9 @@ Every group gets its own persona, so the members never learn your real account, 
 /group join <code> bob            # join as "bob" (a new persona; an admin lets you in)
 /group                            # members, admins, mutes; symbols next to names are key fingerprints
 /group mute bob 60 · /group remove bob · /group approve dee · /group leave    # see /group help
+/group propose admin bob · /group vote <id> yes|veto · /group proposals       # votes: two-thirds, five-sixths after a veto
+/group fork ann New club          # a new group; its invite goes privately to this group's members
+/block bob                        # drop bob's messages on this device (he cannot tell)
 ```
 
 In a group's persona, just type to write to every member. Each copy is sent on its own, so a relay sees the same as for one-to-one messages.
