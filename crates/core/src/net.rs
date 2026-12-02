@@ -617,8 +617,12 @@ async fn put_all(inner: &Arc<Inner>, mb: &ContactMailbox, msgs: &[&Outgoing]) ->
         write_frame(&mut s, &put).await?;
         match timeout(REPLY_TIMEOUT, read_frame(&mut s)).await?? {
             Some(Frame::MailboxPutOk) => ok.push(o.message_id),
-            // e.g. mailbox full: skip this message, it stays queued for retry.
-            Some(Frame::Error { reason }) => tracing::debug!("relay rejected a message: {reason}"),
+            // e.g. mailbox full or not registered yet: this message and the
+            // ones after it stay queued for retry, so none overtakes it.
+            Some(Frame::Error { reason }) => {
+                tracing::debug!("relay rejected a message: {reason}");
+                break;
+            }
             _ => return Err("unexpected reply to put".into()),
         }
     }

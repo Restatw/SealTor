@@ -232,6 +232,7 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
 - 舊信箱繼續讀取 24 小時，之後送 `MailboxClose` 並從本機刪除。
 - relay 端：`MailboxFetch` 註冊或續約信箱（租約 30 天）；投遞到未註冊或租約過期的信箱一律拒絕。
 - 線路：取信、確認和關閉自己的某個信箱時，使用該信箱專屬的 Tor 線路（隔離鍵為 `fetch`、relay、mailbox_id）；存信時每個目標信箱各用一條（`deposit`、relay、mailbox_id）；直連則每個位址各用一條。隔離鍵不同的連線永遠不會共用線路。
+- 送往同一台裝置的訊息依序送出（依 HLC）：同一台裝置有較早的訊息在等重試時，較晚的都不送；relay 拒收某一則時，這一輪就不再存入它之後的訊息。因此即將被連結的裝置一定會先收到 `Link`（§4.2），才收到帳號的其他訊息；否則它會把那些訊息當成陌生人寄來的而拒收。
 - 虛擬身分（GROUPS.md §3）存信時每台 relay 只用一條線路（`persona-deposit`、虛擬身分帳號 id、relay），而不是每個目標信箱一條；取信同上。虛擬身分沒有 onion 位址、不用快速通道，每 1–3 分鐘隨機取信一次（第一次在隨機 0–60 秒後），每筆新的 outbox 項目第一次送出前隨機延遲 0–30 秒。
 - 虛擬身分 `Payload` 中的 `sent_at_ms` 會向下取整到分鐘，`hlc` 為 `(該分鐘 << 16) | (counter & 0xffff)`。
 

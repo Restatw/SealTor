@@ -1621,7 +1621,11 @@ impl Store {
 
     // ---------------- outbox ----------------
 
-    /// Outbox entries whose retry time has come and whose device has a known address.
+    /// Outbox entries whose retry time has come and whose device has a known
+    /// address or mailbox, oldest first. Each device gets its messages in
+    /// order: while an earlier one waits for its retry, the later ones wait
+    /// too (a device about to be linked must get the `Link` before anything
+    /// else of the account, or it refuses the rest for good).
     pub fn due_outbox(&self, now_ms: u64, limit: u32) -> Result<Vec<OutboxItem>> {
         let sql = format!(
             "SELECT {}, o.target_device, d.address, o.attempts, o.sealed, c.is_self, o.olm_inner
@@ -1632,6 +1636,11 @@ impl Store {
              WHERE o.next_attempt_ms <= ?1
                AND (d.address IS NOT NULL
                     OR EXISTS (SELECT 1 FROM contact_mailboxes cm WHERE cm.device_id = o.target_device))
+               -- In order per device: nothing overtakes an earlier message still waiting.
+               AND NOT EXISTS (SELECT 1 FROM outbox o2 JOIN messages m2 ON m2.message_id = o2.message_id
+                               WHERE o2.target_device = o.target_device
+                                 AND m2.hlc < m.hlc
+                                 AND o2.next_attempt_ms > ?1)
              ORDER BY m.hlc
              LIMIT ?2",
             Self::MSG_COLS
@@ -1929,6 +1938,35 @@ mod tests {
 
         s.mark_delivered(&id, &peer_dev).unwrap();
         assert!(s.due_outbox(1000, 10).unwrap().is_empty());
+
+        // Per device in order: a later message waits while an earlier one does.
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        for (id, hlc) in [(first, 200 << 16), (second, 201 << 16)] {
+            s.insert_outgoing(
+                MessageKind::Text,
+                id,
+                &peer,
+                &me.account_id,
+                &me.device_id,
+                b"x",
+                200,
+                hlc,
+                &[peer_dev],
+            )
+            .unwrap();
+        }
+        s.mark_attempt_failed(&first, &peer_dev, 900).unwrap();
+        assert!(
+            s.due_outbox(300, 10).unwrap().is_empty(),
+            "the second does not overtake"
+        );
+        let due: Vec<Uuid> = s
+            .due_outbox(900, 10)
+            .unwrap()
+            .iter()
+            .map(|i| i.message.message_id)
+            .collect();
+        assert_eq!(due, [first, second]);
         assert_eq!(s.history(&peer, 10).unwrap()[0].state, MessageState::Delivered);
     }
 

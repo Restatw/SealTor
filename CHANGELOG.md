@@ -31,6 +31,8 @@ break compatibility).
 - A message for a device with mailboxes on several relays was deposited as the same envelope on each, so relays comparing what they hold could tell those mailboxes belong to one device. Every deposit, retry and direct attempt now gets its own sealed-sender envelope (a fresh ephemeral key around the same Olm message; the ratchet still advances once). Receivers need no change. Database schema v11.
 - All connections to one relay shared a Tor circuit, so the relay could tell that the owner of a mailbox was also the one depositing into other mailboxes there, which reveals who talks to whom despite sealed sender. Each of our mailboxes is now fetched over its own circuit and each target mailbox gets its own circuit for deposits (Arti stream isolation).
 
+- Linking a device could lose contacts: when the `Link` to the new device had to be retried (for example, its relay mailbox was not registered yet), messages queued after it could arrive first, and the new device, not yet part of the account, refused them for good. It then never learned those contacts, and they never learned it. Messages to one device are now always sent in order: none overtakes an earlier one waiting for a retry, and a relay refusing one stops the deposits after it. This made the private-Tor end-to-end test fail now and then.
+
 ### Changed
 
 - Daemon protocol version 2: a request can name a persona (`"persona"`), events carry the persona they belong to (`{"event":{"persona":…,"event":…}}`), and there are `personas`, `create_persona` and `delete_persona` requests. Front ends must be updated together with the daemon.

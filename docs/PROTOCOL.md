@@ -252,6 +252,7 @@ Content restrictions:
 - Retired mailboxes are still read for 24 hours, then closed with `MailboxClose` and deleted locally.
 - Relay side: `MailboxFetch` registers or renews a mailbox (30-day lease); deposits to unregistered or expired mailboxes are refused.
 - Circuits: fetching, acking and closing one of our mailboxes uses a Tor circuit of its own (isolation key `fetch`, relay, mailbox_id); deposits use one circuit per target mailbox (`deposit`, relay, mailbox_id); direct connections one per address. Connections with different keys never share a circuit.
+- Messages to one device leave in order (by HLC): none is sent while an earlier one for the same device waits for its retry, and when a relay refuses a deposit, the ones after it are not deposited in that round. A device about to be linked thus always gets the `Link` (§4.2) before anything else of the account, which it would otherwise refuse as coming from a stranger.
 - Personas (GROUPS.md §3) deposit over one circuit per relay (`persona-deposit`, persona account id, relay) instead of one per target mailbox; fetching is as above. They have no onion address and no fast path, fetch every 1–3 minutes at random (first fetch after a random 0–60 s), and give every new outbox row a random first-attempt delay of 0–30 s.
 - In a persona's `Payload`, `sent_at_ms` is rounded down to the minute and `hlc` is `(that minute << 16) | (counter & 0xffff)`.
 
