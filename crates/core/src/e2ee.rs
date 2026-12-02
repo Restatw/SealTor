@@ -277,6 +277,7 @@ pub(crate) fn seal(s: &mut Store, inner: &Inner, item: &OutboxItem, now: u64) ->
             }
         }
         MessageKind::Control => postcard::from_bytes(&m.body)?,
+        MessageKind::File if let Some(c) = crate::group_ops::outgoing_file(s, inner, m, &dev_account)? => c,
         MessageKind::File => {
             let file_id = file_id_of(&m.body)?;
             let meta = s
@@ -631,10 +632,12 @@ fn accept(
         {
             refuse!("sync message from another account")
         }
-        Content::File(f) | Content::SentFile { file: f, .. } if !files::valid_offer(f) => {
+        Content::File(f) | Content::SentFile { file: f, .. } | Content::GroupFile { file: f, .. }
+            if !files::valid_offer(f) =>
+        {
             refuse!("invalid file description")
         }
-        Content::File(f) | Content::SentFile { file: f, .. }
+        Content::File(f) | Content::SentFile { file: f, .. } | Content::GroupFile { file: f, .. }
             if s.file(&account, &f.file_id)?.is_some_and(|x| x.meta.is_some()) =>
         {
             refuse!("file id already used")
@@ -722,8 +725,8 @@ fn accept(
             }
         }
         // From a blocked account: acknowledged, never kept (below).
-        Content::File(_) | Content::FileChunk { .. } if blocked => {}
-        Content::File(f) | Content::SentFile { file: f, .. } => {
+        Content::File(_) | Content::FileChunk { .. } | Content::GroupFile { .. } if blocked => {}
+        Content::File(f) | Content::SentFile { file: f, .. } | Content::GroupFile { file: f, .. } => {
             s.set_file_meta(&account, &f.file_id, &files::meta_of(f), now)?;
         }
         Content::FileChunk { file_id, index, data } => s.put_file_chunk(&account, file_id, *index, data, now)?,
@@ -773,7 +776,13 @@ fn accept(
     let from = s.contact_by_account(&account)?.map(|c| c.name).unwrap_or_default();
     let (peer, outgoing, kind, body) = match &payload.content {
         // Kept only to recognize redeliveries; nothing is shown.
-        Content::Text(_) | Content::File(_) | Content::FileChunk { .. } | Content::GroupText { .. } if blocked => {
+        Content::Text(_)
+        | Content::File(_)
+        | Content::FileChunk { .. }
+        | Content::GroupText { .. }
+        | Content::GroupFile { .. }
+            if blocked =>
+        {
             (account, false, MessageKind::Control, Vec::new())
         }
         Content::Text(t) => {
@@ -824,6 +833,17 @@ fn accept(
         }
         // Kept only to recognize redeliveries; the data is in the file.
         Content::FileChunk { .. } => (account, false, MessageKind::FileChunk, Vec::new()),
+        Content::GroupFile { group_id, roster, file } => {
+            let name = crate::group_ops::text(s, inner, sender, &account_pub, roster, &mut events)?;
+            events.push(Event::GroupFileReceived {
+                from: name,
+                message_id: payload.message_id,
+                name: file.name.clone(),
+                size: file.size,
+                sent_at_ms: payload.sent_at_ms,
+            });
+            (*group_id, false, MessageKind::File, file.file_id.to_vec())
+        }
         Content::GroupText { group_id, roster, text } => {
             let name = crate::group_ops::text(s, inner, sender, &account_pub, roster, &mut events)?;
             events.push(Event::GroupMessage {
@@ -857,7 +877,7 @@ fn accept(
     )?;
     // The last piece of a file (description or chunk) completes it.
     let file = match &payload.content {
-        Content::File(f) | Content::SentFile { file: f, .. } => Some(f.file_id),
+        Content::File(f) | Content::SentFile { file: f, .. } | Content::GroupFile { file: f, .. } => Some(f.file_id),
         Content::FileChunk { file_id, .. } => Some(*file_id),
         _ => None,
     };

@@ -287,6 +287,14 @@ impl Api for Local {
         Ok(self.core.group_set_direct(on).await?)
     }
 
+    async fn group_send_file(&self, name: &str, data: Vec<u8>) -> Result<FileInfo> {
+        Ok(self.core.group_send_file(name, data).await?)
+    }
+
+    async fn group_files(&self) -> Result<Vec<FileInfo>> {
+        Ok(self.core.group_files().await?)
+    }
+
     async fn group_propose(&self, motion: MotionRequest) -> Result<ProposalInfo> {
         Ok(self.core.group_propose(motion).await?)
     }

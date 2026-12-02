@@ -160,6 +160,12 @@ pub(crate) enum Content {
     GroupProposal(crate::vote::Proposal),
     /// A yes vote or a veto on a proposal.
     GroupBallot(crate::vote::Ballot),
+    /// A file for the group; its chunks are ordinary `FileChunk`s.
+    GroupFile {
+        group_id: [u8; 16],
+        roster: crate::group::RosterRef,
+        file: FileOffer,
+    },
 }
 
 /// A member's devices, for other members to reach it: its signed device

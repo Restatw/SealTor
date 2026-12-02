@@ -1223,7 +1223,11 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let f = api.send_file(&to, &name, data).await?;
+            let f = if to == GROUP_CHAT {
+                api.group_send_file(&name, data).await?
+            } else {
+                api.send_file(&to, &name, data).await?
+            };
             out.push(Out::Entries(vec![Entry::Msg {
                 time: now_ms(),
                 who: Who::Me,
@@ -1240,7 +1244,11 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                 .map(str::to_owned)
                 .or(chat)
                 .context(trs!("用法：/files <名字>", "usage: /files <name>"))?;
-            let files = api.files(&name).await?;
+            let files = if name == GROUP_CHAT {
+                api.group_files().await?
+            } else {
+                api.files(&name).await?
+            };
             if files.is_empty() {
                 lines.push(dim(tr!("（和 {name} 之間還沒有檔案）", "(no files with {name} yet)")));
             }
@@ -1277,7 +1285,11 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                 "用法：/save <編號> [目的地]（編號見 /files）",
                 "usage: /save <n> [dest] (numbers from /files)"
             ))?;
-            let files = api.files(&peer).await?;
+            let files = if peer == GROUP_CHAT {
+                api.group_files().await?
+            } else {
+                api.files(&peer).await?
+            };
             let f = files
                 .get(n - 1)
                 .with_context(|| tr!("沒有第 {n} 個檔案（/files 查看）", "there is no file {n} (see /files)"))?;

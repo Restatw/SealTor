@@ -398,6 +398,18 @@ impl Api for RemoteClient {
         self.call(Request::GroupSetDirect { on }).await
     }
 
+    async fn group_send_file(&self, name: &str, data: Vec<u8>) -> Result<FileInfo> {
+        self.call(Request::GroupSendFile {
+            name: name.into(),
+            data,
+        })
+        .await
+    }
+
+    async fn group_files(&self) -> Result<Vec<FileInfo>> {
+        self.call(Request::GroupFiles).await
+    }
+
     async fn group_propose(&self, motion: MotionRequest) -> Result<ProposalInfo> {
         self.call(Request::GroupPropose { motion }).await
     }

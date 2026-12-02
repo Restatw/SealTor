@@ -485,6 +485,7 @@ pub(crate) fn refusal(
             | C::GroupCards { .. }
             | C::GroupHello { .. }
             | C::GroupText { .. }
+            | C::GroupFile { .. }
             | C::GroupLeave(_)
     );
     if !group_content {
@@ -541,12 +542,20 @@ pub(crate) fn refusal(
         C::GroupCards { group_id, .. } | C::GroupHello { group_id } if wrong(group_id) || member.is_none() => {
             Some("not a member of our group")
         }
-        C::GroupText { group_id, text, .. } => {
+        C::GroupText { group_id, .. } | C::GroupFile { group_id, .. } => {
             let gone = leaving(s, &gid)?.iter().any(|l| l.account == *account_pub);
+            let too_big = match content {
+                C::GroupText { text, .. } => text.len() > MAX_TEXT_BYTES,
+                C::GroupFile { file, .. } => {
+                    let max = roster.as_ref().map_or(0, |r| r.body.policy.file_max_mib as u64) * 1024 * 1024;
+                    file.size > max
+                }
+                _ => false,
+            };
             if wrong(group_id) || g.state != MEMBER {
                 Some("not our group")
-            } else if text.len() > MAX_TEXT_BYTES {
-                Some("message too long")
+            } else if too_big {
+                Some("message or file too large for this group")
             } else {
                 match &member {
                     None => Some("not a member of our group"),
@@ -830,6 +839,41 @@ pub(crate) fn outgoing_text(
     }))
 }
 
+/// The content to send for a group file to `device_account`.
+pub(crate) fn outgoing_file(
+    s: &Store,
+    inner: &Inner,
+    m: &StoredMessage,
+    device_account: &AccountId,
+) -> Result<Option<Content>> {
+    if !inner.persona || *device_account == inner.me().account_id {
+        return Ok(None);
+    }
+    let Some(g) = s.group()? else { return Ok(None) };
+    if g.group_id != m.peer_account {
+        return Ok(None);
+    }
+    let r = latest(s, &g.group_id)?.ok_or(CoreError::NoGroup)?;
+    let file_id: [u8; 16] = m.body[..]
+        .try_into()
+        .map_err(|_| CoreError::Internal("bad file message".into()))?;
+    let meta = s
+        .file(&m.sender_account, &file_id)?
+        .and_then(|f| f.meta)
+        .ok_or_else(|| CoreError::Internal("file to send vanished".into()))?;
+    Ok(Some(Content::GroupFile {
+        group_id: g.group_id,
+        roster: r.reference(),
+        file: crate::payload::FileOffer {
+            file_id,
+            name: meta.name,
+            size: meta.size,
+            sha256: meta.sha256,
+            chunks: meta.chunks,
+        },
+    }))
+}
+
 // ------------------------------------------------------------ the API
 
 impl Core {
@@ -1098,6 +1142,47 @@ impl Core {
             .await?;
         self.inner.outbox_wake.notify_one();
         Ok(id)
+    }
+
+    /// Sends a file to every member (at most the group's `file_max_mib`).
+    pub async fn group_send_file(&self, name: &str, data: Vec<u8>) -> Result<crate::FileInfo> {
+        self.persona_only()?;
+        let inner = self.inner.clone();
+        let size = data.len() as u64;
+        let (gid, targets) = self
+            .inner
+            .db_core(move |s| {
+                let (g, r) = joined(s)?;
+                let me = my_key(&inner);
+                let Some((_, mine)) = r.member(&me) else {
+                    return Err(CoreError::GroupLeft);
+                };
+                if mine.suspended.is_some() {
+                    return Err(CoreError::GroupSuspended);
+                }
+                if mine.muted(clock(&inner)) {
+                    return Err(CoreError::GroupMuted);
+                }
+                if size > r.body.policy.file_max_mib as u64 * 1024 * 1024 {
+                    return Err(CoreError::GroupFileTooLarge(r.body.policy.file_max_mib));
+                }
+                let gone: HashSet<_> = leaving(s, &g.group_id)?.into_iter().map(|l| l.account).collect();
+                Ok((g.group_id, devices_of(s, &r, &me, |m| receiving(m, &gone))?))
+            })
+            .await?;
+        self.queue_file(gid, targets, name, data).await
+    }
+
+    /// The group's files, oldest first.
+    pub async fn group_files(&self) -> Result<Vec<crate::FileInfo>> {
+        self.persona_only()?;
+        self.inner
+            .db_core(|s| {
+                let g = s.group()?.ok_or(CoreError::NoGroup)?;
+                let list = s.conversation_files(&g.group_id)?;
+                Ok(list.iter().filter_map(|(m, f)| crate::FileInfo::new(m, f)).collect())
+            })
+            .await
     }
 
     /// The newest `limit` group messages, oldest first, with the sender's

@@ -148,6 +148,8 @@ pub enum CoreError {
     GroupSuspended,
     #[error("this group uses Tor only: without your onion service nobody can reach you")]
     GroupNeedsDirect,
+    #[error("files in this group are limited to {0} MiB")]
+    GroupFileTooLarge(u8),
     #[error("you have an open proposal already; wait until it is counted")]
     ProposalOpen,
     #[error("no proposal {0} (see /group proposals)")]
@@ -285,6 +287,14 @@ pub enum Event {
     /// An admin let us into the group.
     GroupJoined {
         group: String,
+    },
+    /// A member sent the group a file (its data may still be arriving).
+    GroupFileReceived {
+        from: String,
+        message_id: Uuid,
+        name: String,
+        size: u64,
+        sent_at_ms: u64,
     },
     /// A member proposed a change; vote with [`Core::group_vote`].
     GroupProposed {
@@ -1517,6 +1527,18 @@ impl Core {
             return Err(CoreError::FileTooLarge);
         }
         let (c, targets) = self.recipients(contact).await?;
+        self.queue_file(c.account_id, targets, name, data).await
+    }
+
+    /// Queues a file for `targets` in the conversation `peer` (a contact's
+    /// account, or a group): its chunks, then its description.
+    pub(crate) async fn queue_file(
+        &self,
+        peer: [u8; 16],
+        targets: Vec<[u8; 16]>,
+        name: &str,
+        data: Vec<u8>,
+    ) -> Result<FileInfo> {
         let mut file_id = [0u8; 16];
         rand_core::OsRng.fill_bytes(&mut file_id);
         let meta = FileMeta {
@@ -1546,7 +1568,7 @@ impl Core {
                         s.insert_outgoing(
                             MessageKind::FileChunk,
                             Uuid::new_v4(),
-                            &c.account_id,
+                            &peer,
                             &acct,
                             &dev,
                             &body,
@@ -1557,17 +1579,8 @@ impl Core {
                     }
                     s.set_file_status(&acct, &file_id, FileStatus::Complete)?;
                     let hlc = inner.hlc.lock().unwrap().tick(now);
-                    let m = s.insert_outgoing(
-                        MessageKind::File,
-                        id,
-                        &c.account_id,
-                        &acct,
-                        &dev,
-                        &file_id,
-                        now,
-                        hlc,
-                        &targets,
-                    )?;
+                    let m =
+                        s.insert_outgoing(MessageKind::File, id, &peer, &acct, &dev, &file_id, now, hlc, &targets)?;
                     let f = s.file(&acct, &file_id)?.ok_or(CoreError::NoSuchFile)?;
                     FileInfo::new(&m, &f).ok_or(CoreError::NoSuchFile)
                 })

@@ -139,6 +139,7 @@ Content =
   GroupHello { group_id }                   │
   GroupText { group_id, roster: RosterRef, text }
   GroupLeave(Leave)                         │
+  GroupFile { group_id, roster, file }      │
   GroupProposal(Proposal)                   │
   GroupBallot(Ballot)                       ┘
 FastOffer   { session: [u8;16], cert: SHA-256 of the QUIC certificate, candidates: [FastCandidate] (≤ 16), expires_ms }
@@ -348,6 +349,7 @@ Receiver rules (refused otherwise, before any write):
 | `GroupWelcome` | while joining, from the account we joined through; once a member, from an admin |
 | `GroupCards`, `GroupHello` | from a member |
 | `GroupText { roster: RosterRef, text }` | we are a member; the sender is a member, not suspended, not leaving, not muted; text ≤ 16 KiB. A newer or different `RosterRef` makes us ask the sender for its roster |
+| `GroupFile { roster, file }` | as `GroupText`, and `file.size` ≤ the policy's `file_max_mib`; its chunks are ordinary `FileChunk`s of the sender's account, and the file belongs to the group's conversation |
 | `GroupLeave(Leave)` | the signature is valid and the leave is the sender's own. An admin that can sign drops the member at once |
 
 **New authorization case** (§4.3): a persona accepts an unknown account that

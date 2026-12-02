@@ -284,7 +284,12 @@ impl App {
             ev @ (AppEvent::TorProgress { .. } | AppEvent::TorReady) if t.persona.is_none() => {
                 self.app_event(ev);
             }
-            AppEvent::Core(Event::MessageReceived { .. } | Event::FileReceived { .. } | Event::GroupMessage { .. }) => {
+            AppEvent::Core(
+                Event::MessageReceived { .. }
+                | Event::FileReceived { .. }
+                | Event::GroupMessage { .. }
+                | Event::GroupFileReceived { .. },
+            ) => {
                 let label = self.account_label(t.persona.as_deref());
                 *self.elsewhere.entry(t.persona).or_default() += 1;
                 self.flash = Some((
@@ -624,6 +629,27 @@ impl App {
                     time: sent_at_ms,
                     who: Who::Them,
                     peer: from,
+                    body: commands::file_label(&name, size),
+                    status: None,
+                    id: Some(message_id),
+                });
+            }
+            Event::GroupFileReceived {
+                from,
+                message_id,
+                name,
+                size,
+                sent_at_ms,
+            } => {
+                if self.chat.as_deref() != Some(GROUP_CHAT) {
+                    *self.unread.entry(GROUP_CHAT.to_owned()).or_default() += 1;
+                }
+                let label = self.member_label(&from);
+                self.incoming_files.insert(message_id, (label.clone(), name.clone()));
+                self.push(Entry::Msg {
+                    time: sent_at_ms,
+                    who: Who::Them,
+                    peer: label,
                     body: commands::file_label(&name, size),
                     status: None,
                     id: Some(message_id),

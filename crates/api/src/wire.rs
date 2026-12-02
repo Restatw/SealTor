@@ -148,6 +148,12 @@ pub enum Request {
     GroupSetDirect {
         on: bool,
     },
+    GroupSendFile {
+        name: String,
+        #[serde(with = "crate::b64")]
+        data: Vec<u8>,
+    },
+    GroupFiles,
     GroupPropose {
         motion: MotionRequest,
     },
@@ -278,6 +284,8 @@ pub async fn dispatch(api: &dyn Api, req: Request) -> Result<Value, ApiError> {
         R::GroupAdmin { action } => json(api.group_admin(action).await?),
         R::GroupLeave => json(api.group_leave().await?),
         R::GroupSetDirect { on } => json(api.group_set_direct(on).await?),
+        R::GroupSendFile { name, data } => json(api.group_send_file(&name, data).await?),
+        R::GroupFiles => json(api.group_files().await?),
         R::GroupPropose { motion } => json(api.group_propose(motion).await?),
         R::GroupVote { id, veto } => json(api.group_vote(&id, veto).await?),
         R::GroupProposals => json(api.group_proposals().await?),

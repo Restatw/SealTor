@@ -458,6 +458,9 @@ fn print_event(ev: Event) {
         Event::GroupUpdated { changes } => println!("* group roster changed ({} changes)", changes.len()),
         Event::GroupJoinRequest { name } => println!("* {} asks to join the group", clean(&name)),
         Event::GroupJoined { group } => println!("* joined the group {}", clean(&group)),
+        Event::GroupFileReceived { from, name, .. } => {
+            println!("[group] {} sent a file: {}", clean(&from), clean(&name))
+        }
         Event::GroupProposed { proposal } => println!("* {} made a group proposal", clean(&proposal.proposer)),
         Event::GroupBallot { voter, veto, .. } => {
             println!(

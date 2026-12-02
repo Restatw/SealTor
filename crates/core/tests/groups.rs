@@ -687,3 +687,52 @@ async fn a_blocked_member_is_not_heard() {
     })
     .await;
 }
+
+/// Files in a group: to every member, within the group's limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_go_to_every_member() {
+    let relay = start_relay().await;
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut ann = person(dirs[0].path(), &relay).await;
+    let mut bob = person(dirs[1].path(), &relay).await;
+    let mut cat = person(dirs[2].path(), &relay).await;
+    ann.p.create_group("club", "ann", Transport::Relay).await.unwrap();
+    let code = ann.p.group_invite(2, false).await.unwrap();
+    bob.p.join_group(&code, "bob").await.unwrap();
+    cat.p.join_group(&code, "cat").await.unwrap();
+    until("both are in", &mut [&mut ann, &mut bob, &mut cat], |p| {
+        p[1..]
+            .iter()
+            .all(|x| got(x, |e| matches!(e, Event::GroupJoined { .. })))
+    })
+    .await;
+    for _ in 0..40 {
+        if knows(&bob, "cat").await && knows(&cat, "bob").await {
+            break;
+        }
+        round(&mut [&mut ann, &mut bob, &mut cat]).await;
+    }
+    // Over the group's limit (2 MiB by default).
+    assert!(matches!(
+        bob.p.group_send_file("big.bin", vec![0; 2 * 1024 * 1024 + 1]).await,
+        Err(CoreError::GroupFileTooLarge(2))
+    ));
+    let data: Vec<u8> = (0..120_000u32).map(|i| (i * 31) as u8).collect();
+    let sent = bob.p.group_send_file("notes.txt", data.clone()).await.unwrap();
+    until("ann and cat have it whole", &mut [&mut ann, &mut bob, &mut cat], |p| {
+        [0, 2].iter().all(|i| {
+            got(
+                p[*i],
+                |e| matches!(e, Event::GroupFileReceived { from, name, .. } if from == "bob" && name == "notes.txt"),
+            ) && got(p[*i], |e| matches!(e, Event::FileComplete { ok: true, .. }))
+        })
+    })
+    .await;
+    for x in [&ann, &cat] {
+        let files = x.p.group_files().await.unwrap();
+        assert_eq!(files.len(), 1);
+        let (name, got) = x.p.file_data(files[0].message_id).await.unwrap();
+        assert_eq!((name.as_str(), got), ("notes.txt", data.clone()));
+    }
+    assert_eq!(bob.p.group_files().await.unwrap()[0].message_id, sent.message_id);
+}
