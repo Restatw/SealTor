@@ -7,6 +7,9 @@ break compatibility).
 
 ## [Unreleased]
 
+### Changed
+- TUI: groups are conversations like contacts. `/chat #<persona label>` opens a group from any account and writes to it as its persona, without switching to it (`/persona use` stays for the persona's own contacts and settings). The input box names the persona and name you write as, in magenta, and moving between a group and another conversation says who speaks now. Group messages arriving elsewhere are shown with the group's name and counted as `#label(n)`; `/file`, `/files` and `/save` in a group conversation use the group's files; the open group's persona fetches often.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

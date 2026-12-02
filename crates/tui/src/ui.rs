@@ -291,16 +291,29 @@ fn entry_lines(e: &Entry, chat: Option<&str>) -> Vec<Line<'static>> {
 }
 
 fn draw_input(f: &mut Frame, app: &App, area: Rect, rows: Vec<Line<'static>>, cursor: (usize, usize)) {
+    let group = app.chat_group();
     let title = match &app.chat {
+        // A group: always say which persona speaks (docs/GROUPS.md §3).
+        Some(c) if group.is_some() => {
+            let id = group.clone().unwrap_or_default();
+            let g = app.groups.get(&id);
+            let (name, me) = g
+                .map(|g| (sealtor_app::clean(&g.name), sealtor_app::clean(&g.me)))
+                .unwrap_or_default();
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(c.clone(), Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+                Span::raw(format!(" {name} · ")),
+                Span::styled(
+                    tr!("以「{me}」發言（虛擬身分）", "as \"{me}\" (persona)"),
+                    Style::new().fg(Color::Magenta),
+                ),
+                Span::raw(" "),
+            ])
+        }
         Some(c) => Line::from(vec![
             Span::raw(trs!(" 對話：", " chat: ")),
-            Span::styled(
-                match (&app.group, c == crate::app::GROUP_CHAT) {
-                    (Some(g), true) => format!("#{}", sealtor_app::clean(&g.name)),
-                    _ => c.clone(),
-                },
-                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(c.clone(), Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
             Span::raw(if app.fast.contains(c) {
                 trs!(" ⚡ 快速通道 ", " ⚡ fast path ")
             } else {
@@ -312,7 +325,9 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect, rows: Vec<Line<'static>>, cu
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(if app.chat.is_some() {
+        .border_style(Style::new().fg(if group.is_some() {
+            Color::Magenta
+        } else if app.chat.is_some() {
             Color::Cyan
         } else {
             Color::DarkGray

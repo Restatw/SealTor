@@ -169,7 +169,7 @@ Every group gets its own persona, so the members never learn your real account, 
 /block bob                        # drop bob's messages on this device (he cannot tell)
 ```
 
-In a group's persona, just type to write to every member. Each copy is sent on its own, so a relay sees the same as for one-to-one messages.
+A group is a conversation like a contact: `/chat #club` (the persona's label) opens it from any account, and what you type there goes to every member as that persona. The input box shows the name you write as, in magenta; `/file`, `/files` and `/save` there work on the group's files. Unread group messages are counted in the header as `#club(n)`. Each copy is sent on its own, so a relay sees the same as for one-to-one messages.
 A group's transport is chosen when it is made: **relay** (members never see when you are online), **mixed** (directly between members who are both online, through relays otherwise; `/group direct off` keeps your onion off) or **tor** (no relay at all, but only members online at the same time can talk). Joining a group with direct connections asks you to confirm.
 
 ### Run a relay

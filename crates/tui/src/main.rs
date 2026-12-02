@@ -95,7 +95,8 @@ enum Msg {
     Contacts(Vec<String>),
     Personas(Vec<sealtor_api::PersonaInfo>),
     /// The shown persona's group, as just loaded.
-    Group(Option<sealtor_api::GroupInfo>),
+    /// A persona's group, as just loaded.
+    Group(String, Option<sealtor_api::GroupInfo>),
     /// The relays of the account now shown, and their reachability.
     Relays(std::collections::BTreeMap<String, bool>),
     /// The daemon we were attached to went away.
@@ -313,7 +314,11 @@ async fn ui(
         Err(e) => app.error(format!("{e:#}")),
     }
     app.personas = accounts.personas().await.unwrap_or_default();
-    app.set_group(api.group_info().await.unwrap_or_default());
+    for p in app.personas.clone() {
+        if let Ok(a) = accounts.account(Some(&p.id)) {
+            app.set_group(&p.id, a.group_info().await.unwrap_or_default());
+        }
+    }
 
     let mut term = ratatui::init();
     // Mouse: a click copies underlined text, the wheel scrolls. (Selecting
@@ -346,10 +351,16 @@ async fn ui_loop(
         let msg = tokio::select! {
             m = rx.recv() => match m { Some(m) => m, None => return Ok(()) },
             _ = tick.tick() => {
-                if app.persona.is_some() && focused.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
+                // The persona shown, and the one whose group is the open
+                // conversation, fetch often (renewed every two minutes).
+                let on_screen: Vec<String> = app.persona.iter().map(|p| p.id.clone()).chain(app.chat_group()).collect();
+                if !on_screen.is_empty() && focused.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
                     focused = Some(tokio::time::Instant::now());
-                    let api = api.clone();
-                    tokio::spawn(async move { api.focus().await });
+                    for id in on_screen {
+                        if let Ok(a) = accounts.account(Some(&id)) {
+                            tokio::spawn(async move { a.focus().await });
+                        }
+                    }
                 }
                 // Only animate while something is in progress.
                 if app.busy > 0 || matches!(app.net.tor, Tor::Starting(..)) {
@@ -374,14 +385,13 @@ async fn ui_loop(
             },
             Msg::Term(_) => {}
             Msg::App(ev) => {
-                let shown = ev.persona.as_deref() == app.persona.as_ref().map(|p| p.id.as_str());
-                if shown
+                if let Some(id) = &ev.persona
                     && matches!(
                         ev.event,
                         AppEvent::Core(Event::GroupUpdated { .. } | Event::GroupJoined { .. })
                     )
                 {
-                    refresh_group(api, tx);
+                    refresh_group(accounts, id, tx);
                 }
                 let persona_sync = match &ev.event {
                     AppEvent::Core(Event::PersonaAdded { .. }) => Some(None),
@@ -411,15 +421,27 @@ async fn ui_loop(
                                 Out::Switch(to) => match accounts.account(to.as_ref().map(|p| p.id.as_str())) {
                                     Ok(a) => {
                                         *api = a;
+                                        if let Some(p) = &to {
+                                            refresh_group(accounts, &p.id, tx);
+                                        }
                                         app.switch(to);
                                         focused = None;
                                         refresh_contacts(api, tx);
                                         refresh_relays(api, tx);
-                                        refresh_group(api, tx);
                                     }
                                     Err(e) => app.error(format!("{e:#}")),
                                 },
-                                Out::GroupChanged => refresh_group(api, tx),
+                                Out::GroupChanged => {
+                                    for p in &app.personas {
+                                        refresh_group(accounts, &p.id, tx);
+                                    }
+                                }
+                                Out::Personas(p) => {
+                                    for x in &p {
+                                        refresh_group(accounts, &x.id, tx);
+                                    }
+                                    app.apply(Out::Personas(p));
+                                }
                                 o => app.apply(o),
                             }
                         }
@@ -429,8 +451,13 @@ async fn ui_loop(
             }
             Msg::Contacts(c) => app.apply(Out::Contacts(c)),
             Msg::Relays(r) => app.net.relays = r,
-            Msg::Personas(p) => app.personas = p,
-            Msg::Group(g) => app.set_group(g),
+            Msg::Personas(p) => {
+                for x in &p {
+                    refresh_group(accounts, &x.id, tx);
+                }
+                app.personas = p;
+            }
+            Msg::Group(id, g) => app.set_group(&id, g),
             Msg::Disconnected => {
                 if app.daemon == Some(true) {
                     app.daemon = Some(false);
@@ -455,11 +482,39 @@ fn spawn(
     to: Option<String>,
 ) {
     app.busy += 1;
-    let (api, tx, chat) = (api.clone(), tx.clone(), app.chat.clone());
+    // A group conversation (`#label`) runs on its persona, whatever account is
+    // shown; commands see it as GROUP_CHAT, and their output goes back to `#label`.
+    let (cmd, rest) = line.split_once(' ').unwrap_or((&line, ""));
+    // `/chat #club`, `/files #club`: a group named outright.
+    let named = matches!(cmd, "/chat" | "/files")
+        .then(|| app.group_of(rest.trim()))
+        .flatten();
+    // Only what concerns the open group follows it; other commands (/chat
+    // bob, /contacts, …) stay with the account shown.
+    let follows = matches!(cmd, "/group" | "/file" | "/save") || (cmd == "/files" && rest.trim().is_empty());
+    let target = match &to {
+        Some(t) => app.group_of(t),
+        None if named.is_some() => named.clone(),
+        None if follows => app.chat_group(),
+        None => None,
+    };
+    let key = target.as_ref().map(|id| app.group_key(id));
+    let (api, chat, line) = match (&target, accounts.account(target.as_deref())) {
+        (Some(_), Ok(persona)) => {
+            let line = if named.is_some() {
+                format!("{cmd} {}", app::GROUP_CHAT)
+            } else {
+                line
+            };
+            (persona, Some(app::GROUP_CHAT.to_owned()), line)
+        }
+        _ => (api.clone(), app.chat.clone(), line),
+    };
+    let tx = tx.clone();
     let (accounts, current) = (accounts.clone(), app.persona.as_ref().map(|p| p.id.clone()));
     tokio::spawn(async move {
         let res = match to {
-            Some(to) if to == app::GROUP_CHAT => commands::group_send(api.as_ref(), &line).await.map(|o| vec![o]),
+            Some(_) if key.is_some() => commands::group_send(api.as_ref(), &line).await.map(|o| vec![o]),
             Some(to) => commands::send(api.as_ref(), &to, &line).await.map(|o| vec![o]),
             None => {
                 let (cmd, rest) = line.split_once(' ').unwrap_or((&line, ""));
@@ -469,6 +524,10 @@ fn spawn(
                     _ => commands::run(api, chat, line).await,
                 }
             }
+        };
+        let res = match &key {
+            Some(key) => res.map(|outs| outs.into_iter().map(|o| to_group_key(o, key)).collect()),
+            None => res,
         };
         let _ = tx.send(Msg::Done(res));
     });
@@ -493,11 +552,45 @@ fn refresh_personas(accounts: &Arc<dyn Accounts>, tx: &mpsc::UnboundedSender<Msg
     });
 }
 
-fn refresh_group(api: &Arc<dyn Api>, tx: &mpsc::UnboundedSender<Msg>) {
-    let (api, tx) = (api.clone(), tx.clone());
+/// Output about "the group" (GROUP_CHAT) as the conversation `key`.
+fn to_group_key(o: Out, key: &str) -> Out {
+    let fix = |s: String| if s == app::GROUP_CHAT { key.to_owned() } else { s };
+    match o {
+        Out::Chat(c) => Out::Chat(fix(c)),
+        Out::Entries(es) => Out::Entries(
+            es.into_iter()
+                .map(|e| match e {
+                    app::Entry::Msg {
+                        time,
+                        who,
+                        peer,
+                        body,
+                        status,
+                        id,
+                    } => app::Entry::Msg {
+                        time,
+                        who,
+                        peer: fix(peer),
+                        body,
+                        status,
+                        id,
+                    },
+                    e => e,
+                })
+                .collect(),
+        ),
+        o => o,
+    }
+}
+
+fn refresh_group(accounts: &Arc<dyn Accounts>, persona: &str, tx: &mpsc::UnboundedSender<Msg>) {
+    let (tx, id) = (tx.clone(), persona.to_owned());
+    let Ok(api) = accounts.account(Some(persona)) else {
+        return;
+    };
     tokio::spawn(async move {
         if let Ok(g) = api.group_info().await {
-            let _ = tx.send(Msg::Group(g));
+            let _ = tx.send(Msg::Group(id, g));
         }
     });
 }
