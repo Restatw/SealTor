@@ -4,7 +4,7 @@ use crate::ipc::{self, BoxConn};
 use crate::wire::{self, ClientFrame, PROTOCOL_VERSION, Reply, Request, ServerFrame};
 use crate::{
     Accounts, Api, ApiError, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo,
-    Info, MessageInfo, NetStatus, OwnDevice, PersonaInfo, Result, Tagged,
+    GroupAction, GroupChange, GroupInfo, Info, MessageInfo, NetStatus, OwnDevice, PersonaInfo, Result, Tagged,
 };
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -333,5 +333,45 @@ impl Api for RemoteClient {
 
     async fn fast_sessions(&self) -> Result<Vec<FastSession>> {
         self.call(Request::FastSessions).await
+    }
+
+    async fn group_info(&self) -> Result<Option<GroupInfo>> {
+        self.call(Request::GroupInfo).await
+    }
+
+    async fn create_group(&self, name: &str, my_name: &str) -> Result<GroupInfo> {
+        self.call(Request::CreateGroup {
+            name: name.into(),
+            my_name: my_name.into(),
+        })
+        .await
+    }
+
+    async fn group_invite(&self, max_uses: u8, manual: bool) -> Result<String> {
+        self.call(Request::GroupInvite { max_uses, manual }).await
+    }
+
+    async fn join_group(&self, code: &str, my_name: &str) -> Result<String> {
+        self.call(Request::JoinGroup {
+            code: code.into(),
+            my_name: my_name.into(),
+        })
+        .await
+    }
+
+    async fn group_send(&self, text: &str) -> Result<Uuid> {
+        self.call(Request::GroupSend { text: text.into() }).await
+    }
+
+    async fn group_history(&self, limit: u32) -> Result<Vec<MessageInfo>> {
+        self.call(Request::GroupHistory { limit }).await
+    }
+
+    async fn group_admin(&self, action: GroupAction) -> Result<Vec<GroupChange>> {
+        self.call(Request::GroupAdmin { action }).await
+    }
+
+    async fn group_leave(&self) -> Result<()> {
+        self.call(Request::GroupLeave).await
     }
 }

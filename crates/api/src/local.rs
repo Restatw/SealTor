@@ -1,8 +1,8 @@
 //! [`Api`] on a core that lives in this process.
 
 use crate::{
-    Api, AppEvent, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo, Info,
-    MessageInfo, NetStatus, OwnDevice, Result,
+    Api, AppEvent, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo, GroupAction,
+    GroupChange, GroupInfo, Info, MessageInfo, NetStatus, OwnDevice, Result,
 };
 use async_trait::async_trait;
 use sealtor_core::{Core, Event};
@@ -223,5 +223,43 @@ impl Api for Local {
 
     async fn fast_sessions(&self) -> Result<Vec<FastSession>> {
         Ok(self.core.fast_sessions().await?)
+    }
+
+    async fn group_info(&self) -> Result<Option<GroupInfo>> {
+        Ok(self.core.group_info().await?)
+    }
+
+    async fn create_group(&self, name: &str, my_name: &str) -> Result<GroupInfo> {
+        Ok(self.core.create_group(name, my_name).await?)
+    }
+
+    async fn group_invite(&self, max_uses: u8, manual: bool) -> Result<String> {
+        Ok(self.core.group_invite(max_uses, manual).await?)
+    }
+
+    async fn join_group(&self, code: &str, my_name: &str) -> Result<String> {
+        Ok(self.core.join_group(code, my_name).await?)
+    }
+
+    async fn group_send(&self, text: &str) -> Result<Uuid> {
+        Ok(self.core.group_send(text).await?)
+    }
+
+    async fn group_history(&self, limit: u32) -> Result<Vec<MessageInfo>> {
+        Ok(self
+            .core
+            .group_history(limit)
+            .await?
+            .into_iter()
+            .map(|(m, from)| MessageInfo { from, ..m.into() })
+            .collect())
+    }
+
+    async fn group_admin(&self, action: GroupAction) -> Result<Vec<GroupChange>> {
+        Ok(self.core.group_admin(action).await?)
+    }
+
+    async fn group_leave(&self) -> Result<()> {
+        Ok(self.core.group_leave().await?)
     }
 }

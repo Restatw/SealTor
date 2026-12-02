@@ -132,12 +132,12 @@ pub(crate) fn device_info(d: &ContactDevice) -> Option<DeviceInfo> {
     })
 }
 
-fn stored_list(c: &Contact) -> Option<DeviceList> {
+pub(crate) fn stored_list(c: &Contact) -> Option<DeviceList> {
     c.device_list.as_deref().and_then(|b| DeviceList::from_bytes(b).ok())
 }
 
 /// The full account public key of a known account.
-fn account_pub_of(c: &Contact) -> Option<[u8; 32]> {
+pub(crate) fn account_pub_of(c: &Contact) -> Option<[u8; 32]> {
     stored_list(c).map(|l| l.account_pub).or_else(|| {
         c.devices
             .iter()
@@ -264,6 +264,7 @@ pub(crate) fn seal(s: &mut Store, inner: &Inner, item: &OutboxItem, now: u64) ->
     };
     let m = &item.message;
     let content = match m.kind {
+        MessageKind::Text if let Some(c) = crate::group_ops::outgoing_text(s, inner, m, &dev_account)? => c,
         MessageKind::Text => {
             let text = String::from_utf8_lossy(&m.body).into_owned();
             if dev_account == me.account_id {
@@ -539,6 +540,8 @@ fn accept(
 
     // 3. Authorization. No writes above this point; only writes below.
     let mut new_contact = false;
+    // A group member's name in the roster, when that is what let it in.
+    let mut member_name = None;
     let mut devices_changed = false;
     let account_pub = match (&known, &payload.intro) {
         (Some((known_account, dev)), intro) => {
@@ -596,11 +599,21 @@ fn accept(
                     if is_self {
                         refuse!("own account without a device list");
                     }
-                    let Some(token) = intro.token else {
-                        refuse!("contact request without an invite");
+                    // An invite of ours, or (personas) a group invite or the
+                    // group's roster (docs/GROUPS.md §7.1).
+                    let invited = match intro.token {
+                        Some(t) => {
+                            s.redeem_invite_token(&t, &account, now)?
+                                || (inner.persona && s.redeem_group_invite(&t, &account, now)?.is_some())
+                        }
+                        None => false,
                     };
-                    if !s.redeem_invite_token(&token, &account, now)? {
-                        refuse!("invite unknown, already used or expired");
+                    if !invited {
+                        match crate::group_ops::admits(s, inner, &cert.account_pub)? {
+                            Some(name) => member_name = Some(name),
+                            None if intro.token.is_some() => refuse!("invite unknown, already used or expired"),
+                            None => refuse!("contact request without an invite"),
+                        }
                     }
                     new_contact = true;
                 }
@@ -651,12 +664,16 @@ fn accept(
         }
         _ => {}
     }
+    if let Some(why) = crate::group_ops::refusal(s, inner, &payload.content, &account, &account_pub, is_self)? {
+        refuse!("{why}");
+    }
 
     // 4. Persist: keys/routes, ratchet state, message — all in the caller's transaction.
     let mut events = Vec::new();
     let mut rotate = false;
     if new_contact {
-        let name = s.ensure_contact(&account, &contact_name_from(&payload_device_name(payload)), now)?;
+        let wanted = member_name.unwrap_or_else(|| contact_name_from(&payload_device_name(payload)));
+        let name = s.ensure_contact(&account, &wanted, now)?;
         events.push(Event::ContactAutoAdded { name });
     }
     let mut apply_list = |s: &mut Store, list: &DeviceList, events: &mut Vec<Event>| -> Result<()> {
@@ -722,6 +739,14 @@ fn accept(
         }
         Content::PersonaRemoved { persona_id } => crate::persona::on_removed(s, *persona_id, &mut events)?,
         Content::PersonaHello => crate::persona::on_hello(s, inner, sender, now)?,
+        Content::GroupText { .. } => {}
+        c @ (Content::GroupRoster(_)
+        | Content::GroupRosterRequest { .. }
+        | Content::GroupJoin { .. }
+        | Content::GroupWelcome { .. }
+        | Content::GroupCards { .. }
+        | Content::GroupHello { .. }
+        | Content::GroupLeave(_)) => crate::group_ops::apply(s, inner, sender, &account, c, now, &mut events)?,
         Content::Text(_) | Content::SentText { .. } | Content::Link(_) => {}
     }
     s.save_olm_session(&sender, &d.session.session_id(), &d.session.to_pickle()?, now)?;
@@ -779,6 +804,16 @@ fn accept(
         }
         // Kept only to recognize redeliveries; the data is in the file.
         Content::FileChunk { .. } => (account, false, MessageKind::FileChunk, Vec::new()),
+        Content::GroupText { group_id, roster, text } => {
+            let name = crate::group_ops::text(s, inner, sender, &account_pub, roster, &mut events)?;
+            events.push(Event::GroupMessage {
+                from: name,
+                message_id: payload.message_id,
+                body: text.clone(),
+                sent_at_ms: payload.sent_at_ms,
+            });
+            (*group_id, false, MessageKind::Text, text.as_bytes().to_vec())
+        }
         c => (account, false, MessageKind::Control, postcard::to_stdvec(c)?),
     };
     let new_text = matches!(kind, MessageKind::Text | MessageKind::File);

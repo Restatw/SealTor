@@ -121,6 +121,49 @@ pub(crate) enum Content {
     },
     /// Sent by a newly linked device: "add your personas here too".
     PersonaHello,
+    // ---- groups (docs/GROUPS.md §4), between persona accounts only ----
+    /// A new roster version.
+    GroupRoster(crate::group::Roster),
+    /// "Send me the roster versions after this one."
+    GroupRosterRequest {
+        group_id: [u8; 16],
+        from_version: u64,
+    },
+    /// A newcomer's request, right after redeeming a group invite.
+    GroupJoin {
+        group_id: [u8; 16],
+        name: String,
+    },
+    /// Admin → newcomer: the current roster and the members' devices (in parts).
+    GroupWelcome {
+        roster: crate::group::Roster,
+        cards: Vec<Card>,
+    },
+    /// Admin → members: the devices of new members.
+    GroupCards {
+        group_id: [u8; 16],
+        cards: Vec<Card>,
+    },
+    /// The first message between two members, to open their session.
+    GroupHello {
+        group_id: [u8; 16],
+    },
+    /// A message to the group.
+    GroupText {
+        group_id: [u8; 16],
+        roster: crate::group::RosterRef,
+        text: String,
+    },
+    /// A member leaves (signed, so an admin can drop it from the roster).
+    GroupLeave(crate::group::Leave),
+}
+
+/// A member's devices, for other members to reach it: its signed device
+/// list and each device's signed bundle and routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Card {
+    pub list: DeviceList,
+    pub devices: Vec<DeviceInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

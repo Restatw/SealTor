@@ -294,7 +294,13 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect, rows: Vec<Line<'static>>, cu
     let title = match &app.chat {
         Some(c) => Line::from(vec![
             Span::raw(trs!(" 對話：", " chat: ")),
-            Span::styled(c.clone(), Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                match (&app.group, c == crate::app::GROUP_CHAT) {
+                    (Some(g), true) => format!("#{}", sealtor_app::clean(&g.name)),
+                    _ => c.clone(),
+                },
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ),
             Span::raw(if app.fast.contains(c) {
                 trs!(" ⚡ 快速通道 ", " ⚡ fast path ")
             } else {

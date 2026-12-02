@@ -151,6 +151,20 @@ WantedBy=default.target
 daemon 和 TUI 會讓所有虛擬身分保持在線；目前沒在看的帳號收到訊息時，會在標題列顯示數量。
 在一台裝置建立的虛擬身分會自動出現在你的其他裝置上（那些裝置要開著 daemon 或 TUI），在任何一台刪除，所有裝置都會一起刪除。
 
+### 群組
+
+每個群組都有自己的虛擬身分，所以成員永遠不會知道你的真實帳號，relay 看到的也只是一對一訊息（[docs/zh-TW/GROUPS.md](docs/zh-TW/GROUPS.md)）。上限 50 人，目前只支援文字。
+
+```sh
+/group new ann 讀書會             # 以「ann」的名義建立群組（新的虛擬身分；你是管理員）
+/group invite 5                   # 可供 5 人使用的邀請碼（加上 manual 則要逐一核准）
+/group join <邀請碼> bob          # 以「bob」的名義加入（新的虛擬身分；等管理員放行）
+/group                            # 成員、管理員、禁言狀態；名字旁的圖案是金鑰指紋
+/group mute bob 60 · /group remove bob · /group approve dee · /group leave    # 見 /group help
+```
+
+在群組的虛擬身分裡直接打字，就會傳給所有成員。每份副本各自送出，所以 relay 看到的和一對一訊息一樣。
+
 ### 架設 relay
 
 ```sh

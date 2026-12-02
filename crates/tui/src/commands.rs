@@ -3,12 +3,15 @@
 //! database run as background tasks and report back as [`Out`] values, so the
 //! screen never freezes.
 
-use crate::app::{Entry, Status, Who};
+use crate::app::{Entry, GROUP_CHAT, Status, Who};
 use crate::ui::pad;
 use anyhow::{Context, Result, bail};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use sealtor_api::{Accounts, Api, FileData, FileInfo, FileStatus, MessageInfo, MessageKind, MessageState, PersonaInfo};
+use sealtor_api::{
+    Accounts, Api, FileData, FileInfo, FileStatus, GroupAction, GroupState, MessageInfo, MessageKind, MessageState,
+    PersonaInfo,
+};
 use sealtor_app::{clean, human_size};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -241,6 +244,15 @@ pub const COMMANDS: &[Command] = &[
         arg: Arg::Other,
     },
     Command {
+        name: "/group",
+        usage: ["/group [new|join|invite|leave …]", "/group [new|join|invite|leave …]"],
+        help: [
+            "群組：每個群組一個虛擬身分。/group help 看所有子指令",
+            "groups: one persona per group. /group help lists the subcommands",
+        ],
+        arg: Arg::Other,
+    },
+    Command {
         name: "/persona",
         usage: ["/persona [new|use|delete] <名稱>", "/persona [new|use|delete] <label>"],
         help: [
@@ -306,6 +318,8 @@ pub enum Out {
     Personas(Vec<PersonaInfo>),
     /// Show this persona (`None`: the main account).
     Switch(Option<PersonaInfo>),
+    /// The shown persona's group changed: load it again.
+    GroupChanged,
 }
 
 pub fn dim(s: impl Into<String>) -> Line<'static> {
@@ -498,12 +512,325 @@ pub async fn persona(accounts: &dyn Accounts, current: Option<&str>, rest: &str)
     Ok(out)
 }
 
+const GROUP_HELP: [[&str; 2]; 12] = [
+    ["/group", "/group"],
+    ["/group new <我的名字> <群組名稱>", "/group new <my name> <group name>"],
+    ["/group join <邀請碼> <我的名字>", "/group join <code> <my name>"],
+    ["/group invite [人數] [manual]", "/group invite [uses] [manual]"],
+    ["/group mute <名字> [分鐘]", "/group mute <name> [minutes]"],
+    ["/group unmute <名字>", "/group unmute <name>"],
+    ["/group remove <名字>", "/group remove <name>"],
+    ["/group reinstate <名字>", "/group reinstate <name>"],
+    ["/group approve <名字>", "/group approve <name>"],
+    ["/group reject <名字>", "/group reject <name>"],
+    ["/group rename <新名稱>", "/group rename <new name>"],
+    ["/group leave", "/group leave"],
+];
+
+const GROUP_HELP_TEXT: [[&str; 2]; 12] = [
+    ["成員、管理員、禁言與停權狀態", "members, admins, mutes and suspensions"],
+    [
+        "建立群組：新的虛擬身分，你是管理員",
+        "start a group: a new persona, you are its admin",
+    ],
+    [
+        "用邀請碼加入：新的虛擬身分，等管理員放行",
+        "join with a code: a new persona, wait for an admin",
+    ],
+    [
+        "管理員：邀請碼（預設 1 人；manual 要逐一核准）",
+        "admins: an invite (1 person by default; manual: approve each)",
+    ],
+    [
+        "管理員：禁言（最多 24 小時，可續）",
+        "admins: mute (up to 24 hours, renewable)",
+    ],
+    ["管理員：解除禁言", "admins: unmute"],
+    [
+        "管理員：停權，7 天後正式移出",
+        "admins: suspend; removed for good after 7 days",
+    ],
+    ["管理員：撤銷停權", "admins: lift a suspension"],
+    ["管理員：核准加入申請", "admins: let a request in"],
+    ["管理員：拒絕加入申請", "admins: turn a request down"],
+    ["管理員：群組改名", "admins: rename the group"],
+    [
+        "離開群組（之後可以 /persona delete 刪掉這個虛擬身分）",
+        "leave (then /persona delete removes the persona)",
+    ],
+];
+
+/// A free persona label based on `name` (`name`, `name 2`, …).
+async fn persona_for(accounts: &dyn Accounts, name: &str) -> Result<PersonaInfo> {
+    let base: String = name.chars().take(sealtor_core::MAX_LABEL_CHARS - 3).collect();
+    let mut label = base.trim().to_owned();
+    for n in 2..100 {
+        match accounts.create_persona(&label).await {
+            Err(e) if e.message.contains("already a persona") => label = format!("{} {n}", base.trim()),
+            r => return Ok(r?),
+        }
+    }
+    bail!(trs!("找不到可用的名稱", "no free persona name"))
+}
+
+/// `/group …`. Runs on the shown account (`api`); `new` and `join` make a
+/// persona first and switch to it.
+pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result<Vec<Out>> {
+    let mut lines = Vec::new();
+    let mut out = Vec::new();
+    let (sub, arg) = rest.split_once(' ').map(|(s, a)| (s, a.trim())).unwrap_or((rest, ""));
+    let name_arg = |usage: &str| -> Result<String> {
+        if arg.is_empty() {
+            bail!(tr!("用法：{usage}", "usage: {usage}"));
+        }
+        Ok(arg.to_owned())
+    };
+    let admin = |action: GroupAction| async move { api.group_admin(action).await };
+    match sub {
+        "help" => {
+            lines.push(title(trs!("群組指令", "Group commands")));
+            for (u, h) in GROUP_HELP.iter().zip(GROUP_HELP_TEXT) {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {}", pad(u[lang_index()], 34)), Style::new().fg(Color::Cyan)),
+                    Span::raw(h[lang_index()]),
+                ]));
+            }
+        }
+        "" => {
+            let Some(g) = api.group_info().await? else {
+                bail!(trs!(
+                    "這個帳號沒有群組：/group new 建立，或 /group join 加入（都會建立新的虛擬身分）",
+                    "no group here: /group new starts one, /group join joins one (each makes a new persona)"
+                ));
+            };
+            let name = clean(&g.name);
+            lines.push(title(&match g.state {
+                GroupState::Joining => tr!("等待管理員放行……", "waiting for an admin to let you in…"),
+                GroupState::Left => tr!("群組「{name}」（你已離開）", "group \"{name}\" (you left)"),
+                GroupState::Member => {
+                    let n = g.members.len();
+                    tr!("群組「{name}」，{n} 位成員", "group \"{name}\", {n} members")
+                }
+            }));
+            for (rank, m) in g.members.iter().enumerate() {
+                let mut tags = Vec::new();
+                if m.admin {
+                    tags.push(trs!("管理員", "admin").to_owned());
+                }
+                if m.me {
+                    tags.push(trs!("你", "you").to_owned());
+                }
+                if let Some(t) = m.muted_until_ms {
+                    let t = &sealtor_app::fmt_time(t)[..5];
+                    tags.push(tr!("禁言到 {t}", "muted until {t}"));
+                }
+                if m.suspended {
+                    tags.push(trs!("停權中", "suspended").to_owned());
+                }
+                if m.leaving {
+                    tags.push(trs!("已離開", "left").to_owned());
+                }
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {:>2}. ", rank + 1), Style::new().fg(Color::DarkGray)),
+                    Span::styled(clean(&m.name), Style::new().fg(Color::Cyan)),
+                    Span::raw(format!(" {} ", m.fingerprint)),
+                    Span::styled(tags.join(" · "), Style::new().fg(Color::DarkGray)),
+                ]));
+            }
+            for r in &g.requests {
+                let r = clean(r);
+                lines.push(Line::styled(
+                    tr!(
+                        "  等待核准：{r}（/group approve {r}）",
+                        "  waiting: {r} (/group approve {r})"
+                    ),
+                    Style::new().fg(Color::Yellow),
+                ));
+            }
+            lines.push(dim(trs!(
+                "數字是加入順序（越前面越資深）；名字旁的圖案是金鑰指紋，名字看起來一樣但圖案不同就是不同的人",
+                "numbers are the joining order (earlier is more senior); the symbols are key fingerprints: same-looking names with different symbols are different people"
+            )));
+        }
+        "new" => {
+            let (me, name) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or(("", ""));
+            if me.is_empty() || name.is_empty() {
+                bail!(trs!(
+                    "用法：/group new <我的名字> <群組名稱>",
+                    "usage: /group new <my name> <group name>"
+                ));
+            }
+            let p = persona_for(accounts, name).await?;
+            let a = accounts.account(Some(&p.id))?;
+            if let Err(e) = a.create_group(name, me).await {
+                let _ = accounts.delete_persona(&p.id).await;
+                return Err(e.into());
+            }
+            let name = clean(name);
+            lines.push(ok(tr!(
+                "已建立群組「{name}」，用的是新的虛擬身分。/group invite 產生邀請碼",
+                "started the group \"{name}\" with a new persona. /group invite makes an invite"
+            )));
+            out.push(Out::Switch(Some(p)));
+            out.push(Out::Personas(accounts.personas().await?));
+        }
+        "join" => {
+            let (code, me) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
+            if code.is_empty() || me.is_empty() {
+                bail!(trs!(
+                    "用法：/group join <邀請碼> <我的名字>",
+                    "usage: /group join <code> <my name>"
+                ));
+            }
+            let code = squash(code);
+            let invite = sealtor_core::group::GroupInvite::decode(&code, now_ms())
+                .map_err(|e| anyhow::anyhow!(tr!("邀請碼無效：{e}", "invalid invite: {e}")))?;
+            let p = persona_for(accounts, &invite.name).await?;
+            let a = accounts.account(Some(&p.id))?;
+            if let Err(e) = a.join_group(&code, me).await {
+                let _ = accounts.delete_persona(&p.id).await;
+                return Err(e.into());
+            }
+            let name = clean(&invite.name);
+            lines.push(ok(tr!(
+                "已用新的虛擬身分申請加入「{name}」，等管理員放行（對方不在線時會久一點）",
+                "asked to join \"{name}\" with a new persona; waiting for an admin (longer if they are offline)"
+            )));
+            out.push(Out::Switch(Some(p)));
+            out.push(Out::Personas(accounts.personas().await?));
+        }
+        "invite" => {
+            let mut uses = 1u8;
+            let mut manual = false;
+            for w in arg.split_whitespace() {
+                match w {
+                    "manual" => manual = true,
+                    n => {
+                        uses = n.parse().ok().filter(|n| (1..=50).contains(n)).context(trs!(
+                            "用法：/group invite [1–50] [manual]",
+                            "usage: /group invite [1–50] [manual]"
+                        ))?
+                    }
+                }
+            }
+            let code = api.group_invite(uses, manual).await?;
+            lines.push(ok(tr!(
+                "邀請碼（{uses} 人可用，7 天內有效）：",
+                "invite ({uses} people, valid 7 days):"
+            )));
+            lines.push(self::code(code.clone()));
+            lines.push(dim(copied()));
+            out.push(Out::Copy(code));
+        }
+        "mute" => {
+            let a = name_arg("/group mute <name> [minutes]")?;
+            let (name, minutes) = match a.rsplit_once(' ') {
+                Some((n, m)) if m.parse::<u64>().is_ok() => (n.trim().to_owned(), m.parse().unwrap_or(60)),
+                _ => (a, 60),
+            };
+            admin(GroupAction::Mute { name, minutes }).await?;
+            out.push(Out::GroupChanged);
+        }
+        "unmute" => {
+            admin(GroupAction::Unmute {
+                name: name_arg("/group unmute <name>")?,
+            })
+            .await?;
+            out.push(Out::GroupChanged);
+        }
+        "remove" => {
+            admin(GroupAction::Suspend {
+                name: name_arg("/group remove <name>")?,
+            })
+            .await?;
+            out.push(Out::GroupChanged);
+        }
+        "reinstate" => {
+            admin(GroupAction::Reinstate {
+                name: name_arg("/group reinstate <name>")?,
+            })
+            .await?;
+            out.push(Out::GroupChanged);
+        }
+        "approve" => {
+            admin(GroupAction::Approve {
+                name: name_arg("/group approve <name>")?,
+            })
+            .await?;
+            out.push(Out::GroupChanged);
+        }
+        "reject" => {
+            admin(GroupAction::Reject {
+                name: name_arg("/group reject <name>")?,
+            })
+            .await?;
+            out.push(Out::GroupChanged);
+        }
+        "rename" => {
+            admin(GroupAction::Rename {
+                name: name_arg("/group rename <name>")?,
+            })
+            .await?;
+            out.push(Out::GroupChanged);
+        }
+        "leave" => {
+            api.group_leave().await?;
+            lines.push(ok(trs!(
+                "已離開群組。訊息送出後，可以用 /persona delete 刪掉這個虛擬身分",
+                "you left the group. Once that has gone out, /persona delete removes this persona"
+            )));
+            out.push(Out::GroupChanged);
+        }
+        _ => bail!(trs!("不認得的子指令：/group help", "unknown subcommand: /group help")),
+    }
+    if out.iter().any(|o| matches!(o, Out::GroupChanged)) && lines.is_empty() {
+        lines.push(ok(trs!(
+            "已更新名冊，正在通知成員",
+            "roster updated; telling the members"
+        )));
+    }
+    out.insert(0, Out::Lines(lines));
+    Ok(out)
+}
+
+/// Sends `text` to the group and returns the entry to show.
+pub async fn group_send(api: &dyn Api, text: &str) -> Result<Out> {
+    if text.is_empty() {
+        bail!(trs!("訊息是空的", "the message is empty"));
+    }
+    let id = api.group_send(text).await?;
+    Ok(Out::Entries(vec![Entry::Msg {
+        time: now_ms(),
+        who: Who::Me,
+        peer: GROUP_CHAT.to_owned(),
+        body: text.to_owned(),
+        status: Some(Status::Pending),
+        id: Some(id),
+    }]))
+}
+
 /// Runs one command that needs the api. `line` is the full input.
 pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Result<Vec<Out>> {
     let (cmd, rest) = line.split_once(' ').map(|(c, r)| (c, r.trim())).unwrap_or((&line, ""));
     let mut out = Vec::new();
     let mut lines = Vec::new();
     match cmd {
+        "/chat" if rest == GROUP_CHAT => {
+            let msgs = api.group_history(30).await?;
+            out.push(Out::Chat(GROUP_CHAT.to_owned()));
+            let entries = msgs
+                .into_iter()
+                .map(|m| Entry::Msg {
+                    time: m.sent_at_ms,
+                    who: if m.outgoing { Who::Me } else { Who::Them },
+                    peer: m.from.as_deref().map(clean).unwrap_or_else(|| GROUP_CHAT.to_owned()),
+                    status: status_of(&m),
+                    body: clean(&m.body),
+                    id: Some(m.message_id),
+                })
+                .collect();
+            out.push(Out::Entries(entries));
+        }
         "/chat" => {
             let name = rest
                 .split_whitespace()

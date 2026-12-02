@@ -1,4 +1,4 @@
-# SealTor Protocol Specification (protocol v6, database schema v12)
+# SealTor Protocol Specification (protocol v6, database schema v13)
 
 **English** | [繁體中文](zh-TW/PROTOCOL.md)
 
@@ -131,6 +131,14 @@ Content =
   PersonaLinkCode { persona_id, code }      │ personas (GROUPS.md §3); only between devices
   PersonaRemoved { persona_id }             │ of a main account, never in a persona
   PersonaHello                              ┘
+  GroupRoster(Roster)                       ┐
+  GroupRosterRequest { group_id, from_version }
+  GroupJoin { group_id, name }              │
+  GroupWelcome { roster, cards: [Card] }    │ groups (§8); only between personas
+  GroupCards { group_id, cards: [Card] }    │
+  GroupHello { group_id }                   │
+  GroupText { group_id, roster: RosterRef, text }
+  GroupLeave(Leave)                         ┘
 FastOffer   { session: [u8;16], cert: SHA-256 of the QUIC certificate, candidates: [FastCandidate] (≤ 16), expires_ms }
 FastAnswer  { session, cert: Option<…> (None = declined), candidates: [FastCandidate] }
 FastCandidate { path: lan|upnp|direct|relayed, addr: "ip:port" (≤ 64 bytes; `lan` must be a private or loopback IPv4) }
@@ -290,3 +298,68 @@ Client onion listener: 32 concurrent connections; per connection burst 200, 20 e
 - Files (sent and received) are kept in the database, so they are encrypted at rest like messages; a saved copy is an ordinary file outside SealTor's control.
   Removing a contact deletes the files of that conversation.
 - Personas: each is a data directory `personas/<hex id>/` with its own database, opened with a random 32-byte raw key. The main database keeps `(persona_id, label, db_key)` in the table `personas`; a persona's database is marked `persona = 1` and refuses to manage personas itself. Deleting a persona removes its row and its directory (only while it is closed).
+- Groups (§8), in the persona's database: `groups` (state: joining, member, left), `group_rosters` (every version), `group_invites` and `group_invite_uses`, `group_requests` (manual joins), `group_leaves` (until the roster drops the member).
+
+---
+
+## 8. Groups (personas only; model and rules in GROUPS.md)
+
+A group lives in a persona; the persona's contacts are the other members.
+Signed statements use the persona's account key, so only the device that
+created or joined with the persona signs (invites, admin changes, leaving).
+
+```
+Roster      { body: RosterBody, proof: Admin { signer: account key, signature } }
+RosterBody  { group_id, version, at (minutes), name, members: [Member] (1–50, joining order), policy, departures: [Leave] }
+Member      { account key, name (1–32 chars), role: Admin|Member, since, muted_until, suspended: Option<{ by, at }> }
+Leave       { group_id, account, at, signature }        signed "sealtor-group-leave-v1" ‖ group_id ‖ account ‖ BE64(at)
+signed      "sealtor-roster-v1" ‖ group_id ‖ BE64(version) ‖ postcard(body)
+GroupInvite { group_id, name, invite: Invite, max_uses (1–50), expires_at_ms (≤ 7 days), manual, signature }
+            code "sealtor-group1:" + base64url(postcard), signed "sealtor-group-invite-v1" ‖ postcard(fields) by the invite's account
+Card        { list: DeviceList, devices: [DeviceInfo] }
+```
+
+**Version 1** has the creator alone, as admin, signed by it. **The first
+roster of a newcomer** (in `GroupWelcome`) must be well formed, signed by one
+of its admins and list the newcomer. **Every later version** n+1 is accepted
+only if (GROUPS.md §5.1–5.2): an admin of version n signed it; `at` is not
+earlier than n's and at most 60 minutes ahead of the local clock; the policy is
+unchanged; members kept are in their old order and before any newcomer;
+newcomers are plain members with nothing set; nobody's name, role or `since`
+changed; mutes (at most 24 hours ahead) and suspensions (by the signer, at
+`at`) change only for plain members ranked after the signer, with at most
+`admin_removals_per_day` suspensions by the signer in the last 24 hours; and a
+member is dropped only with its valid `Leave` in `departures` or a week after
+its suspension. A version with a gap is not applied: the receiver asks the
+sender with `GroupRosterRequest`. Two different versions with the same number:
+the lower SHA-256 wins.
+
+Receiver rules (refused otherwise, before any write):
+
+| Content | Accepted when |
+|---|---|
+| `GroupRoster` | for our group (also from our own devices; a device without the group takes it as its first roster if it lists us) |
+| `GroupRosterRequest` | from a member; answered with up to 20 later versions |
+| `GroupJoin { name }` | we are an admin and a member, the sender redeemed one of our group invites, the name is valid. Automatic invites: we add the sender to the roster (name made unique), send the members its `Card` (`GroupCards`) and the sender the roster and the members' cards (`GroupWelcome`, 8 cards per message). Manual: kept until an admin approves |
+| `GroupWelcome` | while joining, from the account we joined through; once a member, from an admin |
+| `GroupCards`, `GroupHello` | from a member |
+| `GroupText { roster: RosterRef, text }` | we are a member; the sender is a member, not suspended, not leaving, not muted; text ≤ 16 KiB. A newer or different `RosterRef` makes us ask the sender for its roster |
+| `GroupLeave(Leave)` | the signature is valid and the leave is the sender's own. An admin that can sign drops the member at once |
+
+**New authorization case** (§4.3): a persona accepts an unknown account that
+redeems one of its group invites (each token counts accounts up to
+`max_uses`), or that is a member of its group's roster and not suspended. Such
+a contact is named as in the roster. Members open sessions both ways: the
+newcomer says `GroupHello` to every card in the `Welcome`, and every member to
+the newcomer's card, so whichever arrives after the receiver has the roster
+opens it.
+
+**Sending:** a group message is one message row whose conversation key is the
+group id, with an outbox entry for every device of every member that receives
+messages and for our own other devices (`SentText { peer: group_id }`). Each
+copy is encrypted and sealed on its own and, from a persona, sent after its own
+random delay.
+
+**Housekeeping:** after a roster is applied, contacts of the persona that are
+not in it (and not waiting for approval) are removed. A failure while applying
+a group message is rolled back and reported; it never blocks the mailbox.

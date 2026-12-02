@@ -5,11 +5,15 @@ use crate::commands::{self, Arg, COMMANDS, Out, dim};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use sealtor_api::{AppEvent, NetStatus, PersonaInfo, Tagged, TorState};
+use sealtor_api::{AppEvent, GroupChange, GroupInfo, GroupState, NetStatus, PersonaInfo, Tagged, TorState};
 use sealtor_app::clean;
 use sealtor_core::{Event, FastState};
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
+
+/// The conversation key of a persona's group (no contact can have this name:
+/// contact names never contain `#`).
+pub const GROUP_CHAT: &str = "#group";
 
 /// Oldest transcript entries are dropped beyond this (they stay in the database).
 const MAX_ENTRIES: usize = 5000;
@@ -88,6 +92,8 @@ pub struct App {
     pub personas: Vec<PersonaInfo>,
     /// New messages in the accounts not shown: persona id (`None`: main) → count.
     pub elsewhere: BTreeMap<Option<String>, usize>,
+    /// The shown persona's group, as last loaded.
+    pub group: Option<GroupInfo>,
     /// Attached to `sealtor daemon`: `Some(true)` while connected,
     /// `Some(false)` once the connection is lost; `None` in process.
     pub daemon: Option<bool>,
@@ -129,6 +135,7 @@ impl App {
             persona: None,
             personas: Vec::new(),
             elsewhere: BTreeMap::new(),
+            group: None,
             daemon: None,
             fast: Default::default(),
             entries: Vec::new(),
@@ -221,8 +228,8 @@ impl App {
             }
             Out::Copy(text) => self.clipboard = Some(text),
             Out::Personas(p) => self.personas = p,
-            // Swapping the account is the main loop's job; see `switch`.
-            Out::Switch(_) => {}
+            // Swapping the account and reloading the group are the main loop's job.
+            Out::Switch(_) | Out::GroupChanged => {}
         }
     }
 
@@ -250,6 +257,7 @@ impl App {
         self.persona = to;
         self.mobile = self.persona.is_some() || self.main_mobile;
         self.chat = None;
+        self.group = None;
         self.unread.clear();
         self.contacts.clear();
         self.fast.clear();
@@ -276,7 +284,7 @@ impl App {
             ev @ (AppEvent::TorProgress { .. } | AppEvent::TorReady) if t.persona.is_none() => {
                 self.app_event(ev);
             }
-            AppEvent::Core(Event::MessageReceived { .. } | Event::FileReceived { .. }) => {
+            AppEvent::Core(Event::MessageReceived { .. } | Event::FileReceived { .. } | Event::GroupMessage { .. }) => {
                 let label = self.account_label(t.persona.as_deref());
                 *self.elsewhere.entry(t.persona).or_default() += 1;
                 self.flash = Some((
@@ -347,6 +355,81 @@ impl App {
         if let Some(e) = s.error {
             self.error(tr!("網路啟動失敗：{e}", "network failed to start: {e}"));
         }
+    }
+
+    /// The group of the shown persona was (re)loaded. A group we are in
+    /// becomes the conversation.
+    pub fn set_group(&mut self, g: Option<GroupInfo>) {
+        let first = self.group.is_none();
+        if let Some(info) = &g
+            && info.state == GroupState::Member
+            && (first || self.chat.is_none())
+        {
+            self.chat = Some(GROUP_CHAT.to_owned());
+            if first {
+                let (name, me) = (clean(&info.name), clean(&info.me));
+                self.note(tr!(
+                    "群組「{name}」：直接輸入文字就會傳給所有成員（你在群組裡叫 {me}）。/group 看成員",
+                    "group \"{name}\": just type to write to every member (you are {me} there). /group lists them"
+                ));
+            }
+        }
+        self.group = g;
+    }
+
+    /// How a member appears: name and key fingerprint.
+    pub fn member_label(&self, name: &str) -> String {
+        let fp = self
+            .group
+            .as_ref()
+            .and_then(|g| g.members.iter().find(|m| m.name == name))
+            .map(|m| m.fingerprint.clone())
+            .unwrap_or_default();
+        let name = clean(name);
+        if fp.is_empty() { name } else { format!("{name} {fp}") }
+    }
+
+    fn group_change(&mut self, c: GroupChange) {
+        let line = match c {
+            GroupChange::Joined { name } => {
+                let name = clean(&name);
+                tr!("{name} 加入了群組", "{name} joined the group")
+            }
+            GroupChange::Left { name } => {
+                let name = clean(&name);
+                tr!("{name} 離開了群組", "{name} left the group")
+            }
+            GroupChange::Removed { name } => {
+                let name = clean(&name);
+                tr!("{name} 已被移出群組", "{name} was removed from the group")
+            }
+            GroupChange::Muted { name, until_min } => {
+                let name = clean(&name);
+                let until = sealtor_app::fmt_time(until_min * 60_000);
+                let until = &until[..5];
+                tr!("{name} 被禁言到 {until}（UTC）", "{name} is muted until {until} (UTC)")
+            }
+            GroupChange::Unmuted { name } => {
+                let name = clean(&name);
+                tr!("{name} 解除禁言", "{name} is no longer muted")
+            }
+            GroupChange::Suspended { name, by } => {
+                let (name, by) = (clean(&name), clean(&by));
+                tr!(
+                    "{name} 被 {by} 停權（7 天後正式移出）",
+                    "{name} was suspended by {by} (removed for good after 7 days)"
+                )
+            }
+            GroupChange::Reinstated { name } => {
+                let name = clean(&name);
+                tr!("{name} 已恢復", "{name} was reinstated")
+            }
+            GroupChange::Renamed { name } => {
+                let name = clean(&name);
+                tr!("群組改名為「{name}」", "the group is now called \"{name}\"")
+            }
+        };
+        self.note(line);
     }
 
     /// Turns a core event into transcript entries / status changes.
@@ -440,6 +523,40 @@ impl App {
                 ));
             }
             Event::PersonaLinkRequested { .. } => {}
+            Event::GroupMessage {
+                from,
+                message_id,
+                body,
+                sent_at_ms,
+            } => {
+                if self.chat.as_deref() != Some(GROUP_CHAT) {
+                    *self.unread.entry(GROUP_CHAT.to_owned()).or_default() += 1;
+                }
+                self.push(Entry::Msg {
+                    time: sent_at_ms,
+                    who: Who::Them,
+                    peer: self.member_label(&from),
+                    body: clean(&body),
+                    status: None,
+                    id: Some(message_id),
+                });
+            }
+            Event::GroupUpdated { changes } => {
+                changes.into_iter().for_each(|c| self.group_change(c));
+                contacts_changed = true;
+            }
+            Event::GroupJoinRequest { name } => {
+                let name = clean(&name);
+                self.warn(tr!(
+                    "{name} 想加入群組：/group approve {name} 讓他加入，或 /group reject {name}",
+                    "{name} wants to join: /group approve {name} lets them in, /group reject {name} does not"
+                ));
+            }
+            Event::GroupJoined { group } => {
+                let group = clean(&group);
+                self.note(tr!("你已加入群組「{group}」", "you are now in the group \"{group}\""));
+                contacts_changed = true;
+            }
             Event::Linked { account } => {
                 self.note(tr!(
                     "本機已加入帳號 {account}，聯絡人與裝置同步中",
@@ -885,6 +1002,54 @@ mod tests {
         let mut a = App::new("me".into(), true, false);
         a.contacts = vec!["bob".into(), "bobby".into(), "carol".into()];
         a
+    }
+
+    #[test]
+    fn group_messages_and_changes() {
+        use sealtor_api::MemberInfo;
+        let mut a = app();
+        let member = |name: &str, fp: &str| MemberInfo {
+            name: name.into(),
+            fingerprint: fp.into(),
+            admin: false,
+            me: false,
+            muted_until_ms: None,
+            suspended: false,
+            leaving: false,
+        };
+        a.set_group(Some(GroupInfo {
+            name: "club".into(),
+            state: GroupState::Member,
+            me: "ann".into(),
+            version: 3,
+            members: vec![member("ann", "🦊"), member("bob", "🐢")],
+            requests: vec![],
+        }));
+        assert_eq!(a.chat.as_deref(), Some(GROUP_CHAT), "a group becomes the conversation");
+        let msg = |from: &str| {
+            Event::GroupMessage {
+                from: from.into(),
+                message_id: Uuid::new_v4(),
+                body: "hi".into(),
+                sent_at_ms: 0,
+            }
+        };
+        a.event(msg("bob"));
+        assert!(matches!(a.entries.last(), Some(Entry::Msg { peer, .. }) if peer == "bob 🐢"));
+        assert!(a.unread.is_empty());
+        // Text typed now goes to the group.
+        assert!(matches!(typed(&mut a, "hello"), Action::None));
+        assert!(matches!(enter(&mut a), Action::Send { to, .. } if to == GROUP_CHAT));
+
+        a.chat = Some("carol".into());
+        a.event(msg("bob"));
+        assert_eq!(a.unread.get(GROUP_CHAT), Some(&1));
+        let before = a.entries.len();
+        assert!(a.event(Event::GroupUpdated {
+            changes: vec![GroupChange::Joined { name: "cy".into() }]
+        }));
+        a.event(Event::GroupJoinRequest { name: "dee".into() });
+        assert_eq!(a.entries.len(), before + 2);
     }
 
     #[test]

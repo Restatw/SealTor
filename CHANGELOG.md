@@ -33,6 +33,8 @@ break compatibility).
 
 - Linking a device could lose contacts: when the `Link` to the new device had to be retried (for example, its relay mailbox was not registered yet), messages queued after it could arrive first, and the new device, not yet part of the account, refused them for good. It then never learned those contacts, and they never learned it. Messages to one device are now always sent in order: none overtakes an earlier one waiting for a retry, and a relay refusing one stops the deposits after it. This made the private-Tor end-to-end test fail now and then.
 
+- Group chats, phase 2 of [docs/GROUPS.md](docs/GROUPS.md): text groups of up to 50 members, each group in its own persona. Group invites for several people (automatic or approved by an admin), a signed roster in joining order, members who become contacts of each other automatically, and messages sent to every member separately. Admins mute (up to 24 hours) and suspend members who joined after them (at most 5 a day; removed for good after a week); members leave with a signed leave; rosters missed are fetched from whoever writes next; key fingerprints next to member names. `/group` in the TUI; group requests in the daemon protocol. Database schema v13.
+
 ### Changed
 
 - Daemon protocol version 2: a request can name a persona (`"persona"`), events carry the persona they belong to (`{"event":{"persona":…,"event":…}}`), and there are `personas`, `create_persona` and `delete_persona` requests. Front ends must be updated together with the daemon.

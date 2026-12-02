@@ -288,6 +288,24 @@ pub struct Store {
     send_delay: Option<fn() -> u64>,
 }
 
+/// A group as its persona keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRow {
+    pub group_id: Id16,
+    /// 0 joining, 1 member, 2 left.
+    pub state: u8,
+    pub my_name: String,
+    pub inviter: Option<Id16>,
+}
+
+/// A join request (`manual`: waiting for an admin).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRequest {
+    pub account_id: Id16,
+    pub name: String,
+    pub manual: bool,
+}
+
 /// A persona as the main account keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersonaRow {
@@ -667,6 +685,264 @@ impl Store {
             .conn
             .execute("DELETE FROM personas WHERE persona_id = ?1", [&persona_id[..]])?
             > 0)
+    }
+
+    // ---------------- groups ----------------
+
+    /// The group of this persona (a persona has at most one).
+    pub fn group(&self) -> Result<Option<GroupRow>> {
+        self.conn
+            .query_row(
+                "SELECT group_id, state, my_name, inviter FROM groups ORDER BY created_at_ms LIMIT 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<Vec<u8>>>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+            .map(|(id, state, my_name, inviter)| {
+                Ok(GroupRow {
+                    group_id: id16(id)?,
+                    state: state as u8,
+                    my_name,
+                    inviter: inviter.map(id16).transpose()?,
+                })
+            })
+            .transpose()
+    }
+
+    pub fn add_group(&self, g: &GroupRow, now_ms: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO groups (group_id, state, my_name, inviter, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                &g.group_id[..],
+                g.state as i64,
+                g.my_name,
+                g.inviter.as_ref().map(|i| i.to_vec()),
+                now_ms as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_group_state(&self, group_id: &Id16, state: u8) -> Result<()> {
+        self.conn.execute(
+            "UPDATE groups SET state = ?2 WHERE group_id = ?1",
+            params![&group_id[..], state as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Stores a roster version (replacing one with the same version).
+    pub fn put_roster(&self, group_id: &Id16, version: u64, roster: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO group_rosters (group_id, version, roster) VALUES (?1, ?2, ?3)
+             ON CONFLICT(group_id, version) DO UPDATE SET roster = excluded.roster",
+            params![&group_id[..], version as i64, roster],
+        )?;
+        Ok(())
+    }
+
+    /// The newest roster version (postcard).
+    pub fn latest_roster(&self, group_id: &Id16) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT roster FROM group_rosters WHERE group_id = ?1 ORDER BY version DESC LIMIT 1",
+                [&group_id[..]],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn roster_version(&self, group_id: &Id16, version: u64) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT roster FROM group_rosters WHERE group_id = ?1 AND version = ?2",
+                params![&group_id[..], version as i64],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Roster versions after `version`, oldest first, at most `limit`.
+    pub fn rosters_after(&self, group_id: &Id16, version: u64, limit: u32) -> Result<Vec<Vec<u8>>> {
+        let mut q = self.conn.prepare(
+            "SELECT roster FROM group_rosters WHERE group_id = ?1 AND version > ?2 ORDER BY version LIMIT ?3",
+        )?;
+        let rows = q.query_map(params![&group_id[..], version as i64, limit], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn add_group_invite(
+        &self,
+        token: &[u8; 16],
+        group_id: &Id16,
+        max_uses: u8,
+        expires_at_ms: u64,
+        manual: bool,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM group_invites WHERE expires_at_ms <= ?1", [now_ms as i64])?;
+        self.conn.execute(
+            "INSERT INTO group_invites (token, group_id, max_uses, expires_at_ms, manual) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                &token[..],
+                &group_id[..],
+                max_uses as i64,
+                expires_at_ms as i64,
+                manual as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Redeems a group invite token for `account_id`: valid while unexpired
+    /// and used by fewer than `max_uses` accounts (or already by this one).
+    /// Returns whether the invite is manual.
+    pub fn redeem_group_invite(&self, token: &[u8; 16], account_id: &Id16, now_ms: u64) -> Result<Option<bool>> {
+        let row: Option<(i64, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT max_uses, expires_at_ms, manual FROM group_invites WHERE token = ?1",
+                [&token[..]],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((max_uses, expires, manual)) = row else {
+            return Ok(None);
+        };
+        if expires as u64 <= now_ms {
+            return Ok(None);
+        }
+        let (used, mine): (i64, i64) = self.conn.query_row(
+            "SELECT count(*), coalesce(sum(account_id = ?2), 0) FROM group_invite_uses WHERE token = ?1",
+            params![&token[..], &account_id[..]],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if mine == 0 {
+            if used >= max_uses {
+                return Ok(None);
+            }
+            self.conn.execute(
+                "INSERT INTO group_invite_uses (token, account_id) VALUES (?1, ?2)",
+                params![&token[..], &account_id[..]],
+            )?;
+        }
+        Ok(Some(manual != 0))
+    }
+
+    /// Whether `account_id` came in through one of this group's invites,
+    /// and whether that invite was manual.
+    pub fn group_invitee(&self, group_id: &Id16, account_id: &Id16) -> Result<Option<bool>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT max(i.manual) FROM group_invite_uses u JOIN group_invites i ON i.token = u.token
+                 WHERE i.group_id = ?1 AND u.account_id = ?2",
+                params![&group_id[..], &account_id[..]],
+                |r| r.get::<_, Option<i64>>(0),
+            )?
+            .map(|m| m != 0))
+    }
+
+    pub fn put_group_request(&self, group_id: &Id16, req: &GroupRequest, now_ms: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO group_requests (group_id, account_id, name, manual, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(group_id, account_id) DO UPDATE SET name = excluded.name, manual = excluded.manual",
+            params![
+                &group_id[..],
+                &req.account_id[..],
+                req.name,
+                req.manual as i64,
+                now_ms as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn group_requests(&self, group_id: &Id16) -> Result<Vec<GroupRequest>> {
+        let mut q = self
+            .conn
+            .prepare("SELECT account_id, name, manual FROM group_requests WHERE group_id = ?1 ORDER BY at_ms")?;
+        let rows = q.query_map([&group_id[..]], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        rows.map(|row| {
+            let (a, name, manual) = row?;
+            Ok(GroupRequest {
+                account_id: id16(a)?,
+                name,
+                manual: manual != 0,
+            })
+        })
+        .collect()
+    }
+
+    pub fn remove_group_request(&self, group_id: &Id16, account_id: &Id16) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM group_requests WHERE group_id = ?1 AND account_id = ?2",
+            params![&group_id[..], &account_id[..]],
+        )? > 0)
+    }
+
+    pub fn put_group_leave(&self, group_id: &Id16, account: &[u8; 32], leave: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO group_leaves (group_id, account, leave) VALUES (?1, ?2, ?3)",
+            params![&group_id[..], &account[..], leave],
+        )?;
+        Ok(())
+    }
+
+    /// Leaves received (postcard), oldest first.
+    pub fn group_leaves(&self, group_id: &Id16) -> Result<Vec<Vec<u8>>> {
+        let mut q = self
+            .conn
+            .prepare("SELECT leave FROM group_leaves WHERE group_id = ?1 ORDER BY rowid")?;
+        let rows = q.query_map([&group_id[..]], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn remove_group_leave(&self, group_id: &Id16, account: &[u8; 32]) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM group_leaves WHERE group_id = ?1 AND account = ?2",
+            params![&group_id[..], &account[..]],
+        )?;
+        Ok(())
+    }
+
+    /// Renames a contact (a numeric suffix is added if the name is taken).
+    pub fn rename_contact(&self, account_id: &Id16, name: &str) -> Result<String> {
+        let mut candidate = name.to_owned();
+        let mut n = 2;
+        loop {
+            let taken: Option<Vec<u8>> = self
+                .conn
+                .query_row("SELECT account_id FROM contacts WHERE name = ?1", [&candidate], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            match taken {
+                Some(a) if a == account_id[..] => return Ok(candidate),
+                Some(_) => {
+                    candidate = format!("{name}-{n}");
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        self.conn.execute(
+            "UPDATE contacts SET name = ?2 WHERE account_id = ?1",
+            params![&account_id[..], candidate],
+        )?;
+        Ok(candidate)
     }
 
     /// Fast path settings that differ from the defaults: `(name, on)`.
@@ -1682,7 +1958,8 @@ impl Store {
         )?;
         tx.execute(
             "UPDATE messages SET state = 1 WHERE message_id = ?1 AND state IN (0, 3)
-               AND EXISTS (SELECT 1 FROM contact_devices WHERE device_id = ?2 AND account_id = messages.peer_account)",
+               AND (EXISTS (SELECT 1 FROM contact_devices WHERE device_id = ?2 AND account_id = messages.peer_account)
+                    OR messages.peer_account IN (SELECT group_id FROM groups))",
             params![&message_id.as_bytes()[..], &target_device[..]],
         )?;
         tx.commit()?;
@@ -1698,7 +1975,8 @@ impl Store {
         )?;
         tx.execute(
             "UPDATE messages SET state = 3 WHERE message_id = ?1 AND state = 0
-               AND EXISTS (SELECT 1 FROM contact_devices WHERE device_id = ?2 AND account_id = messages.peer_account)",
+               AND (EXISTS (SELECT 1 FROM contact_devices WHERE device_id = ?2 AND account_id = messages.peer_account)
+                    OR messages.peer_account IN (SELECT group_id FROM groups))",
             params![&message_id.as_bytes()[..], &target_device[..]],
         )?;
         tx.commit()?;
@@ -1833,6 +2111,37 @@ mod tests {
         assert!(s.remove_persona(&[1; 16]).unwrap());
         assert!(!s.remove_persona(&[1; 16]).unwrap());
         assert_eq!(s.personas().unwrap()[0].persona_id, [2; 16]);
+    }
+
+    #[test]
+    fn group_invites_count_accounts() {
+        let mut s = Store::open_in_memory(DbKey::Raw(&K1)).unwrap();
+        s.init_identity(&ident(), 0).unwrap();
+        let g = GroupRow {
+            group_id: [9; 16],
+            state: 1,
+            my_name: "ann".into(),
+            inviter: None,
+        };
+        s.add_group(&g, 0).unwrap();
+        assert_eq!(s.group().unwrap(), Some(g));
+        s.add_group_invite(&[1; 16], &[9; 16], 2, 1_000, true, 0).unwrap();
+        assert_eq!(s.redeem_group_invite(&[1; 16], &[5; 16], 10).unwrap(), Some(true));
+        assert_eq!(
+            s.redeem_group_invite(&[1; 16], &[5; 16], 10).unwrap(),
+            Some(true),
+            "same account again"
+        );
+        assert_eq!(s.redeem_group_invite(&[1; 16], &[6; 16], 10).unwrap(), Some(true));
+        assert_eq!(s.redeem_group_invite(&[1; 16], &[7; 16], 10).unwrap(), None, "used up");
+        assert_eq!(
+            s.redeem_group_invite(&[1; 16], &[5; 16], 1_000).unwrap(),
+            None,
+            "expired"
+        );
+        assert_eq!(s.redeem_group_invite(&[2; 16], &[5; 16], 10).unwrap(), None, "unknown");
+        assert_eq!(s.group_invitee(&[9; 16], &[6; 16]).unwrap(), Some(true));
+        assert_eq!(s.group_invitee(&[9; 16], &[7; 16]).unwrap(), None);
     }
 
     #[test]

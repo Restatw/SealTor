@@ -482,6 +482,19 @@ impl Core {
             .unwrap_or_default()
     }
 
+    /// **Tests only.** Sends a persona's copies without the random delay.
+    /// Never call this in a front end: the delays are what keep a relay from
+    /// grouping copies by time (docs/GROUPS.md §3).
+    #[doc(hidden)]
+    pub async fn test_without_send_delays(&self) -> Result<()> {
+        self.inner
+            .db(|s| {
+                s.set_send_delay(None);
+                Ok(())
+            })
+            .await
+    }
+
     /// On a persona: a link code for its creator, valid for
     /// [`PERSONA_LINK_TTL_MS`]. Never shown to the user.
     pub async fn persona_link_code(&self) -> Result<String> {

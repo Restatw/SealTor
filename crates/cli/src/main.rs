@@ -453,6 +453,11 @@ fn print_event(ev: Event) {
             println!("* persona \"{}\" was deleted on another device", clean(&label))
         }
         Event::PersonaLinkRequested { .. } => {}
+        // Groups are used from the TUI; the REPL only shows that they happen.
+        Event::GroupMessage { from, body, .. } => println!("[group] {}: {}", clean(&from), clean(&body)),
+        Event::GroupUpdated { changes } => println!("* group roster changed ({} changes)", changes.len()),
+        Event::GroupJoinRequest { name } => println!("* {} asks to join the group", clean(&name)),
+        Event::GroupJoined { group } => println!("* joined the group {}", clean(&group)),
         Event::FastPath { contact, state } => {
             let c = clean(&contact);
             match state {

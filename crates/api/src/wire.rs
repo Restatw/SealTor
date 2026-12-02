@@ -17,7 +17,7 @@
 //! Replies may come back in any order; match them by `id`. Bytes (file
 //! contents) are base64.
 
-use crate::{Accounts, Api, ApiError, FastOption, FastOverride, Tagged};
+use crate::{Accounts, Api, ApiError, FastOption, FastOverride, GroupAction, Tagged};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
@@ -115,6 +115,29 @@ pub enum Request {
         contact: String,
     },
     FastSessions,
+    GroupInfo,
+    CreateGroup {
+        name: String,
+        my_name: String,
+    },
+    GroupInvite {
+        max_uses: u8,
+        manual: bool,
+    },
+    JoinGroup {
+        code: String,
+        my_name: String,
+    },
+    GroupSend {
+        text: String,
+    },
+    GroupHistory {
+        limit: u32,
+    },
+    GroupAdmin {
+        action: GroupAction,
+    },
+    GroupLeave,
     Personas,
     CreatePersona {
         label: String,
@@ -219,6 +242,14 @@ pub async fn dispatch(api: &dyn Api, req: Request) -> Result<Value, ApiError> {
         R::SetContactFast { contact, option, value } => json(api.set_contact_fast(&contact, option, value).await?),
         R::FastConnect { contact } => json(api.fast_connect(&contact).await?),
         R::FastSessions => json(api.fast_sessions().await?),
+        R::GroupInfo => json(api.group_info().await?),
+        R::CreateGroup { name, my_name } => json(api.create_group(&name, &my_name).await?),
+        R::GroupInvite { max_uses, manual } => json(api.group_invite(max_uses, manual).await?),
+        R::JoinGroup { code, my_name } => json(api.join_group(&code, &my_name).await?),
+        R::GroupSend { text } => json(api.group_send(&text).await?),
+        R::GroupHistory { limit } => json(api.group_history(limit).await?),
+        R::GroupAdmin { action } => json(api.group_admin(action).await?),
+        R::GroupLeave => json(api.group_leave().await?),
     }
 }
 

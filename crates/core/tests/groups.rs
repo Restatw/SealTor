@@ -1,0 +1,277 @@
+//! Groups (docs/GROUPS.md): personas, invites, the roster, sending to
+//! everyone, admin actions and leaving, over a relay with the TCP transport.
+
+mod common;
+use common::*;
+use sealtor_core::{Core, CoreConfig, CoreError, Event, GroupAction, GroupState, Mode, group::Change};
+use sealtor_transport::TcpTransport;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+struct Person {
+    _main: Core,
+    p: Core,
+    rx: UnboundedReceiver<Event>,
+    events: Vec<Event>,
+}
+
+async fn person(dir: &Path, relay: &str) -> Person {
+    let (main, _) = make(dir, "laptop", Mode::Full);
+    let open = main.create_persona("group").await.unwrap();
+    let (p, rx) = Core::open(CoreConfig {
+        data_dir: open.data_dir,
+        secret: open.secret,
+        transport: Arc::new(TcpTransport::new("127.0.0.1:0", None)),
+        mode: Mode::Mobile,
+    })
+    .unwrap();
+    p.test_without_send_delays().await.unwrap();
+    p.add_relay(relay).await.unwrap();
+    p.start().await.unwrap();
+    Person {
+        _main: main,
+        p,
+        rx,
+        events: Vec::new(),
+    }
+}
+
+/// One round of fetching for everyone, then a short pause.
+async fn round(people: &mut [&mut Person]) {
+    until("a round", people, |_| true).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+}
+
+/// Fetches everyone's mail until `cond` holds (personas fetch only every
+/// 1–3 minutes by themselves).
+async fn until(what: &str, people: &mut [&mut Person], cond: impl Fn(&[&mut Person]) -> bool) {
+    for _ in 0..120 {
+        for x in people.iter_mut() {
+            let _ = x.p.fetch_once(Duration::from_secs(5)).await;
+            while let Ok(e) = x.rx.try_recv() {
+                x.events.push(e);
+            }
+        }
+        if cond(people) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("timed out waiting until {what}");
+}
+
+fn got(x: &Person, f: impl Fn(&Event) -> bool) -> bool {
+    x.events.iter().any(f)
+}
+
+fn said(x: &Person, from: &str, body: &str) -> bool {
+    got(
+        x,
+        |e| matches!(e, Event::GroupMessage { from: f, body: b, .. } if f == from && b == body),
+    )
+}
+
+async fn knows(x: &Person, name: &str) -> bool {
+    x.p.contacts().await.unwrap().iter().any(|c| c.name == name)
+}
+
+async fn names(x: &Person) -> Vec<String> {
+    x.p.group_info()
+        .await
+        .unwrap()
+        .unwrap()
+        .members
+        .into_iter()
+        .map(|m| m.name)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invite_join_and_talk() {
+    let relay = start_relay().await;
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut ann = person(dirs[0].path(), &relay).await;
+    let mut bob = person(dirs[1].path(), &relay).await;
+    let mut cat = person(dirs[2].path(), &relay).await;
+
+    // Only personas have groups.
+    let (plain, _) = make(dirs[3].path(), "plain", Mode::Full);
+    assert!(matches!(
+        plain.create_group("x", "y").await,
+        Err(CoreError::GroupNeedsPersona)
+    ));
+
+    let info = ann.p.create_group("book club", "ann").await.unwrap();
+    assert_eq!(info.version, 1);
+    assert!(info.members[0].admin && info.members[0].me);
+    assert!(matches!(
+        ann.p.create_group("again", "ann").await,
+        Err(CoreError::GroupExists)
+    ));
+    let code = ann.p.group_invite(5, false).await.unwrap();
+    assert!(code.starts_with("sealtor-group1:"));
+    // Members cannot invite.
+    assert_eq!(bob.p.join_group(&code, "bob").await.unwrap(), "book club");
+    assert_eq!(bob.p.group_info().await.unwrap().unwrap().state, GroupState::Joining);
+    assert!(matches!(
+        bob.p.group_send("too early").await,
+        Err(CoreError::GroupJoining)
+    ));
+    until("bob is let in", &mut [&mut ann, &mut bob], |p| {
+        got(
+            p[1],
+            |e| matches!(e, Event::GroupJoined { group } if group == "book club"),
+        )
+    })
+    .await;
+    assert!(matches!(
+        bob.p.group_invite(1, false).await,
+        Err(CoreError::NotGroupAdmin)
+    ));
+
+    // A second newcomer: the members exchange devices and say hello.
+    cat.p.join_group(&code, "cat").await.unwrap();
+    until("cat is in and knows bob", &mut [&mut ann, &mut bob, &mut cat], |p| {
+        got(p[2], |e| matches!(e, Event::GroupJoined { .. }))
+    })
+    .await;
+    for _ in 0..120 {
+        if knows(&bob, "cat").await && knows(&cat, "bob").await {
+            break;
+        }
+        round(&mut [&mut ann, &mut bob, &mut cat]).await;
+    }
+    assert!(
+        knows(&bob, "cat").await && knows(&cat, "bob").await,
+        "members became contacts"
+    );
+    assert_eq!(names(&ann).await, ["ann", "bob", "cat"]);
+    assert_eq!(names(&cat).await, ["ann", "bob", "cat"]);
+
+    // One message, everyone gets it, named as in the roster.
+    cat.p.group_send("hello everyone").await.unwrap();
+    bob.p.group_send("hi cat").await.unwrap();
+    until("everyone reads everyone", &mut [&mut ann, &mut bob, &mut cat], |p| {
+        said(p[0], "cat", "hello everyone")
+            && said(p[1], "cat", "hello everyone")
+            && said(p[0], "bob", "hi cat")
+            && said(p[2], "bob", "hi cat")
+    })
+    .await;
+    let hist = ann.p.group_history(10).await.unwrap();
+    assert_eq!(hist.len(), 2);
+    assert!(hist.iter().all(|(_, from)| from.is_some()));
+    let mine = cat.p.group_history(10).await.unwrap();
+    assert!(
+        mine.iter()
+            .any(|(m, from)| from.is_none() && m.body == b"hello everyone")
+    );
+    // Nothing reached anyone's main account.
+    assert!(ann._main.contacts().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admins_mute_suspend_approve_and_members_leave() {
+    let relay = start_relay().await;
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut ann = person(dirs[0].path(), &relay).await;
+    let mut bob = person(dirs[1].path(), &relay).await;
+    let mut cat = person(dirs[2].path(), &relay).await;
+    let mut dan = person(dirs[3].path(), &relay).await;
+    ann.p.create_group("club", "ann").await.unwrap();
+    let open = ann.p.group_invite(2, false).await.unwrap();
+    bob.p.join_group(&open, "bob").await.unwrap();
+    cat.p.join_group(&open, "cat").await.unwrap();
+    until("bob and cat are in", &mut [&mut ann, &mut bob, &mut cat], |p| {
+        got(p[1], |e| matches!(e, Event::GroupJoined { .. })) && got(p[2], |e| matches!(e, Event::GroupJoined { .. }))
+    })
+    .await;
+    // The invite was for two.
+    assert!(dan.p.join_group(&open, "dan").await.is_ok());
+    for _ in 0..8 {
+        round(&mut [&mut ann, &mut dan]).await;
+    }
+    assert_eq!(names(&ann).await, ["ann", "bob", "cat"]);
+
+    // Muted: bob cannot post; the others see it.
+    ann.p
+        .group_admin(GroupAction::Mute {
+            name: "bob".into(),
+            minutes: 60,
+        })
+        .await
+        .unwrap();
+    until("bob learns he is muted", &mut [&mut ann, &mut bob], |p| {
+        got(
+            p[1],
+            |e| matches!(e, Event::GroupUpdated { changes } if matches!(changes[..], [Change::Muted { .. }])),
+        )
+    })
+    .await;
+    assert!(matches!(bob.p.group_send("can I?").await, Err(CoreError::GroupMuted)));
+    // Members cannot act as admins.
+    assert!(matches!(
+        bob.p.group_admin(GroupAction::Suspend { name: "cat".into() }).await,
+        Err(CoreError::NotGroupAdmin)
+    ));
+
+    // Suspended: cat gets nothing more and is refused.
+    ann.p
+        .group_admin(GroupAction::Suspend { name: "cat".into() })
+        .await
+        .unwrap();
+    until(
+        "cat is suspended everywhere",
+        &mut [&mut ann, &mut bob, &mut cat],
+        |p| {
+            got(
+                p[2],
+                |e| matches!(e, Event::GroupUpdated { changes } if matches!(changes[..], [Change::Suspended { .. }])),
+            )
+        },
+    )
+    .await;
+    assert!(matches!(
+        cat.p.group_send("still here").await,
+        Err(CoreError::GroupSuspended)
+    ));
+    ann.p.group_send("after the suspension").await.unwrap();
+    until("bob reads it", &mut [&mut ann, &mut bob, &mut cat], |p| {
+        said(p[1], "ann", "after the suspension")
+    })
+    .await;
+    assert!(!said(&cat, "ann", "after the suspension"));
+
+    // Bob leaves: the admin drops him from the roster with his signature.
+    bob.p.group_leave().await.unwrap();
+    assert_eq!(bob.p.group_info().await.unwrap().unwrap().state, GroupState::Left);
+    until("ann drops bob", &mut [&mut ann, &mut bob], |_| true).await;
+    for _ in 0..120 {
+        if names(&ann).await == ["ann", "cat"] {
+            break;
+        }
+        round(&mut [&mut ann, &mut bob]).await;
+    }
+    assert_eq!(names(&ann).await, ["ann", "cat"], "{:#?}", ann.events);
+
+    // A manual invite: ann has to approve.
+    let manual = ann.p.group_invite(1, true).await.unwrap();
+    let mut eve = person(tempfile::tempdir().unwrap().keep().as_path(), &relay).await;
+    eve.p.join_group(&manual, "eve").await.unwrap();
+    until("ann sees eve's request", &mut [&mut ann, &mut eve], |p| {
+        got(p[0], |e| matches!(e, Event::GroupJoinRequest { name } if name == "eve"))
+    })
+    .await;
+    assert_eq!(ann.p.group_info().await.unwrap().unwrap().requests, ["eve"]);
+    ann.p
+        .group_admin(GroupAction::Approve { name: "eve".into() })
+        .await
+        .unwrap();
+    until("eve is in", &mut [&mut ann, &mut eve], |p| {
+        got(p[1], |e| matches!(e, Event::GroupJoined { .. }))
+    })
+    .await;
+    assert_eq!(names(&eve).await, ["ann", "cat", "eve"]);
+}

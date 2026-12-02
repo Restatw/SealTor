@@ -1,4 +1,4 @@
-# SealTor 協定規格（協定 v6、資料庫 schema v12）
+# SealTor 協定規格（協定 v6、資料庫 schema v13）
 
 [English](../PROTOCOL.md) | **繁體中文**
 
@@ -125,6 +125,14 @@ Content =
   PersonaLinkCode { persona_id, code }      │ 虛擬身分（GROUPS.md §3）；只限主帳號自己的裝置之間，
   PersonaRemoved { persona_id }             │ 虛擬身分帳號內一律不用
   PersonaHello                              ┘
+  GroupRoster(Roster)                       ┐
+  GroupRosterRequest { group_id, from_version }
+  GroupJoin { group_id, name }              │
+  GroupWelcome { roster, cards: [Card] }    │ 群組（§8）；只限虛擬身分之間
+  GroupCards { group_id, cards: [Card] }    │
+  GroupHello { group_id }                   │
+  GroupText { group_id, roster: RosterRef, text }
+  GroupLeave(Leave)                         ┘
 FastOffer   { session: [u8;16], cert: QUIC 憑證的 SHA-256, candidates: [FastCandidate]（≤ 16）, expires_ms }
 FastAnswer  { session, cert: Option<…>（None = 拒絕）, candidates: [FastCandidate] }
 FastCandidate { path: lan|upnp|direct|relayed, addr: "ip:port"（≤ 64 位元組；`lan` 必須是私有或 loopback IPv4） }
@@ -267,3 +275,41 @@ Client 端 onion listener：同時 32 條連線；每連線突發 200、每秒 2
 - 所有寫入以 SAVEPOINT 包成交易；訊息與其 Olm 狀態一起提交或一起回滾。
 - 檔案（送出與收到的）存在資料庫內，和訊息一樣靜態加密；另存出去的副本就是一般檔案，不再受 SealTor 保護。刪除聯絡人時，該對話的檔案一併刪除。
 - 虛擬身分：每個是一個資料目錄 `personas/<hex id>/`，有自己的資料庫，用隨機的 32 bytes raw key 開啟。主資料庫的 `personas` 資料表保存 `(persona_id, label, db_key)`；虛擬身分自己的資料庫標記為 `persona = 1`，不能再管理虛擬身分。刪除虛擬身分會移除那一列和它的目錄（必須先關閉）。
+- 群組（§8），存在虛擬身分的資料庫：`groups`（狀態：加入中、成員、已離開）、`group_rosters`（每個版本）、`group_invites` 與 `group_invite_uses`、`group_requests`（手動核准的加入申請）、`group_leaves`（保留到名冊移出該成員）。
+
+---
+
+## 8. 群組（只限虛擬身分；模型與規則見 GROUPS.md）
+
+群組存在虛擬身分裡；虛擬身分的聯絡人就是其他成員。有簽章的聲明使用虛擬身分的帳號金鑰，所以只有建立或加入時用的那台裝置能簽署（邀請碼、管理員變更、離開）。
+
+```
+Roster      { body: RosterBody, proof: Admin { signer: 帳號金鑰, signature } }
+RosterBody  { group_id, version, at（分鐘）, name, members: [Member]（1–50，依加入順序）, policy, departures: [Leave] }
+Member      { 帳號金鑰, name（1–32 字元）, role: Admin|Member, since, muted_until, suspended: Option<{ by, at }> }
+Leave       { group_id, account, at, signature }        簽署 "sealtor-group-leave-v1" ‖ group_id ‖ account ‖ BE64(at)
+簽署內容    "sealtor-roster-v1" ‖ group_id ‖ BE64(version) ‖ postcard(body)
+GroupInvite { group_id, name, invite: Invite, max_uses（1–50）, expires_at_ms（≤ 7 天）, manual, signature }
+            代碼 "sealtor-group1:" + base64url(postcard)，由邀請的帳號簽署 "sealtor-group-invite-v1" ‖ postcard(欄位)
+Card        { list: DeviceList, devices: [DeviceInfo] }
+```
+
+**第 1 版**只有建立者一人，身分為管理員，由他自己簽署。**新成員的第一份名冊**（在 `GroupWelcome` 裡）必須格式正確、由其中一位管理員簽署，並且列出新成員。**之後每個版本** n+1，只有在以下條件都成立時才接受（GROUPS.md §5.1–5.2）：由第 n 版的管理員簽署；`at` 不早於第 n 版，且最多比本機時鐘快 60 分鐘；設定未改變；保留的成員維持原順序並排在所有新成員之前；新成員是一般成員且沒有任何設定；沒有人的名稱、角色或 `since` 被改；禁言（最多 24 小時後）與停權（由簽署者、時間為 `at`）只能改動順位在簽署者之後的一般成員，且簽署者過去 24 小時的停權不超過 `admin_removals_per_day`；成員只有在 `departures` 附有他有效的 `Leave`，或停權滿一週後，才能移出。版本不連續時不套用，改向寄件人送 `GroupRosterRequest`。同一個版本號有兩份不同的名冊時，SHA-256 較小者勝出。
+
+收件規則（否則拒收，且在任何寫入之前）：
+
+| 內容 | 接受條件 |
+|---|---|
+| `GroupRoster` | 屬於我們的群組（也接受自己的裝置寄來的；還沒有群組的裝置，如果名冊列出自己，就當成第一份名冊） |
+| `GroupRosterRequest` | 來自成員；回覆最多 20 個之後的版本 |
+| `GroupJoin { name }` | 我們是管理員且是成員，寄件人兌換過本群組的邀請碼，名稱有效。自動邀請：把寄件人加進名冊（名稱自動避免重複），把它的 `Card` 寄給成員（`GroupCards`），把名冊和成員的名片寄給寄件人（`GroupWelcome`，每則 8 張名片）。手動邀請：保留到管理員核准 |
+| `GroupWelcome` | 加入中時，只接受我們透過他加入的帳號；成為成員後，只接受管理員 |
+| `GroupCards`、`GroupHello` | 來自成員 |
+| `GroupText { roster: RosterRef, text }` | 我們是成員；寄件人是成員，未被停權、未離開、未被禁言；文字 ≤ 16 KiB。`RosterRef` 較新或不同時，向寄件人要它的名冊 |
+| `GroupLeave(Leave)` | 簽章有效，且是寄件人自己的離開聲明。能簽署的管理員會立刻把該成員移出 |
+
+**新增的授權情況**（§4.3）：虛擬身分接受兌換了它某個群組邀請碼的陌生帳號（每個 token 依帳號計數，上限 `max_uses`），或是名冊上未被停權的成員。這類聯絡人以名冊上的名稱命名。成員之間雙向建立 session：新成員對 `Welcome` 裡的每張名片送 `GroupHello`，每位成員也對新成員的名片送；哪一則在收件人已有名冊之後送達，就由哪一則建立 session。
+
+**送出：** 一則群組訊息是一筆訊息紀錄，對話鍵是群組 id；每位會收到訊息的成員的每台裝置，以及我們自己的其他裝置（`SentText { peer: group_id }`）各有一筆 outbox。每份副本各自加密、各自封裝；從虛擬身分送出時，各自隨機延遲。
+
+**整理：** 套用名冊後，虛擬身分裡不在名冊上（也不在等待核准）的聯絡人會被移除。套用群組訊息時發生錯誤會回滾並回報，不會卡住信箱。

@@ -21,8 +21,8 @@ pub use local::Local;
 pub use profiles::Profiles;
 pub use remote::RemoteClient;
 pub use sealtor_core::{
-    FastOption, FastOverride, FastSession, FastSettings, FastState, FileInfo, FileStatus, MessageKind, MessageState,
-    Mode, OwnDevice, PersonaInfo,
+    FastOption, FastOverride, FastSession, FastSettings, FastState, FileInfo, FileStatus, GroupAction, GroupInfo,
+    GroupState, MemberInfo, MessageKind, MessageState, Mode, OwnDevice, PersonaInfo, group::Change as GroupChange,
 };
 pub use server::serve;
 pub use types::{AppEvent, ContactDeviceInfo, ContactInfo, FileData, Info, MessageInfo, NetStatus, Tagged, TorState};
@@ -113,6 +113,19 @@ pub trait Api: Send + Sync {
     /// Offers a fast path; the outcome arrives as an event.
     async fn fast_connect(&self, contact: &str) -> Result<()>;
     async fn fast_sessions(&self) -> Result<Vec<FastSession>>;
+
+    /// Groups (docs/GROUPS.md); a persona has at most one.
+    async fn group_info(&self) -> Result<Option<GroupInfo>>;
+    async fn create_group(&self, name: &str, my_name: &str) -> Result<GroupInfo>;
+    /// Admins: an invite for up to `max_uses` people, valid 7 days.
+    async fn group_invite(&self, max_uses: u8, manual: bool) -> Result<String>;
+    /// Returns the group's name; [`sealtor_core::Event::GroupJoined`] follows.
+    async fn join_group(&self, code: &str, my_name: &str) -> Result<String>;
+    async fn group_send(&self, text: &str) -> Result<Uuid>;
+    /// Newest `limit` group messages, oldest first, with the senders' names.
+    async fn group_history(&self, limit: u32) -> Result<Vec<MessageInfo>>;
+    async fn group_admin(&self, action: GroupAction) -> Result<Vec<GroupChange>>;
+    async fn group_leave(&self) -> Result<()>;
 }
 
 /// The main account and its personas.

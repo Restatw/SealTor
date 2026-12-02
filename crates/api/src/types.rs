@@ -69,6 +69,9 @@ pub struct MessageInfo {
     pub sent_at_ms: u64,
     pub state: MessageState,
     pub kind: MessageKind,
+    /// In a group: the sender's name (`None` for our own messages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 impl From<StoredMessage> for MessageInfo {
@@ -83,6 +86,7 @@ impl From<StoredMessage> for MessageInfo {
             sent_at_ms: m.sent_at_ms,
             state: m.state,
             kind: m.kind,
+            from: None,
         }
     }
 }

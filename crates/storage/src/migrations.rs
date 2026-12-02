@@ -221,4 +221,54 @@ pub const MIGRATIONS: &[&str] = &[
         removed         INTEGER NOT NULL DEFAULT 0  -- deleted on another device; erased when closed
     );
     "#,
+    // v13 — groups (docs/GROUPS.md), kept by the persona of each group. Group
+    // messages are ordinary messages whose conversation key is the group id.
+    r#"
+    CREATE TABLE groups (
+        group_id        BLOB PRIMARY KEY,
+        state           INTEGER NOT NULL,   -- 0 joining (waiting for the Welcome), 1 member, 2 left
+        my_name         TEXT NOT NULL,      -- the name asked for when joining
+        inviter         BLOB,               -- account we joined through (while joining)
+        created_at_ms   INTEGER NOT NULL
+    );
+
+    CREATE TABLE group_rosters (
+        group_id        BLOB NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,
+        version         INTEGER NOT NULL,
+        roster          BLOB NOT NULL,      -- postcard(Roster)
+        PRIMARY KEY (group_id, version)
+    );
+
+    CREATE TABLE group_invites (
+        token           BLOB PRIMARY KEY,
+        group_id        BLOB NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,
+        max_uses        INTEGER NOT NULL,
+        expires_at_ms   INTEGER NOT NULL,
+        manual          INTEGER NOT NULL
+    );
+
+    CREATE TABLE group_invite_uses (
+        token           BLOB NOT NULL REFERENCES group_invites(token) ON DELETE CASCADE,
+        account_id      BLOB NOT NULL,
+        PRIMARY KEY (token, account_id)
+    );
+
+    -- Join requests: waiting for an admin (manual invites), or approved.
+    CREATE TABLE group_requests (
+        group_id        BLOB NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,
+        account_id      BLOB NOT NULL,
+        name            TEXT NOT NULL,
+        manual          INTEGER NOT NULL,
+        at_ms           INTEGER NOT NULL,
+        PRIMARY KEY (group_id, account_id)
+    );
+
+    -- Signed leaves, until a roster drops the member (and as its evidence).
+    CREATE TABLE group_leaves (
+        group_id        BLOB NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,
+        account         BLOB NOT NULL,      -- 32-byte account key
+        leave           BLOB NOT NULL,      -- postcard(Leave)
+        PRIMARY KEY (group_id, account)
+    );
+    "#,
 ];

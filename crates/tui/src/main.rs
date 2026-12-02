@@ -94,6 +94,8 @@ enum Msg {
     Done(Result<Vec<Out>>),
     Contacts(Vec<String>),
     Personas(Vec<sealtor_api::PersonaInfo>),
+    /// The shown persona's group, as just loaded.
+    Group(Option<sealtor_api::GroupInfo>),
     /// The relays of the account now shown, and their reachability.
     Relays(std::collections::BTreeMap<String, bool>),
     /// The daemon we were attached to went away.
@@ -311,6 +313,7 @@ async fn ui(
         Err(e) => app.error(format!("{e:#}")),
     }
     app.personas = accounts.personas().await.unwrap_or_default();
+    app.set_group(api.group_info().await.unwrap_or_default());
 
     let mut term = ratatui::init();
     // Mouse: a click copies underlined text, the wheel scrolls. (Selecting
@@ -364,6 +367,15 @@ async fn ui_loop(
             },
             Msg::Term(_) => {}
             Msg::App(ev) => {
+                let shown = ev.persona.as_deref() == app.persona.as_ref().map(|p| p.id.as_str());
+                if shown
+                    && matches!(
+                        ev.event,
+                        AppEvent::Core(Event::GroupUpdated { .. } | Event::GroupJoined { .. })
+                    )
+                {
+                    refresh_group(api, tx);
+                }
                 let persona_sync = match &ev.event {
                     AppEvent::Core(Event::PersonaAdded { .. }) => Some(None),
                     AppEvent::Core(Event::PersonaRemoved { id, .. }) => Some(Some(id.clone())),
@@ -395,9 +407,11 @@ async fn ui_loop(
                                         app.switch(to);
                                         refresh_contacts(api, tx);
                                         refresh_relays(api, tx);
+                                        refresh_group(api, tx);
                                     }
                                     Err(e) => app.error(format!("{e:#}")),
                                 },
+                                Out::GroupChanged => refresh_group(api, tx),
                                 o => app.apply(o),
                             }
                         }
@@ -408,6 +422,7 @@ async fn ui_loop(
             Msg::Contacts(c) => app.apply(Out::Contacts(c)),
             Msg::Relays(r) => app.net.relays = r,
             Msg::Personas(p) => app.personas = p,
+            Msg::Group(g) => app.set_group(g),
             Msg::Disconnected => {
                 if app.daemon == Some(true) {
                     app.daemon = Some(false);
@@ -436,13 +451,16 @@ fn spawn(
     let (accounts, current) = (accounts.clone(), app.persona.as_ref().map(|p| p.id.clone()));
     tokio::spawn(async move {
         let res = match to {
+            Some(to) if to == app::GROUP_CHAT => commands::group_send(api.as_ref(), &line).await.map(|o| vec![o]),
             Some(to) => commands::send(api.as_ref(), &to, &line).await.map(|o| vec![o]),
-            None => match line.strip_prefix("/persona") {
-                Some(rest) if rest.is_empty() || rest.starts_with(' ') => {
-                    commands::persona(accounts.as_ref(), current.as_deref(), rest.trim()).await
+            None => {
+                let (cmd, rest) = line.split_once(' ').unwrap_or((&line, ""));
+                match cmd {
+                    "/persona" => commands::persona(accounts.as_ref(), current.as_deref(), rest.trim()).await,
+                    "/group" => commands::group(accounts.as_ref(), api.as_ref(), rest.trim()).await,
+                    _ => commands::run(api, chat, line).await,
                 }
-                _ => commands::run(api, chat, line).await,
-            },
+            }
         };
         let _ = tx.send(Msg::Done(res));
     });
@@ -463,6 +481,15 @@ fn refresh_personas(accounts: &Arc<dyn Accounts>, tx: &mpsc::UnboundedSender<Msg
     tokio::spawn(async move {
         if let Ok(p) = accounts.personas().await {
             let _ = tx.send(Msg::Personas(p));
+        }
+    });
+}
+
+fn refresh_group(api: &Arc<dyn Api>, tx: &mpsc::UnboundedSender<Msg>) {
+    let (api, tx) = (api.clone(), tx.clone());
+    tokio::spawn(async move {
+        if let Ok(g) = api.group_info().await {
+            let _ = tx.send(Msg::Group(g));
         }
     });
 }

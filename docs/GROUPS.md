@@ -84,7 +84,7 @@ RosterRef     { version, hash: first 8 bytes of the roster's SHA-256 }
 Card          { account, devices: [DeviceInfo] }                  DeviceInfo as in PROTOCOL §2.3
 ```
 
-- Group content is accepted only from accounts in the current roster of that group, and from group contacts only `Group*`, `Roster*`, `Proposal`, `Vote`, `Veto`, `Certificate`, `Leave`, `Routes`, `DeviceList` and `FileChunk` are accepted. Private messages between members come later.
+- Group content is accepted only from accounts in the current roster of that group. Members are ordinary contacts of the persona, so they can also write to each other privately. A group persona's contacts are its members only: whoever is not in the roster (and not waiting for approval) is removed when a roster is applied.
 - Each copy uses the ordinary `Payload.message_id`, so retries and de-duplication work as they do today. The group conversation shows a message once and de-duplicates by (sender account, message ID).
 - `RosterRef` in every group message lets members notice a roster they missed: a receiver that is behind sends `RosterRequest` to the sender, so it catches up as soon as anyone talks. The same version with a different hash means the group has **split** (§6.3): the client shows a warning and which members are on which roster.
 - **Cost:** one message means one copy per device of every other member. For 50 members that is 49 or more copies. Text is small, but files are not, so `GroupFile` is limited by the policy (`file_max_mib`, default 2, at most 16) and is never downloaded automatically.
@@ -187,7 +187,7 @@ code        = "sealtor-group1:" + base64url(postcard(GroupInvite))
 1. The newcomer's client creates a new persona and redeems the invite with the admin's persona. This is the existing contact invite, except that one token can be redeemed by up to `max_uses` accounts. The first message carries a `JoinRequest` with the name the newcomer wants.
 2. The admin's client approves (`Auto`) or asks the admin (`Manual`). It then publishes a roster that adds the newcomer at the end and sends it to every member.
 3. The admin sends the newcomer a `Welcome`: the current roster (trusted like an invite, being the first one it accepts) and a `Card` for every member, split into several messages so each fits an envelope.
-4. The newcomer sends a `Hello`, with an intro, to every device of every member. This needs **one new authorization case** (PROTOCOL §4.3): a persona accepts an unknown account if that account is in the current roster of one of its groups, and treats it as a contact of that group only. Messages from unknown accounts that arrive before the roster are kept undecrypted for up to 7 days (at most 64 per group) and tried again when a roster arrives.
+4. The newcomer sends a `Hello`, with an intro, to every device of every member, and every member, having received the newcomer's devices from the admin (`GroupCards`), does the same towards the newcomer. This needs **one new authorization case** (PROTOCOL §4.3): a persona accepts an unknown account if that account is in the current roster of its group. Because both sides say hello, whichever message arrives after the receiver has the roster opens the session; nothing has to be held back.
 5. Members answer with their routes as usual (§4.4 step 5), which confirms the session.
 
 A new member sees only what is sent after they join, because nothing is stored centrally. The main account never accepts unknown accounts this way. Only persona accounts do, and only for accounts in a roster.
@@ -258,6 +258,6 @@ Every member is already a contact of every other member. So any member can start
 | Phase | Scope |
 |---|---|
 | 1 | Personas: several profiles in one daemon, switching in the TUI, persona lanes, schedules, coarse clock and neutral device names, adding personas to the user's other devices, deletion. **Done.** |
-| 2 | Groups with text: invites (`Auto`/`Manual`, `max_uses`), roster with admins and ranks, `Welcome` and automatic sessions, sending to everyone with random delays, muting, suspending and leaving, catching up on missed rosters, split detection, name fingerprints. Up to 50 members. |
+| 2 | Groups with text: invites (`Auto`/`Manual`, `max_uses`), roster with admins and ranks, `Welcome` and automatic sessions, sending to everyone with random delays, muting, suspending and leaving, catching up on missed rosters, split detection, name fingerprints. Up to 50 members. **Done**, with these limits: only the device a persona was created or joined on signs (invites, admin actions, leaving); a suspended member is dropped by the next admin change after the week, not on a timer; when two admins change the roster at once, the losing admin is told and redoes the change by hand; after leaving, the persona stays (read-only) until deleted. |
 | 3 | Votes, vetoes and freezing, appeals of suspensions, files in groups, local block, gap detection, a new group with the same members. |
 | Later | Named personas shared by several groups; private messages between members; larger groups (Sender Keys or MLS). |

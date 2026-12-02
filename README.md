@@ -152,6 +152,20 @@ A persona uses relay mailboxes only and never the fast path. It has its own Tor 
 The daemon and the TUI keep every persona online; messages for the account you are not looking at show up as a count in the header.
 A persona made on one of your devices appears on the others by itself (they must run the daemon or the TUI), and deleting it on one deletes it everywhere.
 
+### Groups
+
+Every group gets its own persona, so the members never learn your real account, and relays see only one-to-one messages ([docs/GROUPS.md](docs/GROUPS.md)). Up to 50 members; text only for now.
+
+```sh
+/group new ann Book club          # start a group as "ann" (a new persona; you are its admin)
+/group invite 5                   # an invite for 5 people (add "manual" to approve each)
+/group join <code> bob            # join as "bob" (a new persona; an admin lets you in)
+/group                            # members, admins, mutes; symbols next to names are key fingerprints
+/group mute bob 60 · /group remove bob · /group approve dee · /group leave    # see /group help
+```
+
+In a group's persona, just type to write to every member. Each copy is sent on its own, so a relay sees the same as for one-to-one messages.
+
 ### Run a relay
 
 ```sh

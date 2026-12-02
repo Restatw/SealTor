@@ -14,6 +14,7 @@ mod files;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
 pub mod group;
+mod group_ops;
 mod hlc;
 mod invite;
 mod keyfile;
@@ -23,6 +24,7 @@ mod persona;
 
 pub use fast::{FastOption, FastOverride, FastSession, FastSettings, FastState};
 pub use files::{CHUNK_SIZE, MAX_FILE_BYTES, clean_name};
+pub use group_ops::{GroupAction, GroupInfo, GroupState, MemberInfo};
 pub use invite::{INVITE_TTL_MS, Invite, InviteError, LINK_TTL_MS, LinkRequest};
 pub use persona::{MAX_LABEL_CHARS, PERSONA_DEVICE_NAME, PERSONAS_DIR, PersonaInfo, PersonaOpen};
 pub use sealtor_crypto::kdf::KdfParams;
@@ -118,6 +120,30 @@ pub enum CoreError {
     PersonaNotMain,
     #[error("personas never use the fast path: it would show your network address to the other side")]
     PersonaNoFast,
+    #[error("groups live in personas: make one first (/persona new)")]
+    GroupNeedsPersona,
+    #[error("this persona has no group")]
+    NoGroup,
+    #[error("this persona already has a group (one group per persona)")]
+    GroupExists,
+    #[error("still waiting for an admin to let you in")]
+    GroupJoining,
+    #[error("you left this group")]
+    GroupLeft,
+    #[error("only admins can do that")]
+    NotGroupAdmin,
+    #[error("only the device this persona was made on can sign for the group (invites, admin actions, leaving)")]
+    GroupNotPrimary,
+    #[error("no member called {0}")]
+    UnknownMember(String),
+    #[error("a name has 1–32 characters (a group name 1–64), no control characters and no surrounding spaces")]
+    BadGroupName,
+    #[error("an admin muted you for now")]
+    GroupMuted,
+    #[error("an admin suspended you from this group")]
+    GroupSuspended,
+    #[error(transparent)]
+    Group(#[from] group::GroupError),
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -222,6 +248,25 @@ pub enum Event {
     PersonaRemoved {
         id: String,
         label: String,
+    },
+    /// A message to our group (personas only).
+    GroupMessage {
+        from: String,
+        message_id: Uuid,
+        body: String,
+        sent_at_ms: u64,
+    },
+    /// The group's roster changed.
+    GroupUpdated {
+        changes: Vec<group::Change>,
+    },
+    /// Someone used a manual invite and waits for an admin.
+    GroupJoinRequest {
+        name: String,
+    },
+    /// An admin let us into the group.
+    GroupJoined {
+        group: String,
     },
     /// A fast path to a contact opened, closed, was declined or failed.
     FastPath {
