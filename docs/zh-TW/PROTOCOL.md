@@ -227,6 +227,7 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
    - `PersonaRemoved`：把虛擬身分標記為已刪除，關閉後清除（最晚在下次啟動時）；
    - `PersonaHello`：對本機建立的每個虛擬身分，各寄一則 `PersonaAdd` 給寄件裝置；
    - `File` / `SentFile`：存描述（先前收到、超出 `chunks` 的區塊會刪除）；`FileChunk`：存區塊。
+   - 來自在本機被封鎖的帳號（`blocked` 資料表）：`Text`、`File`、`FileChunk` 和 `GroupText` 照常確認收到，但不儲存（只留去重用的空紀錄）也不顯示；其他內容照常處理。
 4. 存 Olm session（與更新後的 Olm account），存訊息（`SentText` 與 `SentFile` 存成該對話中的「我送出的」訊息；`FileChunk` 只存訊息本身、不存資料，用來辨認重送）。
    若這則訊息讓某個檔案到齊，就檢查雜湊並回報完整或損壞。
 5. 若寄件裝置原本未知：回送我們的路由（同時確認 session）。

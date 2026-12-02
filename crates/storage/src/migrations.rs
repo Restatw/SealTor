@@ -283,6 +283,11 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (proposal, voter, veto)
     );
 
+    -- Blocked locally: their messages and files are dropped unseen.
+    CREATE TABLE blocked (
+        account_id      BLOB PRIMARY KEY
+    );
+
     -- Signed leaves, until a roster drops the member (and as its evidence).
     CREATE TABLE group_leaves (
         group_id        BLOB NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,

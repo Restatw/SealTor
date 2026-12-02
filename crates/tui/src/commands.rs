@@ -148,6 +148,21 @@ pub const COMMANDS: &[Command] = &[
         arg: Arg::Contact,
     },
     Command {
+        name: "/block",
+        usage: ["/block <名字>", "/block <name>"],
+        help: [
+            "封鎖聯絡人或群組成員：在這台裝置上丟棄他的訊息（/unblock 解除）",
+            "block a contact or group member: drop their messages on this device (/unblock undoes it)",
+        ],
+        arg: Arg::Contact,
+    },
+    Command {
+        name: "/unblock",
+        usage: ["/unblock <名字>", "/unblock <name>"],
+        help: ["解除封鎖", "unblock"],
+        arg: Arg::Contact,
+    },
+    Command {
         name: "/remove",
         usage: ["/remove <名字>", "/remove <name>"],
         help: [
@@ -1298,6 +1313,14 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                         },
                         Style::new().fg(Color::DarkGray),
                     ),
+                    Span::styled(
+                        if c.blocked {
+                            trs!("  ⛔ 已封鎖", "  ⛔ blocked")
+                        } else {
+                            ""
+                        },
+                        Style::new().fg(Color::Red),
+                    ),
                 ]));
             }
             out.push(Out::Contacts(cs.into_iter().map(|c| c.name).collect()));
@@ -1416,6 +1439,23 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                     "usage: /verify <name> [ok|reset]"
                 )),
             }
+        }
+        "/block" | "/unblock" => {
+            let on = cmd == "/block";
+            let name = rest.split_whitespace().next().context(if on {
+                trs!("用法：/block <名字>", "usage: /block <name>")
+            } else {
+                trs!("用法：/unblock <名字>", "usage: /unblock <name>")
+            })?;
+            let name = clean(&api.set_blocked(name, on).await?);
+            lines.push(ok(if on {
+                tr!(
+                    "已封鎖 {name}：他的訊息和檔案在這台裝置上一律丟棄（他看不出被封鎖）。群組的名冊和投票照常處理",
+                    "blocked {name}: their messages and files are dropped on this device (they cannot tell). Group rosters and votes still count"
+                )
+            } else {
+                tr!("已解除封鎖 {name}", "unblocked {name}")
+            }));
         }
         "/remove" => {
             let name = rest

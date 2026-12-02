@@ -247,6 +247,7 @@ Content restrictions:
    - `PersonaRemoved`: mark the persona deleted; it is erased once closed (at the latest on the next start);
    - `PersonaHello`: send the sending device a `PersonaAdd` for every persona created on this device;
    - `File` / `SentFile`: store the description (chunks stored earlier beyond `chunks` are dropped); `FileChunk`: store the chunk.
+   - From an account blocked on this device (`blocked` table): `Text`, `File`, `FileChunk` and `GroupText` are acknowledged but neither stored (beyond a bodiless record for de-duplication) nor shown; everything else is handled as usual.
 4. Store the Olm session (and the updated Olm account) and the message (`SentText` and `SentFile` are stored as messages "sent by me" in that conversation; a `FileChunk` is stored without its data, only to recognize redeliveries).
    If this completed a file, check its hash and report it complete or corrupt.
 5. If the sender device was previously unknown: send back our routes (this also confirms the session).

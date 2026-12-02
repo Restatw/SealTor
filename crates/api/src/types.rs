@@ -25,6 +25,9 @@ pub struct ContactInfo {
     /// Hex.
     pub account_id: String,
     pub verified: bool,
+    /// Blocked on this device.
+    #[serde(default)]
+    pub blocked: bool,
     pub device_list_version: u64,
     pub devices: Vec<ContactDeviceInfo>,
 }
@@ -45,6 +48,7 @@ impl From<Contact> for ContactInfo {
             name: c.name,
             account_id: hex::encode(c.account_id),
             verified: c.verified,
+            blocked: false,
             device_list_version: c.device_list_version,
             devices: c
                 .devices

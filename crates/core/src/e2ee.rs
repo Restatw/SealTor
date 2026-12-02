@@ -673,6 +673,10 @@ fn accept(
 
     // 4. Persist: keys/routes, ratchet state, message — all in the caller's transaction.
     let mut events = Vec::new();
+    // Blocked locally: messages and files are acknowledged (the sender cannot
+    // tell) but dropped; everything else, group rosters and votes included,
+    // is handled as usual.
+    let blocked = !is_self && s.is_blocked(&account)?;
     let mut rotate = false;
     if new_contact {
         let wanted = member_name.unwrap_or_else(|| contact_name_from(&payload_device_name(payload)));
@@ -717,6 +721,8 @@ fn accept(
                 rotate = true;
             }
         }
+        // From a blocked account: acknowledged, never kept (below).
+        Content::File(_) | Content::FileChunk { .. } if blocked => {}
         Content::File(f) | Content::SentFile { file: f, .. } => {
             s.set_file_meta(&account, &f.file_id, &files::meta_of(f), now)?;
         }
@@ -766,6 +772,10 @@ fn accept(
     let hlc = inner.hlc.lock().unwrap().observe(payload.hlc, now);
     let from = s.contact_by_account(&account)?.map(|c| c.name).unwrap_or_default();
     let (peer, outgoing, kind, body) = match &payload.content {
+        // Kept only to recognize redeliveries; nothing is shown.
+        Content::Text(_) | Content::File(_) | Content::FileChunk { .. } | Content::GroupText { .. } if blocked => {
+            (account, false, MessageKind::Control, Vec::new())
+        }
         Content::Text(t) => {
             events.push(Event::MessageReceived {
                 from: from.clone(),

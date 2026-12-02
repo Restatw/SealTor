@@ -987,6 +987,36 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Blocks or unblocks an account locally.
+    pub fn set_blocked(&self, account_id: &Id16, blocked: bool) -> Result<()> {
+        if blocked {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO blocked (account_id) VALUES (?1)",
+                [&account_id[..]],
+            )?;
+        } else {
+            self.conn
+                .execute("DELETE FROM blocked WHERE account_id = ?1", [&account_id[..]])?;
+        }
+        Ok(())
+    }
+
+    pub fn blocked_accounts(&self) -> Result<Vec<Id16>> {
+        let mut q = self.conn.prepare("SELECT account_id FROM blocked")?;
+        let rows = q.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|r| id16(r?)).collect()
+    }
+
+    pub fn is_blocked(&self, account_id: &Id16) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM blocked WHERE account_id = ?1", [&account_id[..]], |_| {
+                Ok(())
+            })
+            .optional()?
+            .is_some())
+    }
+
     /// Renames a contact (a numeric suffix is added if the name is taken).
     pub fn rename_contact(&self, account_id: &Id16, name: &str) -> Result<String> {
         let mut candidate = name.to_owned();

@@ -285,7 +285,7 @@ Every member is already a contact of every other member. So any member can start
 | 4 | Writing style and content | people who know you | cannot be prevented |
 | 5 | A compromised device reveals every persona on it | the attacker | cannot be prevented |
 | 6 | Filling your mailbox: members know its id, removed members too | any member or former member | relay limits per mailbox; `/rotate` by hand |
-| 7 | Private messages from members | any member | to fix: local block (phase 3) |
+| 7 | Private messages from members | any member | `/block`: their messages and files are dropped on this device, unseen by them; rosters and votes still count |
 | 8 | Different messages to different members | a malicious member | detected for rosters, not prevented |
 | 9 | Admin abuse (mute, suspend, read everything) | an admin | rank and daily limits; voting admins out in phase 3 |
 | 10 | The group's size and rhythm from bursts | a relay many members share | random delays; members spread over relays (§8.2) |

@@ -84,6 +84,8 @@ pub trait Api: Send + Sync {
     async fn add_contact(&self, invite: &str, name: &str) -> Result<String>;
     async fn safety_number(&self, contact: &str) -> Result<String>;
     async fn set_verified(&self, contact: &str, verified: bool) -> Result<()>;
+    /// Blocks (or unblocks) a contact or group member on this device. Returns its name.
+    async fn set_blocked(&self, contact: &str, blocked: bool) -> Result<String>;
     async fn remove_contact(&self, contact: &str) -> Result<()>;
 
     async fn devices(&self) -> Result<Vec<OwnDevice>>;

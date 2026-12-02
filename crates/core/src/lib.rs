@@ -1101,6 +1101,21 @@ impl Core {
     }
 
     /// Marks a contact as verified (after comparing safety numbers) or not.
+    /// Blocks a contact (or a group member) on this device: its messages and
+    /// files are acknowledged but dropped unseen. Group rosters and votes
+    /// from it still count. Returns the contact's name.
+    pub async fn set_blocked(&self, name: &str, blocked: bool) -> Result<String> {
+        let c = self.contact(name).await?;
+        let (account, shown) = (c.account_id, c.name.clone());
+        self.inner.db(move |s| s.set_blocked(&account, blocked)).await?;
+        Ok(shown)
+    }
+
+    /// The accounts blocked on this device.
+    pub async fn blocked(&self) -> Result<Vec<[u8; 16]>> {
+        self.inner.db(|s| s.blocked_accounts()).await
+    }
+
     pub async fn set_verified(&self, name: &str, verified: bool) -> Result<()> {
         let c = self.contact(name).await?;
         let inner = self.inner.clone();

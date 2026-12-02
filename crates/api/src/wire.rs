@@ -73,6 +73,10 @@ pub enum Request {
     RemoveContact {
         contact: String,
     },
+    SetBlocked {
+        contact: String,
+        blocked: bool,
+    },
     Devices,
     LinkCode,
     LinkDevice {
@@ -242,6 +246,7 @@ pub async fn dispatch(api: &dyn Api, req: Request) -> Result<Value, ApiError> {
         R::SafetyNumber { contact } => json(api.safety_number(&contact).await?),
         R::SetVerified { contact, verified } => json(api.set_verified(&contact, verified).await?),
         R::RemoveContact { contact } => json(api.remove_contact(&contact).await?),
+        R::SetBlocked { contact, blocked } => json(api.set_blocked(&contact, blocked).await?),
         R::Devices => json(api.devices().await?),
         R::LinkCode => json(api.link_code().await?),
         R::LinkDevice { code } => json(api.link_device(&code).await?),

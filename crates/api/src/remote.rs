@@ -246,6 +246,14 @@ impl Api for RemoteClient {
         .await
     }
 
+    async fn set_blocked(&self, contact: &str, blocked: bool) -> Result<String> {
+        self.call(Request::SetBlocked {
+            contact: contact.into(),
+            blocked,
+        })
+        .await
+    }
+
     async fn remove_contact(&self, contact: &str) -> Result<()> {
         self.call(Request::RemoveContact {
             contact: contact.into(),

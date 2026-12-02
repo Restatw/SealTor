@@ -577,7 +577,9 @@ async fn a_suspended_member_appeals() {
     bob.p.join_group(&code, "bob").await.unwrap();
     cat.p.join_group(&code, "cat").await.unwrap();
     until("both are in", &mut [&mut ann, &mut bob, &mut cat], |p| {
-        p[1..].iter().all(|x| got(x, |e| matches!(e, Event::GroupJoined { .. })))
+        p[1..]
+            .iter()
+            .all(|x| got(x, |e| matches!(e, Event::GroupJoined { .. })))
     })
     .await;
     for _ in 0..40 {
@@ -587,17 +589,35 @@ async fn a_suspended_member_appeals() {
         round(&mut [&mut ann, &mut bob, &mut cat]).await;
     }
     skip(&[&ann, &bob, &cat], 73 * 60);
-    ann.p.group_admin(GroupAction::Suspend { name: "cat".into() }).await.unwrap();
+    ann.p
+        .group_admin(GroupAction::Suspend { name: "cat".into() })
+        .await
+        .unwrap();
     until("cat is suspended", &mut [&mut ann, &mut bob, &mut cat], |p| {
-        got(p[2], |e| matches!(e, Event::GroupUpdated { changes } if matches!(changes[..], [Change::Suspended { .. }])))
+        got(
+            p[2],
+            |e| matches!(e, Event::GroupUpdated { changes } if matches!(changes[..], [Change::Suspended { .. }])),
+        )
     })
     .await;
     // Cat may propose only her own reinstatement (or against ann).
-    assert!(cat.p.group_propose(MotionRequest::Rename { name: "mine".into() }).await.is_err());
-    let p = cat.p.group_propose(MotionRequest::Reinstate { name: "cat".into() }).await.unwrap();
+    assert!(
+        cat.p
+            .group_propose(MotionRequest::Rename { name: "mine".into() })
+            .await
+            .is_err()
+    );
+    let p = cat
+        .p
+        .group_propose(MotionRequest::Reinstate { name: "cat".into() })
+        .await
+        .unwrap();
     assert_eq!((p.electorate, p.needed), (3, 2));
     until("bob has it", &mut [&mut ann, &mut bob, &mut cat], |x| {
-        got(x[1], |e| matches!(e, Event::GroupProposed { proposal } if proposal.id == p.id))
+        got(
+            x[1],
+            |e| matches!(e, Event::GroupProposed { proposal } if proposal.id == p.id),
+        )
     })
     .await;
     bob.p.group_vote(&p.id, false).await.unwrap();
@@ -609,9 +629,61 @@ async fn a_suspended_member_appeals() {
         x.p.group_count_votes().await.unwrap();
     }
     until("cat is back", &mut [&mut ann, &mut bob, &mut cat], |p| {
-        got(p[2], |e| matches!(e, Event::GroupUpdated { changes } if matches!(changes[..], [Change::Reinstated { .. }])))
+        got(
+            p[2],
+            |e| matches!(e, Event::GroupUpdated { changes } if matches!(changes[..], [Change::Reinstated { .. }])),
+        )
     })
     .await;
     cat.p.group_send("thanks").await.unwrap();
-    until("ann reads cat again", &mut [&mut ann, &mut bob, &mut cat], |p| said(p[0], "cat", "thanks")).await;
+    until("ann reads cat again", &mut [&mut ann, &mut bob, &mut cat], |p| {
+        said(p[0], "cat", "thanks")
+    })
+    .await;
+}
+
+/// Blocking a member drops its messages here, unseen by it; the group goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_member_is_not_heard() {
+    let relay = start_relay().await;
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut ann = person(dirs[0].path(), &relay).await;
+    let mut bob = person(dirs[1].path(), &relay).await;
+    let mut cat = person(dirs[2].path(), &relay).await;
+    ann.p.create_group("club", "ann", Transport::Relay).await.unwrap();
+    let code = ann.p.group_invite(2, false).await.unwrap();
+    bob.p.join_group(&code, "bob").await.unwrap();
+    cat.p.join_group(&code, "cat").await.unwrap();
+    until("both are in", &mut [&mut ann, &mut bob, &mut cat], |p| {
+        p[1..]
+            .iter()
+            .all(|x| got(x, |e| matches!(e, Event::GroupJoined { .. })))
+    })
+    .await;
+    for _ in 0..40 {
+        if knows(&bob, "cat").await && knows(&cat, "bob").await {
+            break;
+        }
+        round(&mut [&mut ann, &mut bob, &mut cat]).await;
+    }
+    assert_eq!(cat.p.set_blocked("bob", true).await.unwrap(), "bob");
+    bob.p.group_send("can you hear me").await.unwrap();
+    bob.p.send("cat", "in private").await.unwrap();
+    until("ann hears bob", &mut [&mut ann, &mut bob, &mut cat], |p| {
+        said(p[0], "bob", "can you hear me")
+    })
+    .await;
+    for _ in 0..6 {
+        round(&mut [&mut ann, &mut bob, &mut cat]).await;
+    }
+    assert!(!said(&cat, "bob", "can you hear me"));
+    assert!(!got(&cat, |e| matches!(e, Event::MessageReceived { .. })));
+    assert!(cat.p.group_history(10).await.unwrap().is_empty());
+    // Unblocked: heard again.
+    cat.p.set_blocked("bob", false).await.unwrap();
+    bob.p.group_send("now?").await.unwrap();
+    until("cat hears bob", &mut [&mut ann, &mut bob, &mut cat], |p| {
+        said(p[2], "bob", "now?")
+    })
+    .await;
 }

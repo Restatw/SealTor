@@ -108,7 +108,17 @@ impl Api for Local {
     }
 
     async fn contacts(&self) -> Result<Vec<ContactInfo>> {
-        Ok(self.core.contacts().await?.into_iter().map(Into::into).collect())
+        let blocked = self.core.blocked().await?;
+        Ok(self
+            .core
+            .contacts()
+            .await?
+            .into_iter()
+            .map(|c| {
+                let b = blocked.contains(&c.account_id);
+                ContactInfo { blocked: b, ..c.into() }
+            })
+            .collect())
     }
 
     async fn history(&self, contact: &str, limit: u32) -> Result<Vec<MessageInfo>> {
@@ -152,6 +162,10 @@ impl Api for Local {
 
     async fn set_verified(&self, contact: &str, verified: bool) -> Result<()> {
         Ok(self.core.set_verified(contact, verified).await?)
+    }
+
+    async fn set_blocked(&self, contact: &str, blocked: bool) -> Result<String> {
+        Ok(self.core.set_blocked(contact, blocked).await?)
     }
 
     async fn remove_contact(&self, contact: &str) -> Result<()> {
