@@ -136,6 +136,22 @@ It is off by default, needs both sides to allow it, and shows your address to th
 
 Only the `lan` path exists so far; hole punching and relay forwarding are planned. See [docs/FAST_PATH.md](docs/FAST_PATH.md).
 
+### Personas
+
+A persona is a second account on the same device, kept apart from your main one: its own keys, contacts, messages and relay mailboxes, so the people you talk to through it cannot link it to you.
+It is the base of group chats ([docs/GROUPS.md](docs/GROUPS.md)), and works for one-to-one chats already.
+
+```sh
+/persona new club        # a new persona, with mailboxes on your relays
+/persona use club        # switch: invites, contacts and chats are now the persona's
+/persona use main        # back to your main account
+/persona delete club     # erases it for good (asks you to confirm)
+```
+
+A persona uses relay mailboxes only and never the fast path. It has its own Tor circuits, fetches on its own random schedule, delays what it sends by a random few seconds and shows others only whole minutes, so a relay cannot tie personas together by timing as easily.
+The daemon and the TUI keep every persona online; messages for the account you are not looking at show up as a count in the header.
+Not yet: using a persona on your other devices.
+
 ### Run a relay
 
 ```sh
@@ -264,6 +280,7 @@ The first Tor bootstrap takes 30–60 s; a new onion service needs another 30–
 | `sealtor-tui.log` | TUI log |
 | `sealtor.lock` | locked while a process has the account open |
 | `sealtor.sock` | `sealtor daemon`'s local socket (Unix), while it runs |
+| `personas/<id>/` | one data directory per persona (its own `sealtor.db`; the key is in the main database) |
 
 ## Status and roadmap
 

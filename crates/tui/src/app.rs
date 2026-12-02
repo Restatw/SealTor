@@ -5,7 +5,7 @@ use crate::commands::{self, Arg, COMMANDS, Out, dim};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use sealtor_api::{AppEvent, NetStatus, TorState};
+use sealtor_api::{AppEvent, NetStatus, PersonaInfo, Tagged, TorState};
 use sealtor_app::clean;
 use sealtor_core::{Event, FastState};
 use std::collections::{BTreeMap, HashMap};
@@ -80,6 +80,14 @@ pub struct App {
     pub device: String,
     pub primary: bool,
     pub mobile: bool,
+    /// The main account runs in mobile mode (personas always do).
+    main_mobile: bool,
+    /// The persona shown, or `None` for the main account.
+    pub persona: Option<PersonaInfo>,
+    /// The main account's personas, as last listed.
+    pub personas: Vec<PersonaInfo>,
+    /// New messages in the accounts not shown: persona id (`None`: main) → count.
+    pub elsewhere: BTreeMap<Option<String>, usize>,
     /// Attached to `sealtor daemon`: `Some(true)` while connected,
     /// `Some(false)` once the connection is lost; `None` in process.
     pub daemon: Option<bool>,
@@ -117,6 +125,10 @@ impl App {
             device,
             primary,
             mobile,
+            main_mobile: mobile,
+            persona: None,
+            personas: Vec::new(),
+            elsewhere: BTreeMap::new(),
             daemon: None,
             fast: Default::default(),
             entries: Vec::new(),
@@ -208,7 +220,80 @@ impl App {
                 self.chat = Some(name);
             }
             Out::Copy(text) => self.clipboard = Some(text),
+            Out::Personas(p) => self.personas = p,
+            // Swapping the account is the main loop's job; see `switch`.
+            Out::Switch(_) => {}
         }
+    }
+
+    fn persona_id(&self) -> Option<&str> {
+        self.persona.as_ref().map(|p| p.id.as_str())
+    }
+
+    /// The label of an account, for the screen.
+    pub fn account_label(&self, persona: Option<&str>) -> String {
+        match persona {
+            None => trs!("主帳號", "main").to_owned(),
+            Some(id) => self
+                .personas
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| clean(&p.label))
+                .unwrap_or_else(|| id.chars().take(8).collect()),
+        }
+    }
+
+    /// Shows another account: the transcript and conversation are left for
+    /// that account's own.
+    pub fn switch(&mut self, to: Option<PersonaInfo>) {
+        self.elsewhere.remove(&to.as_ref().map(|p| p.id.clone()));
+        self.persona = to;
+        self.mobile = self.persona.is_some() || self.main_mobile;
+        self.chat = None;
+        self.unread.clear();
+        self.contacts.clear();
+        self.fast.clear();
+        self.net.relays.clear();
+        self.incoming_files.clear();
+        let label = self.account_label(self.persona_id());
+        self.lines(vec![commands::ok(match &self.persona {
+            Some(_) => tr!(
+                "── 現在使用虛擬身分「{label}」：聯絡人、訊息和邀請碼都屬於它，和主帳號互不相通 ──",
+                "── now using persona \"{label}\": its contacts, messages and invites are its own, apart from your main account ──"
+            ),
+            None => trs!("── 回到主帳號 ──", "── back to your main account ──").to_owned(),
+        })]);
+    }
+
+    /// An event of any account. Returns whether the shown contact list may
+    /// have changed.
+    pub fn tagged(&mut self, t: Tagged) -> bool {
+        if t.persona.as_deref() == self.persona_id() {
+            return self.app_event(t.event);
+        }
+        match t.event {
+            // Tor and start-up belong to the whole device.
+            ev @ (AppEvent::TorProgress { .. } | AppEvent::TorReady) if t.persona.is_none() => {
+                self.app_event(ev);
+            }
+            AppEvent::Core(Event::MessageReceived { .. } | Event::FileReceived { .. }) => {
+                let label = self.account_label(t.persona.as_deref());
+                *self.elsewhere.entry(t.persona).or_default() += 1;
+                self.flash = Some((
+                    tr!("「{label}」有新訊息", "new message for \"{label}\""),
+                    std::time::Instant::now(),
+                ));
+            }
+            AppEvent::NetFailed(e) => {
+                let label = self.account_label(t.persona.as_deref());
+                self.error(tr!(
+                    "「{label}」網路啟動失敗：{e}",
+                    "\"{label}\": network failed to start: {e}"
+                ));
+            }
+            _ => {}
+        }
+        false
     }
 
     /// Turns an event into transcript entries / status changes. Returns
@@ -785,6 +870,56 @@ mod tests {
         let mut a = App::new("me".into(), true, false);
         a.contacts = vec!["bob".into(), "bobby".into(), "carol".into()];
         a
+    }
+
+    #[test]
+    fn events_of_other_accounts_only_count() {
+        let mut a = app();
+        let club = PersonaInfo {
+            id: "c1".into(),
+            label: "club".into(),
+        };
+        a.personas = vec![club.clone()];
+        let msg = |body: &str| {
+            AppEvent::Core(Event::MessageReceived {
+                from: "x".into(),
+                message_id: Uuid::new_v4(),
+                body: body.into(),
+                sent_at_ms: 0,
+            })
+        };
+        let tag = |p: Option<&str>, event| Tagged {
+            persona: p.map(str::to_owned),
+            event,
+        };
+        let shown = a.entries.len();
+
+        // On the main account, a persona's message is only counted.
+        a.tagged(tag(Some("c1"), msg("secret")));
+        assert_eq!(a.entries.len(), shown);
+        assert_eq!(a.elsewhere.get(&Some("c1".into())), Some(&1));
+        assert_eq!(a.account_label(Some("c1")), "club");
+
+        // Switching shows the persona's own state.
+        a.chat = Some("bob".into());
+        a.switch(Some(club));
+        assert_eq!(a.persona.as_ref().map(|p| p.label.as_str()), Some("club"));
+        assert!(a.elsewhere.is_empty());
+        assert!(a.chat.is_none() && a.contacts.is_empty());
+        assert!(a.mobile, "personas have relay mailboxes only");
+
+        // Now the main account's messages are the other ones; Tor is shared.
+        a.tagged(tag(None, msg("main")));
+        assert_eq!(a.elsewhere.get(&None), Some(&1));
+        a.tagged(tag(None, AppEvent::TorReady));
+        assert!(matches!(a.net.tor, Tor::Ready));
+        let before = a.entries.len();
+        a.tagged(tag(Some("c1"), msg("for the persona")));
+        assert_eq!(a.entries.len(), before + 1);
+
+        a.switch(None);
+        assert!(a.persona.is_none() && !a.mobile);
+        assert!(a.elsewhere.is_empty());
     }
 
     #[test]

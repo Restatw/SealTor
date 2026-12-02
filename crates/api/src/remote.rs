@@ -3,8 +3,8 @@
 use crate::ipc::{self, BoxConn};
 use crate::wire::{self, ClientFrame, PROTOCOL_VERSION, Reply, Request, ServerFrame};
 use crate::{
-    Api, ApiError, AppEvent, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo,
-    Info, MessageInfo, NetStatus, OwnDevice, Result,
+    Accounts, Api, ApiError, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo,
+    Info, MessageInfo, NetStatus, OwnDevice, PersonaInfo, Result, Tagged,
 };
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -21,12 +21,18 @@ use zeroize::Zeroizing;
 
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Reply>>>>>;
 
-/// A connection to `sealtor daemon`.
-pub struct RemoteClient {
+struct Conn {
     writer: tokio::sync::Mutex<WriteHalf<BoxConn>>,
     /// `None` once the connection is gone.
     pending: Pending,
     next_id: AtomicU64,
+}
+
+/// A connection to `sealtor daemon`, speaking for the main account or, from
+/// [`Accounts::account`], for one persona (on the same connection).
+pub struct RemoteClient {
+    conn: Arc<Conn>,
+    persona: Option<String>,
     /// What the daemon said it is, e.g. `sealtor 0.1.0`.
     pub server: String,
 }
@@ -34,12 +40,12 @@ pub struct RemoteClient {
 impl RemoteClient {
     /// Connects to the daemon serving `data_dir`. Its events arrive on the
     /// returned channel, which closes when the connection does.
-    pub async fn connect(data_dir: &Path) -> io::Result<(Self, mpsc::UnboundedReceiver<AppEvent>)> {
+    pub async fn connect(data_dir: &Path) -> io::Result<(Self, mpsc::UnboundedReceiver<Tagged>)> {
         Self::over(ipc::connect(data_dir).await?).await
     }
 
     /// The client side of the protocol on an already open connection.
-    pub async fn over(conn: BoxConn) -> io::Result<(Self, mpsc::UnboundedReceiver<AppEvent>)> {
+    pub async fn over(conn: BoxConn) -> io::Result<(Self, mpsc::UnboundedReceiver<Tagged>)> {
         let (r, w) = tokio::io::split(conn);
         let mut reader = BufReader::new(r);
         let mut line = Vec::new();
@@ -61,9 +67,12 @@ impl RemoteClient {
         tokio::spawn(read_loop(reader, pending.clone(), events_tx));
         Ok((
             Self {
-                writer: tokio::sync::Mutex::new(w),
-                pending,
-                next_id: AtomicU64::new(1),
+                conn: Arc::new(Conn {
+                    writer: tokio::sync::Mutex::new(w),
+                    pending,
+                    next_id: AtomicU64::new(1),
+                }),
+                persona: None,
                 server,
             },
             events,
@@ -72,12 +81,17 @@ impl RemoteClient {
 
     async fn call<T: DeserializeOwned>(&self, req: Request) -> Result<T> {
         let gone = || ApiError::new("the connection to the daemon was closed");
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let c = &self.conn;
+        let id = c.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().as_mut().ok_or_else(gone)?.insert(id, tx);
-        let line = wire::encode(&ClientFrame { id, req })?;
-        if let Err(e) = self.writer.lock().await.write_all(&line).await {
-            if let Some(p) = self.pending.lock().unwrap().as_mut() {
+        c.pending.lock().unwrap().as_mut().ok_or_else(gone)?.insert(id, tx);
+        let line = wire::encode(&ClientFrame {
+            id,
+            persona: self.persona.clone(),
+            req,
+        })?;
+        if let Err(e) = c.writer.lock().await.write_all(&line).await {
+            if let Some(p) = c.pending.lock().unwrap().as_mut() {
                 p.remove(&id);
             }
             return Err(e.into());
@@ -91,11 +105,7 @@ impl RemoteClient {
     }
 }
 
-async fn read_loop(
-    mut reader: BufReader<ReadHalf<BoxConn>>,
-    pending: Pending,
-    events: mpsc::UnboundedSender<AppEvent>,
-) {
+async fn read_loop(mut reader: BufReader<ReadHalf<BoxConn>>, pending: Pending, events: mpsc::UnboundedSender<Tagged>) {
     let mut line = Vec::new();
     while let Ok(true) = wire::read_line(&mut reader, &mut line).await {
         match serde_json::from_slice(&line) {
@@ -114,6 +124,43 @@ async fn read_loop(
     }
     // Fail every call still waiting, and any made from now on.
     pending.lock().unwrap().take();
+}
+
+#[async_trait]
+impl Accounts for RemoteClient {
+    async fn personas(&self) -> Result<Vec<PersonaInfo>> {
+        self.main().call(Request::Personas).await
+    }
+
+    async fn create_persona(&self, label: &str) -> Result<PersonaInfo> {
+        self.main().call(Request::CreatePersona { label: label.into() }).await
+    }
+
+    async fn delete_persona(&self, persona: &str) -> Result<PersonaInfo> {
+        self.main()
+            .call(Request::DeletePersona {
+                persona: persona.into(),
+            })
+            .await
+    }
+
+    fn account(&self, persona: Option<&str>) -> Result<Arc<dyn Api>> {
+        Ok(Arc::new(Self {
+            conn: self.conn.clone(),
+            persona: persona.map(str::to_owned),
+            server: self.server.clone(),
+        }))
+    }
+}
+
+impl RemoteClient {
+    fn main(&self) -> Self {
+        Self {
+            conn: self.conn.clone(),
+            persona: None,
+            server: self.server.clone(),
+        }
+    }
 }
 
 #[async_trait]

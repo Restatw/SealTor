@@ -1,4 +1,4 @@
-# SealTor Protocol Specification (protocol v6, database schema v11)
+# SealTor Protocol Specification (protocol v6, database schema v12)
 
 **English** | [繁體中文](zh-TW/PROTOCOL.md)
 
@@ -242,6 +242,8 @@ Content restrictions:
 - Retired mailboxes are still read for 24 hours, then closed with `MailboxClose` and deleted locally.
 - Relay side: `MailboxFetch` registers or renews a mailbox (30-day lease); deposits to unregistered or expired mailboxes are refused.
 - Circuits: fetching, acking and closing one of our mailboxes uses a Tor circuit of its own (isolation key `fetch`, relay, mailbox_id); deposits use one circuit per target mailbox (`deposit`, relay, mailbox_id); direct connections one per address. Connections with different keys never share a circuit.
+- Personas (GROUPS.md §3) deposit over one circuit per relay (`persona-deposit`, persona account id, relay) instead of one per target mailbox; fetching is as above. They have no onion address and no fast path, fetch every 1–3 minutes at random (first fetch after a random 0–60 s), and give every new outbox row a random first-attempt delay of 0–30 s.
+- In a persona's `Payload`, `sent_at_ms` is rounded down to the minute and `hlc` is `(that minute << 16) | (counter & 0xffff)`.
 
 ## 6. Relay limits (defaults)
 
@@ -276,3 +278,4 @@ Client onion listener: 32 concurrent connections; per connection burst 200, 20 e
 - All writes are wrapped in SAVEPOINT transactions; a message and its Olm state commit or roll back together.
 - Files (sent and received) are kept in the database, so they are encrypted at rest like messages; a saved copy is an ordinary file outside SealTor's control.
   Removing a contact deletes the files of that conversation.
+- Personas: each is a data directory `personas/<hex id>/` with its own database, opened with a random 32-byte raw key. The main database keeps `(persona_id, label, db_key)` in the table `personas`; a persona's database is marked `persona = 1` and refuses to manage personas itself. Deleting a persona removes its row and its directory (only while it is closed).

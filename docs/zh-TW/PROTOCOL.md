@@ -1,4 +1,4 @@
-# SealTor 協定規格（協定 v6、資料庫 schema v11）
+# SealTor 協定規格（協定 v6、資料庫 schema v12）
 
 [English](../PROTOCOL.md) | **繁體中文**
 
@@ -222,6 +222,8 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
 - 舊信箱繼續讀取 24 小時，之後送 `MailboxClose` 並從本機刪除。
 - relay 端：`MailboxFetch` 註冊或續約信箱（租約 30 天）；投遞到未註冊或租約過期的信箱一律拒絕。
 - 線路：取信、確認和關閉自己的某個信箱時，使用該信箱專屬的 Tor 線路（隔離鍵為 `fetch`、relay、mailbox_id）；存信時每個目標信箱各用一條（`deposit`、relay、mailbox_id）；直連則每個位址各用一條。隔離鍵不同的連線永遠不會共用線路。
+- 虛擬身分（GROUPS.md §3）存信時每台 relay 只用一條線路（`persona-deposit`、虛擬身分帳號 id、relay），而不是每個目標信箱一條；取信同上。虛擬身分沒有 onion 位址、不用快速通道，每 1–3 分鐘隨機取信一次（第一次在隨機 0–60 秒後），每筆新的 outbox 項目第一次送出前隨機延遲 0–30 秒。
+- 虛擬身分 `Payload` 中的 `sent_at_ms` 會向下取整到分鐘，`hlc` 為 `(該分鐘 << 16) | (counter & 0xffff)`。
 
 ## 6. Relay 限制（預設值）
 
@@ -253,3 +255,4 @@ Client 端 onion listener：同時 32 條連線；每連線突發 200、每秒 2
 - 更換密碼：先寫 `sealtor.kdf.new` → rekey → rename，中途當機下次開啟時自動復原。
 - 所有寫入以 SAVEPOINT 包成交易；訊息與其 Olm 狀態一起提交或一起回滾。
 - 檔案（送出與收到的）存在資料庫內，和訊息一樣靜態加密；另存出去的副本就是一般檔案，不再受 SealTor 保護。刪除聯絡人時，該對話的檔案一併刪除。
+- 虛擬身分：每個是一個資料目錄 `personas/<hex id>/`，有自己的資料庫，用隨機的 32 bytes raw key 開啟。主資料庫的 `personas` 資料表保存 `(persona_id, label, db_key)`；虛擬身分自己的資料庫標記為 `persona = 1`，不能再管理虛擬身分。刪除虛擬身分會移除那一列和它的目錄（必須先關閉）。

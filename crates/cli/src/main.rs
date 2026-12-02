@@ -206,7 +206,7 @@ async fn main() -> Result<()> {
 /// `sealtor daemon`: unlock, serve the local endpoint, bring the network up,
 /// run until Ctrl-C / SIGTERM.
 async fn daemon(cli: &Cli, data_dir: PathBuf, net: &NetArgs) -> Result<()> {
-    use sealtor_api::{AppEvent, Local, ipc};
+    use sealtor_api::{AppEvent, Local, Profiles, Tagged, ipc};
     if !Core::is_initialized(&data_dir) {
         bail!("no account in {}; run `sealtor init` first", data_dir.display());
     }
@@ -218,6 +218,9 @@ async fn daemon(cli: &Cli, data_dir: PathBuf, net: &NetArgs) -> Result<()> {
     let lazy = Arc::new(LazyTransport::default());
     let (core, events) = open(cli, data_dir.clone(), lazy.clone(), mode)?;
     let local = Local::new(Arc::new(core), events);
+    let profiles = Profiles::open(local.clone(), lazy.clone())
+        .await
+        .context("cannot open the personas")?;
     let listener = ipc::Listener::bind(&data_dir).context("cannot open the local endpoint")?;
     eprintln!(
         "* daemon for device \"{}\" listening on {}",
@@ -229,10 +232,20 @@ async fn daemon(cli: &Cli, data_dir: PathBuf, net: &NetArgs) -> Result<()> {
     }
 
     // A short log of the network state; never names or message contents.
-    let mut log = local.subscribe();
+    let mut log = profiles.subscribe();
     tokio::spawn(async move {
         let mut last_pct = None;
-        while let Ok(ev) = log.recv().await {
+        while let Ok(Tagged { persona, event: ev }) = log.recv().await {
+            if let Some(p) = persona {
+                // Personas: only whether they are up, by a short id.
+                let p = &p[..p.len().min(8)];
+                match ev {
+                    AppEvent::Started => eprintln!("* persona {p}: network started"),
+                    AppEvent::NetFailed(e) => eprintln!("! persona {p}: {e}"),
+                    _ => {}
+                }
+                continue;
+            }
             match ev {
                 AppEvent::TorProgress { pct, what } if last_pct != Some(pct) => {
                     last_pct = Some(pct);
@@ -253,7 +266,7 @@ async fn daemon(cli: &Cli, data_dir: PathBuf, net: &NetArgs) -> Result<()> {
         }
     });
     {
-        let (local, lazy) = (local.clone(), lazy.clone());
+        let (profiles, lazy) = (profiles.clone(), lazy.clone());
         let cfg = sealtor_app::NetConfig {
             data_dir,
             tor: net.transport == TransportKind::Tor,
@@ -263,14 +276,14 @@ async fn daemon(cli: &Cli, data_dir: PathBuf, net: &NetArgs) -> Result<()> {
             arti_config: net.arti_config.clone(),
         };
         // A failure is reported as an event; the daemon keeps serving.
-        tokio::spawn(async move { sealtor_app::start_network(&local, &lazy, cfg).await });
+        tokio::spawn(async move { sealtor_app::start_network(&profiles, &lazy, cfg).await });
     }
 
     tokio::select! {
-        r = sealtor_api::serve(listener, local.clone()) => r.context("local endpoint failed")?,
+        r = sealtor_api::serve(listener, profiles.clone()) => r.context("local endpoint failed")?,
         _ = shutdown_signal() => eprintln!("* shutting down"),
     }
-    local.core().pause().await?;
+    profiles.pause_all().await?;
     Ok(())
 }
 

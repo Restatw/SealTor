@@ -24,7 +24,7 @@ use ratatui::crossterm::event::{
     KeyEventKind, MouseButton, MouseEventKind,
 };
 use ratatui::crossterm::execute;
-use sealtor_api::{Api, AppEvent, Local, RemoteClient, ipc};
+use sealtor_api::{Accounts, Api, Local, Profiles, RemoteClient, Tagged, ipc};
 use sealtor_core::{Core, CoreConfig, Mode};
 use sealtor_transport::LazyTransport;
 use std::io::Write;
@@ -89,10 +89,12 @@ enum TransportKind {
 /// Everything the UI task reacts to.
 enum Msg {
     Term(TermEvent),
-    App(AppEvent),
+    App(Tagged),
     /// A background command finished.
     Done(Result<Vec<Out>>),
     Contacts(Vec<String>),
+    /// The relays of the account now shown, and their reachability.
+    Relays(std::collections::BTreeMap<String, bool>),
     /// The daemon we were attached to went away.
     Disconnected,
 }
@@ -160,9 +162,11 @@ fn init_log(data_dir: &std::path::Path) -> Result<()> {
 }
 
 /// The UI on a running daemon.
-async fn attached(remote: RemoteClient, events: mpsc::UnboundedReceiver<AppEvent>) -> Result<()> {
+async fn attached(remote: RemoteClient, events: mpsc::UnboundedReceiver<Tagged>) -> Result<()> {
     let server = remote.server.clone();
-    let api: Arc<dyn Api> = Arc::new(remote);
+    let remote = Arc::new(remote);
+    let api: Arc<dyn Api> = remote.clone();
+    let accounts: Arc<dyn Accounts> = remote;
     let info = api.info().await?;
     let mut app = App::new(info.device_name, info.primary, info.mode == Mode::Mobile);
     app.daemon = Some(true);
@@ -173,7 +177,7 @@ async fn attached(remote: RemoteClient, events: mpsc::UnboundedReceiver<AppEvent
     ));
     let net = api.net_status().await?;
     app.set_net(net);
-    ui(&mut app, api, events).await
+    ui(&mut app, accounts, api, events).await
 }
 
 /// First start in this data dir: create the account (asks for a name and
@@ -231,8 +235,12 @@ async fn run(args: Args, data_dir: PathBuf, secret: sealtor_core::DbSecret) -> R
     })
     .context("cannot open database (wrong passphrase?)")?;
     let local = Local::new(Arc::new(core), events);
-    let events = local.events();
+    let profiles = Profiles::open(local.clone(), lazy.clone())
+        .await
+        .context("cannot open the personas")?;
+    let events = profiles.events();
     let api: Arc<dyn Api> = local.clone();
+    let accounts: Arc<dyn Accounts> = profiles.clone();
 
     let info = api.info().await?;
     let mut app = App::new(info.device_name, info.primary, args.mobile);
@@ -248,7 +256,7 @@ async fn run(args: Args, data_dir: PathBuf, secret: sealtor_core::DbSecret) -> R
     }
     // Network: Tor (or TCP), then the relay, then start. Progress arrives as events.
     {
-        let (local, lazy) = (local.clone(), lazy.clone());
+        let (profiles, lazy) = (profiles.clone(), lazy.clone());
         let cfg = sealtor_app::NetConfig {
             data_dir,
             tor,
@@ -257,16 +265,21 @@ async fn run(args: Args, data_dir: PathBuf, secret: sealtor_core::DbSecret) -> R
             relay: args.relay,
             arti_config: args.arti_config,
         };
-        tokio::spawn(async move { sealtor_app::start_network(&local, &lazy, cfg).await });
+        tokio::spawn(async move { sealtor_app::start_network(&profiles, &lazy, cfg).await });
     }
 
-    let result = ui(&mut app, api, events).await;
-    local.core().pause().await?;
+    let result = ui(&mut app, accounts, api, events).await;
+    profiles.pause_all().await?;
     result
 }
 
 /// Runs the screen until the user quits.
-async fn ui(app: &mut App, api: Arc<dyn Api>, mut events: mpsc::UnboundedReceiver<AppEvent>) -> Result<()> {
+async fn ui(
+    app: &mut App,
+    accounts: Arc<dyn Accounts>,
+    api: Arc<dyn Api>,
+    mut events: mpsc::UnboundedReceiver<Tagged>,
+) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     // Terminal input on its own thread (crossterm's reader blocks).
     {
@@ -296,12 +309,13 @@ async fn ui(app: &mut App, api: Arc<dyn Api>, mut events: mpsc::UnboundedReceive
         Ok(c) => app.contacts = c,
         Err(e) => app.error(format!("{e:#}")),
     }
+    app.personas = accounts.personas().await.unwrap_or_default();
 
     let mut term = ratatui::init();
     // Mouse: a click copies underlined text, the wheel scrolls. (Selecting
     // text then needs Shift in most terminals.)
     let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture);
-    let result = ui_loop(&mut term, app, &api, &tx, &mut rx).await;
+    let result = ui_loop(&mut term, app, &accounts, api, &tx, &mut rx).await;
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     ratatui::restore();
     result
@@ -310,10 +324,12 @@ async fn ui(app: &mut App, api: Arc<dyn Api>, mut events: mpsc::UnboundedReceive
 async fn ui_loop(
     term: &mut ratatui::DefaultTerminal,
     app: &mut App,
-    api: &Arc<dyn Api>,
+    accounts: &Arc<dyn Accounts>,
+    mut api: Arc<dyn Api>,
     tx: &mpsc::UnboundedSender<Msg>,
     rx: &mut mpsc::UnboundedReceiver<Msg>,
 ) -> Result<()> {
+    let api = &mut api;
     let mut tick = tokio::time::interval(Duration::from_millis(120));
     loop {
         term.draw(|f| ui::draw(f, app))?;
@@ -335,8 +351,8 @@ async fn ui_loop(
             Msg::Term(TermEvent::Key(k)) if k.kind != KeyEventKind::Release => match app.key(k, page) {
                 Action::None => {}
                 Action::Quit => return Ok(()),
-                Action::Run(line) => spawn(app, api, tx, line, None),
-                Action::Send { to, text } => spawn(app, api, tx, text, Some(to)),
+                Action::Run(line) => spawn(app, accounts, api, tx, line, None),
+                Action::Send { to, text } => spawn(app, accounts, api, tx, text, Some(to)),
             },
             Msg::Term(TermEvent::Paste(s)) => app.paste(&s),
             Msg::Term(TermEvent::Mouse(m)) => match m.kind {
@@ -347,18 +363,34 @@ async fn ui_loop(
             },
             Msg::Term(_) => {}
             Msg::App(ev) => {
-                if app.app_event(ev) {
+                if app.tagged(ev) {
                     refresh_contacts(api, tx);
                 }
             }
             Msg::Done(res) => {
                 app.busy = app.busy.saturating_sub(1);
                 match res {
-                    Ok(outs) => outs.into_iter().for_each(|o| app.apply(o)),
+                    Ok(outs) => {
+                        for o in outs {
+                            match o {
+                                Out::Switch(to) => match accounts.account(to.as_ref().map(|p| p.id.as_str())) {
+                                    Ok(a) => {
+                                        *api = a;
+                                        app.switch(to);
+                                        refresh_contacts(api, tx);
+                                        refresh_relays(api, tx);
+                                    }
+                                    Err(e) => app.error(format!("{e:#}")),
+                                },
+                                o => app.apply(o),
+                            }
+                        }
+                    }
                     Err(e) => app.error(format!("{e:#}")),
                 }
             }
             Msg::Contacts(c) => app.apply(Out::Contacts(c)),
+            Msg::Relays(r) => app.net.relays = r,
             Msg::Disconnected => {
                 if app.daemon == Some(true) {
                     app.daemon = Some(false);
@@ -374,13 +406,26 @@ async fn ui_loop(
 }
 
 /// Runs a command (or, with `to`, sends a message) in the background.
-fn spawn(app: &mut App, api: &Arc<dyn Api>, tx: &mpsc::UnboundedSender<Msg>, line: String, to: Option<String>) {
+fn spawn(
+    app: &mut App,
+    accounts: &Arc<dyn Accounts>,
+    api: &Arc<dyn Api>,
+    tx: &mpsc::UnboundedSender<Msg>,
+    line: String,
+    to: Option<String>,
+) {
     app.busy += 1;
     let (api, tx, chat) = (api.clone(), tx.clone(), app.chat.clone());
+    let (accounts, current) = (accounts.clone(), app.persona.as_ref().map(|p| p.id.clone()));
     tokio::spawn(async move {
         let res = match to {
             Some(to) => commands::send(api.as_ref(), &to, &line).await.map(|o| vec![o]),
-            None => commands::run(api, chat, line).await,
+            None => match line.strip_prefix("/persona") {
+                Some(rest) if rest.is_empty() || rest.starts_with(' ') => {
+                    commands::persona(accounts.as_ref(), current.as_deref(), rest.trim()).await
+                }
+                _ => commands::run(api, chat, line).await,
+            },
         };
         let _ = tx.send(Msg::Done(res));
     });
@@ -394,6 +439,15 @@ fn copy_to_clipboard(text: &str) {
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b]52;c;{b64}\x07");
     let _ = out.flush();
+}
+
+fn refresh_relays(api: &Arc<dyn Api>, tx: &mpsc::UnboundedSender<Msg>) {
+    let (api, tx) = (api.clone(), tx.clone());
+    tokio::spawn(async move {
+        if let Ok(s) = api.net_status().await {
+            let _ = tx.send(Msg::Relays(s.relays));
+        }
+    });
 }
 
 fn refresh_contacts(api: &Arc<dyn Api>, tx: &mpsc::UnboundedSender<Msg>) {

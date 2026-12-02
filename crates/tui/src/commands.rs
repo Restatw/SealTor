@@ -8,7 +8,7 @@ use crate::ui::pad;
 use anyhow::{Context, Result, bail};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use sealtor_api::{Api, FileData, FileInfo, FileStatus, MessageInfo, MessageKind, MessageState};
+use sealtor_api::{Accounts, Api, FileData, FileInfo, FileStatus, MessageInfo, MessageKind, MessageState, PersonaInfo};
 use sealtor_app::{clean, human_size};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -241,6 +241,15 @@ pub const COMMANDS: &[Command] = &[
         arg: Arg::Other,
     },
     Command {
+        name: "/persona",
+        usage: ["/persona [new|use|delete] <名稱>", "/persona [new|use|delete] <label>"],
+        help: [
+            "虛擬身分：和主帳號完全分開的帳號（use main 回到主帳號）",
+            "personas: accounts kept apart from your main one (use main to go back)",
+        ],
+        arg: Arg::Other,
+    },
+    Command {
         name: "/lang",
         usage: ["/lang <en|zh>", "/lang <en|zh>"],
         help: [
@@ -293,6 +302,10 @@ pub enum Out {
     Chat(String),
     /// Put this text on the clipboard (OSC 52).
     Copy(String),
+    /// The personas changed.
+    Personas(Vec<PersonaInfo>),
+    /// Show this persona (`None`: the main account).
+    Switch(Option<PersonaInfo>),
 }
 
 pub fn dim(s: impl Into<String>) -> Line<'static> {
@@ -402,6 +415,84 @@ pub async fn contact_names(api: &dyn Api) -> Result<Vec<String>> {
 /// often pick up line breaks or indentation.
 fn squash(s: &str) -> String {
     s.split_whitespace().collect()
+}
+
+/// `/persona …`. `current` is the persona shown (its id), if any.
+pub async fn persona(accounts: &dyn Accounts, current: Option<&str>, rest: &str) -> Result<Vec<Out>> {
+    let mut lines = Vec::new();
+    let mut out = Vec::new();
+    let (sub, arg) = rest.split_once(' ').map(|(s, a)| (s, a.trim())).unwrap_or((rest, ""));
+    let find = |all: &[PersonaInfo], name: &str| {
+        all.iter()
+            .find(|p| p.label == name || p.id == name)
+            .cloned()
+            .with_context(|| tr!("沒有叫「{name}」的虛擬身分", "no persona called \"{name}\""))
+    };
+    match sub {
+        "" | "list" => {
+            let all = accounts.personas().await?;
+            lines.push(Line::from(vec![
+                Span::raw(if current.is_none() { "▶ " } else { "  " }),
+                Span::raw(trs!("main（主帳號）", "main (your account)")),
+            ]));
+            for p in &all {
+                let here = current == Some(p.id.as_str());
+                lines.push(Line::from(vec![
+                    Span::raw(if here { "▶ " } else { "  " }),
+                    Span::styled(clean(&p.label), Style::new().fg(Color::Magenta)),
+                ]));
+            }
+            if all.is_empty() {
+                lines.push(dim(trs!(
+                    "（還沒有虛擬身分：/persona new <名稱> 建立一個。別人不會知道它和你的主帳號有關）",
+                    "(no personas yet: /persona new <label> makes one. Nobody can tell it is yours)"
+                )));
+            }
+            out.push(Out::Personas(all));
+        }
+        "new" if !arg.is_empty() => {
+            let p = accounts.create_persona(arg).await?;
+            let label = clean(&p.label);
+            lines.push(ok(tr!(
+                "已建立虛擬身分「{label}」：新的金鑰、信箱和 Tor 線路。用 /persona use {label} 切換過去",
+                "created persona \"{label}\": new keys, mailboxes and Tor circuits. Switch with /persona use {label}"
+            )));
+            out.push(Out::Personas(accounts.personas().await?));
+        }
+        "use" if arg == "main" => out.push(Out::Switch(None)),
+        "use" if !arg.is_empty() => {
+            let all = accounts.personas().await?;
+            out.push(Out::Switch(Some(find(&all, arg)?)));
+            out.push(Out::Personas(all));
+        }
+        "delete" if !arg.is_empty() => {
+            let (name, confirm) = match arg.rsplit_once(' ') {
+                Some((n, "yes")) => (n.trim(), true),
+                _ => (arg, false),
+            };
+            let all = accounts.personas().await?;
+            let p = find(&all, name)?;
+            let label = clean(&p.label);
+            if !confirm {
+                bail!(tr!(
+                    "刪除會永久清除「{label}」的金鑰、聯絡人和訊息，無法復原。確定的話輸入：/persona delete {label} yes",
+                    "deleting erases the keys, contacts and messages of \"{label}\" for good. If you are sure: /persona delete {label} yes"
+                ));
+            }
+            if current == Some(p.id.as_str()) {
+                out.push(Out::Switch(None));
+            }
+            accounts.delete_persona(&p.id).await?;
+            lines.push(ok(tr!("已刪除虛擬身分「{label}」", "deleted persona \"{label}\"")));
+            out.push(Out::Personas(accounts.personas().await?));
+        }
+        _ => bail!(trs!(
+            "用法：/persona、/persona new <名稱>、/persona use <名稱|main>、/persona delete <名稱>",
+            "usage: /persona, /persona new <label>, /persona use <label|main>, /persona delete <label>"
+        )),
+    }
+    out.insert(0, Out::Lines(lines));
+    Ok(out)
 }
 
 /// Runs one command that needs the api. `line` is the full input.

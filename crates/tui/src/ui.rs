@@ -46,16 +46,33 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
-        Span::styled(app.device.clone(), Style::new().add_modifier(Modifier::BOLD)),
-        Span::styled(
-            if app.primary {
-                trs!(" · 主裝置", " · primary")
-            } else {
-                trs!(" · 已連結", " · linked")
-            },
-            Style::new().fg(Color::DarkGray),
-        ),
     ];
+    match &app.persona {
+        Some(p) => {
+            spans.push(Span::styled(
+                format!("◆ {}", sealtor_app::clean(&p.label)),
+                Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                trs!(" · 虛擬身分", " · persona"),
+                Style::new().fg(Color::DarkGray),
+            ));
+        }
+        None => {
+            spans.push(Span::styled(
+                app.device.clone(),
+                Style::new().add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                if app.primary {
+                    trs!(" · 主裝置", " · primary")
+                } else {
+                    trs!(" · 已連結", " · linked")
+                },
+                Style::new().fg(Color::DarkGray),
+            ));
+        }
+    }
     match app.daemon {
         Some(true) => spans.push(Span::styled(" · daemon", Style::new().fg(Color::DarkGray))),
         Some(false) => spans.push(Span::styled(
@@ -103,6 +120,19 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::styled(
             tr!("未讀 {list}", "unread {list}"),
             Style::new().fg(Color::Yellow),
+        ));
+    }
+    if !app.elsewhere.is_empty() {
+        spans.push(sep.clone());
+        let list: Vec<String> = app
+            .elsewhere
+            .iter()
+            .map(|(p, c)| format!("{}({c})", app.account_label(p.as_deref())))
+            .collect();
+        let list = list.join(" ");
+        spans.push(Span::styled(
+            tr!("其他身分 {list}", "elsewhere {list}"),
+            Style::new().fg(Color::Magenta),
         ));
     }
     f.render_widget(Line::from(spans), area);

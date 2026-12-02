@@ -2,7 +2,7 @@
 //! `RemoteClient` talking to it.
 
 use sealtor_api::wire::{self, ClientFrame, Reply, Request, ServerFrame};
-use sealtor_api::{Api, AppEvent, Local, RemoteClient, ipc};
+use sealtor_api::{Accounts, Api, AppEvent, Local, Profiles, RemoteClient, Tagged, ipc};
 use sealtor_core::{Core, CoreConfig, DbSecret, Event, KdfParams, Mode};
 use sealtor_transport::TcpTransport;
 use std::path::Path;
@@ -23,10 +23,26 @@ fn open(dir: &Path, name: &str) -> Arc<Local> {
     Local::new(Arc::new(core), events)
 }
 
-/// Serves `local` for `dir` in the background.
-fn daemon(dir: &Path, local: &Arc<Local>) {
+/// Serves `local` (and its personas) for `dir` in the background.
+async fn daemon(dir: &Path, local: &Arc<Local>) -> Arc<Profiles> {
+    let transport = Arc::new(TcpTransport::new("127.0.0.1:0", None));
+    let profiles = Profiles::open(local.clone(), transport).await.unwrap();
     let listener = ipc::Listener::bind(dir).unwrap();
-    tokio::spawn(sealtor_api::serve(listener, local.clone()));
+    tokio::spawn(sealtor_api::serve(listener, profiles.clone()));
+    profiles
+}
+
+/// The main account's events only.
+fn main_events(mut rx: UnboundedReceiver<Tagged>) -> UnboundedReceiver<AppEvent> {
+    let (tx, out) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(t) = rx.recv().await {
+            if t.persona.is_none() && tx.send(t.event).is_err() {
+                break;
+            }
+        }
+    });
+    out
 }
 
 async fn wait_for(rx: &mut UnboundedReceiver<AppEvent>, pred: impl Fn(&AppEvent) -> bool) -> AppEvent {
@@ -46,8 +62,9 @@ async fn wait_for(rx: &mut UnboundedReceiver<AppEvent>, pred: impl Fn(&AppEvent)
 async fn a_front_end_through_the_socket() {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (alice, bob) = (open(da.path(), "alice-laptop"), open(db.path(), "bob-desktop"));
-    daemon(da.path(), &alice);
-    let (remote, mut rrx) = RemoteClient::connect(da.path()).await.unwrap();
+    daemon(da.path(), &alice).await;
+    let (remote, rrx) = RemoteClient::connect(da.path()).await.unwrap();
+    let mut rrx = main_events(rrx);
     assert!(remote.server.starts_with("sealtor "));
     let mut brx = bob.events();
 
@@ -97,11 +114,42 @@ async fn a_front_end_through_the_socket() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn personas_through_the_daemon() {
+    let d = tempfile::tempdir().unwrap();
+    let main = open(d.path(), "laptop");
+    daemon(d.path(), &main).await;
+    let (remote, _rx) = RemoteClient::connect(d.path()).await.unwrap();
+    assert!(remote.personas().await.unwrap().is_empty());
+
+    let club = remote.create_persona("club").await.unwrap();
+    assert_eq!(remote.personas().await.unwrap(), vec![club.clone()]);
+    assert!(remote.create_persona("club").await.is_err());
+
+    // By label or by id, on the same connection.
+    let by_label = remote.account(Some("club")).unwrap();
+    let by_id = remote.account(Some(&club.id)).unwrap();
+    let info = by_label.info().await.unwrap();
+    assert_eq!(info.device_name, "device");
+    assert_ne!(info.account_id, remote.info().await.unwrap().account_id);
+    assert_eq!(by_id.info().await.unwrap().account_id, info.account_id);
+    assert!(remote.account(Some("nobody")).unwrap().info().await.is_err());
+
+    // Persona management belongs to the main account.
+    let persona_remote = RemoteClient::connect(d.path()).await.unwrap().0;
+    let as_persona = persona_remote.account(Some("club")).unwrap();
+    assert!(as_persona.contacts().await.unwrap().is_empty());
+
+    assert_eq!(remote.delete_persona("club").await.unwrap(), club);
+    assert!(remote.personas().await.unwrap().is_empty());
+    assert!(by_label.info().await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn one_daemon_per_data_dir() {
     let d = tempfile::tempdir().unwrap();
     let local = open(d.path(), "x");
     assert!(ipc::no_daemon(&ipc::connect(d.path()).await.err().unwrap()));
-    daemon(d.path(), &local);
+    daemon(d.path(), &local).await;
     let second = ipc::Listener::bind(d.path()).err().unwrap();
     assert_eq!(second.kind(), std::io::ErrorKind::AddrInUse);
 }
@@ -125,7 +173,7 @@ async fn socket_is_private_and_stale_ones_are_replaced() {
 async fn raw_protocol() {
     let d = tempfile::tempdir().unwrap();
     let local = open(d.path(), "raw");
-    daemon(d.path(), &local);
+    daemon(d.path(), &local).await;
     let conn = ipc::connect(d.path()).await.unwrap();
     let (r, mut w) = tokio::io::split(conn);
     let mut r = BufReader::new(r);
@@ -133,14 +181,17 @@ async fn raw_protocol() {
 
     assert!(wire::read_line(&mut r, &mut line).await.unwrap());
     let hello: ServerFrame = serde_json::from_slice(&line).unwrap();
-    assert!(matches!(hello, ServerFrame::Hello { version: 1, .. }));
+    assert!(matches!(hello, ServerFrame::Hello { version: 2, .. }));
 
     // Plain JSON, as any language would write it.
     w.write_all(b"{\"id\":7,\"req\":\"info\"}\n").await.unwrap();
     w.write_all(b"{\"id\":8,\"req\":{\"nope\":{}}}\n").await.unwrap();
     w.write_all(b"not json\n").await.unwrap();
+    w.write_all(b"{\"id\":9,\"persona\":\"x\",\"req\":\"personas\"}\n")
+        .await
+        .unwrap();
     let mut replies = Vec::new();
-    while replies.len() < 3 {
+    while replies.len() < 4 {
         assert!(wire::read_line(&mut r, &mut line).await.unwrap());
         if let ServerFrame::Reply(rep) = serde_json::from_slice(&line).unwrap() {
             replies.push(rep);
@@ -153,6 +204,8 @@ async fn raw_protocol() {
     assert_eq!(replies[1].ok["device_name"], "raw");
     assert_eq!(replies[2].id, 8);
     assert!(replies[2].err.is_some());
+    assert_eq!(replies[3].id, 9);
+    assert_eq!(replies[3].err.as_deref(), Some("only the main account has personas"));
 }
 
 #[test]
@@ -175,6 +228,7 @@ fn frames_round_trip() {
     for req in reqs {
         let line = wire::encode(&ClientFrame {
             id: 3,
+            persona: None,
             req: req.clone(),
         })
         .unwrap();
@@ -190,10 +244,30 @@ fn frames_round_trip() {
         .unwrap(),
         r#"{"send":{"contact":"bob","text":"hi"}}"#
     );
-    let ev = ServerFrame::Event(AppEvent::Core(Event::Warning("w".into())));
+    let ev = ServerFrame::Event(Tagged {
+        persona: None,
+        event: AppEvent::Core(Event::Warning("w".into())),
+    });
     assert_eq!(
         serde_json::to_string(&ev).unwrap(),
-        r#"{"event":{"core":{"warning":"w"}}}"#
+        r#"{"event":{"event":{"core":{"warning":"w"}}}}"#
+    );
+    let ev = ServerFrame::Event(Tagged {
+        persona: Some("ab".into()),
+        event: AppEvent::Started,
+    });
+    assert_eq!(
+        serde_json::to_string(&ev).unwrap(),
+        r#"{"event":{"persona":"ab","event":"started"}}"#
+    );
+    let to_persona = ClientFrame {
+        id: 4,
+        persona: Some("club".into()),
+        req: Request::Contacts,
+    };
+    assert_eq!(
+        serde_json::to_string(&to_persona).unwrap(),
+        r#"{"id":4,"persona":"club","req":"contacts"}"#
     );
     assert_eq!(
         serde_json::to_string(&Request::SetFast {

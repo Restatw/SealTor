@@ -5,22 +5,27 @@
 //! [`sealtor_core::Core`] in this process, and by [`RemoteClient`], which
 //! talks to `sealtor daemon` through its local endpoint ([`ipc`], protocol in
 //! [`wire`]). A front end written against [`Api`] works the same either way.
+//!
+//! An [`Accounts`] holds the main account and its personas (docs/GROUPS.md
+//! §3): [`Profiles`] in this process, [`RemoteClient`] through the daemon.
 
 pub mod ipc;
 mod local;
+mod profiles;
 mod remote;
 mod server;
 mod types;
 pub mod wire;
 
 pub use local::Local;
+pub use profiles::Profiles;
 pub use remote::RemoteClient;
 pub use sealtor_core::{
     FastOption, FastOverride, FastSession, FastSettings, FastState, FileInfo, FileStatus, MessageKind, MessageState,
-    Mode, OwnDevice,
+    Mode, OwnDevice, PersonaInfo,
 };
 pub use server::serve;
-pub use types::{AppEvent, ContactDeviceInfo, ContactInfo, FileData, Info, MessageInfo, NetStatus, TorState};
+pub use types::{AppEvent, ContactDeviceInfo, ContactInfo, FileData, Info, MessageInfo, NetStatus, Tagged, TorState};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -108,6 +113,20 @@ pub trait Api: Send + Sync {
     /// Offers a fast path; the outcome arrives as an event.
     async fn fast_connect(&self, contact: &str) -> Result<()>;
     async fn fast_sessions(&self) -> Result<Vec<FastSession>>;
+}
+
+/// The main account and its personas.
+#[async_trait]
+pub trait Accounts: Send + Sync {
+    /// The main account's personas, oldest first.
+    async fn personas(&self) -> Result<Vec<PersonaInfo>>;
+    /// Creates a persona and opens it (and starts it, if the network is up).
+    async fn create_persona(&self, label: &str) -> Result<PersonaInfo>;
+    /// Closes a persona and deletes it with everything in it. `persona` is
+    /// its id or label.
+    async fn delete_persona(&self, persona: &str) -> Result<PersonaInfo>;
+    /// The main account (`None`) or a persona (its id or label).
+    fn account(&self, persona: Option<&str>) -> Result<std::sync::Arc<dyn Api>>;
 }
 
 /// Bytes as standard base64 in JSON.

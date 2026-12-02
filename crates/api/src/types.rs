@@ -117,6 +117,15 @@ pub enum AppEvent {
     NetFailed(String),
 }
 
+/// An event and the account it belongs to: a persona's id, or `None` for
+/// the main account (and the network as a whole).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tagged {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<String>,
+    pub event: AppEvent,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TorState {

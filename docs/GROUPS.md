@@ -57,7 +57,7 @@ Keys alone do not keep personas apart: personas that share circuits, fetch at th
 
 | Leak | Rule |
 |---|---|
-| Shared Tor circuits | All traffic of a persona uses its own circuit lanes, one for fetching (`Lane("persona-fetch", account, relay)`) and one for deposits (`Lane("persona-deposit", account, relay)`). They are never shared with the main account, other personas or direct connections. Deposits of one persona share a circuit per relay instead of one circuit per mailbox, so a message to 49 members does not open 49 circuits. A relay can link those deposits to each other, but they come from one pseudonym anyway, and the separate fetch lane keeps them apart from the persona's own mailbox. |
+| Shared Tor circuits | All traffic of a persona uses its own circuit lanes: one per mailbox for fetching (as for every account, so an old and a new mailbox are not linked after a rotation) and one per relay for deposits (`Lane("persona-deposit", account, relay)`). They are never shared with the main account, other personas or direct connections. Deposits of one persona share a circuit per relay instead of one circuit per mailbox, so a message to 49 members does not open 49 circuits. A relay can link those deposits to each other, but they come from one pseudonym anyway, and the separate fetch lanes keep them apart from the persona's own mailbox. |
 | Fetching at the same moment | Each persona fetches on its own schedule: a random interval (default 1–3 minutes while the app is open), starting at a random offset. Never batched with the main account or other personas. |
 | Sending at the same moment | The copies of a group message are queued in random order, each after its own random delay of 0–30 seconds. |
 | Clock and device details | Persona messages carry time in whole minutes, with a counter for order. Persona devices are named `device` and send no platform or app version. |
@@ -257,7 +257,7 @@ Every member is already a contact of every other member. So any member can start
 
 | Phase | Scope |
 |---|---|
-| 1 | Personas: several profiles in one daemon, switching in the TUI, persona lanes, schedules, coarse clock and neutral device names, adding personas to the user's other devices, deletion. |
+| 1 | Personas: several profiles in one daemon, switching in the TUI, persona lanes, schedules, coarse clock and neutral device names, adding personas to the user's other devices, deletion. **Done except adding personas to the user's other devices.** |
 | 2 | Groups with text: invites (`Auto`/`Manual`, `max_uses`), roster with admins and ranks, `Welcome` and automatic sessions, sending to everyone with random delays, muting, suspending and leaving, catching up on missed rosters, split detection, name fingerprints. Up to 50 members. |
 | 3 | Votes, vetoes and freezing, appeals of suspensions, files in groups, local block, gap detection, a new group with the same members. |
 | Later | Named personas shared by several groups; private messages between members; larger groups (Sender Keys or MLS). |

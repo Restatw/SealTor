@@ -1,9 +1,10 @@
-//! Serves [`Local`] to every client of the daemon's endpoint.
+//! Serves [`Profiles`] (the main account and its personas) to every client
+//! of the daemon's endpoint.
 
 use crate::ipc::{BoxConn, Listener};
 use crate::local::lagged;
 use crate::wire::{self, ClientFrame, PROTOCOL_VERSION, Reply, ServerFrame};
-use crate::{ApiError, Local};
+use crate::{ApiError, Profiles, Tagged};
 use std::io;
 use std::sync::Arc;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -14,12 +15,12 @@ use tokio::sync::{broadcast, mpsc};
 const OUTBOX: usize = 256;
 
 /// Accepts clients until the listener fails; each is served on its own task.
-pub async fn serve(mut listener: Listener, local: Arc<Local>) -> io::Result<()> {
+pub async fn serve(mut listener: Listener, profiles: Arc<Profiles>) -> io::Result<()> {
     loop {
         let conn = listener.accept().await?;
-        let local = local.clone();
+        let profiles = profiles.clone();
         tokio::spawn(async move {
-            match handle(conn, local).await {
+            match handle(conn, profiles).await {
                 Ok(()) => tracing::debug!("client disconnected"),
                 Err(e) => tracing::debug!("client dropped: {e}"),
             }
@@ -27,9 +28,9 @@ pub async fn serve(mut listener: Listener, local: Arc<Local>) -> io::Result<()> 
     }
 }
 
-async fn handle(conn: BoxConn, local: Arc<Local>) -> io::Result<()> {
+async fn handle(conn: BoxConn, profiles: Arc<Profiles>) -> io::Result<()> {
     // Subscribe first, so nothing between `net_status` and the first event is lost.
-    let mut events = local.subscribe();
+    let mut events = profiles.subscribe();
     let (r, mut w) = tokio::io::split(conn);
     let (tx, mut rx) = mpsc::channel::<ServerFrame>(OUTBOX);
 
@@ -52,7 +53,10 @@ async fn handle(conn: BoxConn, local: Arc<Local>) -> io::Result<()> {
             loop {
                 let ev = match events.recv().await {
                     Ok(ev) => ev,
-                    Err(broadcast::error::RecvError::Lagged(n)) => lagged(n),
+                    Err(broadcast::error::RecvError::Lagged(n)) => Tagged {
+                        persona: None,
+                        event: lagged(n),
+                    },
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
                 if tx.send(ServerFrame::Event(ev)).await.is_err() {
@@ -84,9 +88,9 @@ async fn handle(conn: BoxConn, local: Arc<Local>) -> io::Result<()> {
                 continue;
             }
         };
-        let (local, tx) = (local.clone(), tx.clone());
+        let (profiles, tx) = (profiles.clone(), tx.clone());
         tokio::spawn(async move {
-            let res = wire::dispatch(local.as_ref(), frame.req).await;
+            let res = wire::dispatch_to(profiles.as_ref(), frame.persona, frame.req).await;
             let _ = tx.send(ServerFrame::Reply(Reply::new(frame.id, res))).await;
         });
     };

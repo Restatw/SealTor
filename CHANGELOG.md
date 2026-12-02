@@ -20,6 +20,9 @@ break compatibility).
 - Relay: `sealtor-relay init` sets up a relay in one step — onion key, config file `relay.toml`, and (as root with systemd) a hardened `sealtor-relay.service` (key as a credential, state in tmpfs, throw-away user, no swap, no core dumps). `sealtor-relay run` reads the config file (the command line still wins); `sealtor-relay status` shows the address, mailboxes, memory use, connections and refusals. Running without a subcommand works as before.
 - Relay: `sealtor-relay monitor`, a live dashboard (gauges, activity per minute, refusals), and `sealtor-relay reload` (also SIGHUP / `systemctl reload`) to apply changed limits without a restart. Both, and `status`, use a local admin socket `admin.sock` in the state directory (Unix only, owner-only, aggregate numbers only).
 - Relay: a warning when the state directory is not on a RAM-backed filesystem; logs without colour codes when not on a terminal (journald).
+- Personas, the first phase of group chats ([docs/GROUPS.md](docs/GROUPS.md) §3): separate accounts on the same device, with their own keys, contacts, messages and relay mailboxes, which nobody can link to your main account by any identifier. `/persona new <label>`, `/persona use <label|main>` and `/persona delete <label>` in the TUI; the daemon and the TUI open them all, and messages for an account not shown are counted in the header.
+  A persona uses relay mailboxes only (on your main account's relays), never the fast path, deposits over Tor circuits of its own, fetches every 1–3 minutes on its own random schedule, waits a random 0–30 s before each copy it sends, shows others only whole minutes and calls its device `device`. Its database key is kept in the main account's database (schema v12).
+  Not yet: using a persona on your other devices.
 
 ### Fixed
 
@@ -30,6 +33,7 @@ break compatibility).
 
 ### Changed
 
+- Daemon protocol version 2: a request can name a persona (`"persona"`), events carry the persona they belong to (`{"event":{"persona":…,"event":…}}`), and there are `personas`, `create_persona` and `delete_persona` requests. Front ends must be updated together with the daemon.
 - A data directory is used by one process at a time (`sealtor.lock`): a second `sealtor run`, `sealtor-tui` or daemon on it stops with "in use" instead of sharing the database.
 - Relay: new options `--max-mailbox-mib` (default 32) and `--mailbox-floor-kib` (default 32). The number of mailboxes now follows from the memory budget: half of `--max-total-mib` divided by the floor (4096 with the defaults, previously 100,000).
 

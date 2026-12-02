@@ -135,6 +135,22 @@ WantedBy=default.target
 
 目前只有 `lan` 路徑，打洞和 relay 轉送還在規劃中。詳見 [docs/zh-TW/FAST_PATH.md](docs/zh-TW/FAST_PATH.md)。
 
+### 虛擬身分
+
+虛擬身分是同一台裝置上的另一個帳號，和主帳號完全分開：有自己的金鑰、聯絡人、訊息和 relay 信箱，所以透過它聊天的人無法把它和你連起來。
+它是群組聊天的基礎（[docs/zh-TW/GROUPS.md](docs/zh-TW/GROUPS.md)），現在就能用在一對一聊天。
+
+```sh
+/persona new club        # 建立虛擬身分，在你的 relay 上開好信箱
+/persona use club        # 切換：之後的邀請碼、聯絡人和對話都屬於這個虛擬身分
+/persona use main        # 回到主帳號
+/persona delete club     # 永久刪除（會要求確認）
+```
+
+虛擬身分只用 relay 信箱，永遠不用快速通道。它有自己的 Tor 線路、依自己的隨機排程收信、送出的訊息會隨機延遲幾秒，而且只讓對方看到「分鐘」，讓 relay 比較難從時間把幾個虛擬身分連在一起。
+daemon 和 TUI 會讓所有虛擬身分保持在線；目前沒在看的帳號收到訊息時，會在標題列顯示數量。
+尚未支援：在你的其他裝置上使用虛擬身分。
+
 ### 架設 relay
 
 ```sh
@@ -263,6 +279,7 @@ docker compose -f docker-compose.yml -f docker-compose.tor.yml up -d --build rel
 | `sealtor-tui.log` | TUI 記錄檔 |
 | `sealtor.lock` | 有行程開著帳號時會被鎖住 |
 | `sealtor.sock` | `sealtor daemon` 的本機 socket（Unix），執行期間存在 |
+| `personas/<id>/` | 每個虛擬身分一個資料目錄（有自己的 `sealtor.db`；金鑰存在主資料庫裡） |
 
 ## 進度與規劃
 
