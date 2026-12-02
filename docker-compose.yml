@@ -9,13 +9,45 @@
 #   docker compose --profile tui up -d --build relay tui-a tui-b
 #   docker exec -it sealtor-tui-a sealtor-tui --attach     # quit: Ctrl-C (the daemon keeps running)
 #
+# Live test of the code you are editing, without building any image: a relay
+# and two TUI daemons run the binaries the `dev` container compiled (the
+# `target` volume), in the `sealtor-dev` image. Only what changed compiles.
+#   docker compose run --rm dev cargo build -p sealtor-relay -p sealtor-cli -p sealtor-tui
+#   docker compose --profile live up -d live-relay live-a live-b
+#   docker exec -it sealtor-live-a sealtor-tui --attach    # Alice (Ctrl-C quits the UI; the daemon stays)
+#   docker exec -it sealtor-live-b sealtor-tui --attach    # Bob, in another terminal
+#   docker exec -it sealtor-live-relay sealtor-relay monitor -c /data/relay.toml
+#   docker exec sealtor-live-relay sealtor-relay status -c /data/relay.toml
+# The relay is live-relay:7100 (plain TCP, NOT anonymous); both daemons use it.
+# Its config is /data/relay.toml, made on first start; the monitor's Settings
+# and Access tabs edit it.
+# After changing code: run the cargo build above again, then
+#   docker compose --profile live restart live-relay live-a live-b
+# Logs: docker compose --profile live logs -f live-relay
+# Stop: docker compose --profile live stop
+# Start over (new accounts and relay config); NOT `down -v`, which would also
+# delete the build caches (target, cargo-registry):
+#   docker compose --profile live rm -sf live-relay live-a live-b
+#   docker volume rm sealtor_live-relay-data sealtor_live-a-data sealtor_live-b-data
+#
 # Real Tor onion services: see docker-compose.tor.yml.
 
 name: sealtor
 
+# The live-test services: the dev image, the source and the build output.
+x-live: &live
+  image: sealtor-dev
+  pull_policy: never
+  profiles: ["live"]
+  working_dir: /work
+x-live-env: &live-env
+  PATH: /work/target/debug:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  RUST_LOG: info
+
 services:
   dev:
     build: { context: ., dockerfile: docker/Dockerfile.dev }
+    image: sealtor-dev
     profiles: ["dev"]
     volumes:
       - .:/work
@@ -177,6 +209,54 @@ services:
       SEALTOR_RELAY: relay:7100
     volumes: [client-c-data:/data]
 
+  # Live test (see the top of this file).
+  live-relay:
+    <<: *live
+    container_name: sealtor-live-relay
+    volumes: [.:/work, target:/work/target, live-relay-data:/data]
+    tmpfs: ["/run/relay:mode=0700"]   # Tor-free here, but the state dir stays in RAM as on a server
+    environment:
+      <<: *live-env
+    command:
+      - sh
+      - -c
+      - >-
+        [ -f /data/relay.toml ] || printf '%s\n' '# live test relay (plain TCP)' 'transport = "tcp"'
+        'listen = "0.0.0.0:7100"' 'state_dir = "/run/relay"' 'max_total_mib = 256' > /data/relay.toml;
+        exec sealtor-relay run -c /data/relay.toml
+
+  live-a:
+    <<: *live
+    container_name: sealtor-live-a
+    depends_on: [live-relay]
+    volumes: [.:/work, target:/work/target, live-a-data:/data]
+    environment:
+      <<: *live-env
+      SEALTOR_DATA_DIR: /data
+      SEALTOR_LISTEN: 0.0.0.0:7000
+      SEALTOR_ADVERTISE: live-a:7000
+      SEALTOR_DEVICE_NAME: alice-live
+      SEALTOR_PASSPHRASE: dev-only-a   # dev only; never pass real passphrases via env
+      SEALTOR_TRANSPORT: tcp
+      SEALTOR_RELAY: live-relay:7100
+    command: [sh, docker/cli-entrypoint.sh, daemon]
+
+  live-b:
+    <<: *live
+    container_name: sealtor-live-b
+    depends_on: [live-relay]
+    volumes: [.:/work, target:/work/target, live-b-data:/data]
+    environment:
+      <<: *live-env
+      SEALTOR_DATA_DIR: /data
+      SEALTOR_LISTEN: 0.0.0.0:7000
+      SEALTOR_ADVERTISE: live-b:7000
+      SEALTOR_DEVICE_NAME: bob-live
+      SEALTOR_PASSPHRASE: dev-only-b
+      SEALTOR_TRANSPORT: tcp
+      SEALTOR_RELAY: live-relay:7100
+    command: [sh, docker/cli-entrypoint.sh, daemon]
+
 volumes:
   soak-data: {}
   fuzz-target: {}
@@ -188,3 +268,6 @@ volumes:
   client-c-data: {}
   tui-a-data: {}
   tui-b-data: {}
+  live-relay-data: {}
+  live-a-data: {}
+  live-b-data: {}
