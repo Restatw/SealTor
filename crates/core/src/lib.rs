@@ -18,10 +18,12 @@ mod invite;
 mod keyfile;
 mod net;
 mod payload;
+mod persona;
 
 pub use fast::{FastOption, FastOverride, FastSession, FastSettings, FastState};
 pub use files::{CHUNK_SIZE, MAX_FILE_BYTES, clean_name};
 pub use invite::{INVITE_TTL_MS, Invite, InviteError, LINK_TTL_MS, LinkRequest};
+pub use persona::{MAX_LABEL_CHARS, PERSONA_DEVICE_NAME, PERSONAS_DIR, PersonaInfo, PersonaOpen};
 pub use sealtor_crypto::kdf::KdfParams;
 pub use sealtor_storage::{Contact, FileStatus, MessageKind, MessageState, MyMailbox, StoredMessage};
 
@@ -105,6 +107,16 @@ pub enum CoreError {
     FastNoAddress,
     #[error("that recovery phrase belongs to another account")]
     WrongAccount,
+    #[error("a persona name has 1–{MAX_LABEL_CHARS} characters and no control characters")]
+    BadLabel,
+    #[error("there is already a persona called {0}")]
+    LabelTaken(String),
+    #[error("no such persona: {0}")]
+    UnknownPersona(String),
+    #[error("only the main account has personas")]
+    PersonaNotMain,
+    #[error("personas never use the fast path: it would show your network address to the other side")]
+    PersonaNoFast,
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -304,6 +316,9 @@ pub(crate) struct Inner {
     pub hlc: Mutex<Hlc>,
     pub transport: Arc<dyn Transport>,
     pub mode: Mode,
+    /// A persona (docs/GROUPS.md §3): relay mailboxes only, no fast path,
+    /// its own circuits and schedule, coarse time.
+    pub persona: bool,
     me: RwLock<Arc<Identity>>,
     /// This device's signing key; also opens sealed-sender envelopes.
     pub device_key: DeviceKey,
@@ -591,7 +606,7 @@ impl Core {
     }
 
     pub fn init_with_kdf(data_dir: &Path, secret: &DbSecret, device_name: &str, kdf: KdfParams) -> Result<()> {
-        Self::create(data_dir, secret, device_name, kdf, AccountKey::generate(), None)
+        Self::create(data_dir, secret, device_name, kdf, AccountKey::generate(), None, false)
     }
 
     /// Restores an account on a new device from its 24-word recovery phrase
@@ -608,7 +623,7 @@ impl Core {
     ) -> Result<()> {
         let account = AccountKey::from_phrase(phrase)?;
         // Earlier lists count up from 1; a wall-clock version beats all of them.
-        Self::create(data_dir, secret, device_name, kdf, account, Some(now_ms()))
+        Self::create(data_dir, secret, device_name, kdf, account, Some(now_ms()), false)
     }
 
     fn create(
@@ -618,6 +633,7 @@ impl Core {
         kdf: KdfParams,
         account: AccountKey,
         list_version: Option<u64>,
+        persona: bool,
     ) -> Result<()> {
         if Self::is_initialized(data_dir) {
             return Err(StorageError::AlreadyInitialized.into());
@@ -647,6 +663,9 @@ impl Core {
             },
             now,
         )?;
+        if persona {
+            store.mark_persona()?;
+        }
         if let Some(version) = list_version {
             let list = DeviceList::issue(&account, version, vec![device.public()]);
             store.ensure_self(&account.id(), now)?;
@@ -662,6 +681,10 @@ impl Core {
         }
         let lock = lock_data_dir(&cfg.data_dir)?;
         let mut store = unlock(&cfg.data_dir, &cfg.secret)?;
+        let persona = store.is_persona()?;
+        if persona {
+            store.set_send_delay(Some(persona::send_delay));
+        }
         let hlc = Hlc::new(store.max_hlc()?);
         let my_mailboxes = store.my_mailboxes()?;
         let service_key = store.service_key(|| {
@@ -716,7 +739,8 @@ impl Core {
             db: Arc::new(Mutex::new(store)),
             hlc: Mutex::new(hlc),
             transport: cfg.transport,
-            mode: cfg.mode,
+            mode: if persona { Mode::Mobile } else { cfg.mode },
+            persona,
             me: RwLock::new(Arc::new(me)),
             device_key: DeviceKey::from_bytes(&li.device_secret)?,
             service_key: Mutex::new(service_key),
@@ -791,7 +815,9 @@ impl Core {
         }
         handles.push(tokio::spawn(net::outbox_loop(self.inner.clone())));
         handles.push(tokio::spawn(net::mailbox_loop(self.inner.clone())));
-        handles.push(tokio::spawn(fast::worker(self.inner.clone())));
+        if !self.inner.persona {
+            handles.push(tokio::spawn(fast::worker(self.inner.clone())));
+        }
         *self.tasks.lock().unwrap() = handles;
         Ok(())
     }
@@ -1426,6 +1452,9 @@ impl Core {
     /// Turns the master switch (`option: None`) or one option on or off.
     /// Turning anything off closes the sessions it no longer allows.
     pub async fn set_fast(&self, option: Option<FastOption>, on: bool) -> Result<()> {
+        if self.inner.persona && on {
+            return Err(CoreError::PersonaNoFast);
+        }
         let name = option.map_or("enabled", FastOption::name);
         self.inner.db(move |s| s.set_fast_setting(name, on)).await?;
         fast::enforce(&self.inner).await
@@ -1461,6 +1490,9 @@ impl Core {
     /// Offers a fast path to every device of `contact`, over the normal
     /// (Tor) channel. The outcome arrives as [`Event::FastPath`].
     pub async fn fast_connect(&self, contact: &str) -> Result<()> {
+        if self.inner.persona {
+            return Err(CoreError::PersonaNoFast);
+        }
         let name = contact.to_owned();
         let c = self
             .inner

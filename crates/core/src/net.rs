@@ -189,11 +189,23 @@ pub(crate) async fn handle_inbound(inner: &Arc<Inner>, mut s: BoxStream) -> NetR
 // ---------------------------------------------------------------- inbound: relay mailboxes
 
 pub(crate) async fn mailbox_loop(inner: Arc<Inner>) {
-    loop {
-        run_mailboxes_once(&inner).await;
+    if inner.persona {
+        // Personas fetch on a schedule of their own (docs/GROUPS.md §3).
         tokio::select! {
             _ = inner.mailbox_wake.notified() => {}
-            _ = sleep(MAILBOX_POLL) => {}
+            _ = sleep(crate::persona::first_fetch_delay()) => {}
+        }
+    }
+    loop {
+        run_mailboxes_once(&inner).await;
+        let wait = if inner.persona {
+            crate::persona::fetch_interval()
+        } else {
+            MAILBOX_POLL
+        };
+        tokio::select! {
+            _ = inner.mailbox_wake.notified() => {}
+            _ = sleep(wait) => {}
         }
     }
 }
@@ -587,11 +599,12 @@ async fn try_relays(inner: &Arc<Inner>, mailboxes: &[ContactMailbox], msgs: &[&O
 }
 
 async fn put_all(inner: &Arc<Inner>, mb: &ContactMailbox, msgs: &[&Outgoing]) -> NetResult<Vec<Uuid>> {
-    let mut s = timeout(
-        CONNECT_TIMEOUT,
-        inner.transport.connect(&mb.relay_address, deposit_lane(mb)),
-    )
-    .await??;
+    let lane = if inner.persona {
+        crate::persona::deposit_lane(&inner.me().account_id, &mb.relay_address)
+    } else {
+        deposit_lane(mb)
+    };
+    let mut s = timeout(CONNECT_TIMEOUT, inner.transport.connect(&mb.relay_address, lane)).await??;
     let mut ok = Vec::new();
     for o in msgs {
         // A fresh envelope per mailbox: relays that compare what they hold

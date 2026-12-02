@@ -283,6 +283,18 @@ pub struct StoredFile {
 
 pub struct Store {
     conn: Connection,
+    /// Picks how long each new outbox row waits before its first attempt
+    /// (personas spread their copies over time; see [`Store::set_send_delay`]).
+    send_delay: Option<fn() -> u64>,
+}
+
+/// A persona as the main account keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonaRow {
+    pub persona_id: Id16,
+    pub label: String,
+    pub db_key: Zeroizing<[u8; 32]>,
+    pub created_at_ms: u64,
 }
 
 fn id16(v: Vec<u8>) -> Result<Id16> {
@@ -342,7 +354,7 @@ impl Store {
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;",
         )?;
-        let mut store = Self { conn };
+        let mut store = Self { conn, send_delay: None };
         store.migrate()?;
         Ok(store)
     }
@@ -550,6 +562,75 @@ impl Store {
             params![version as i64, last_address],
         )?;
         Ok(())
+    }
+
+    /// Delays every new outbox row by `delay()` milliseconds before its first attempt.
+    pub fn set_send_delay(&mut self, delay: Option<fn() -> u64>) {
+        self.send_delay = delay;
+    }
+
+    /// Whether this database belongs to a persona.
+    pub fn is_persona(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT persona FROM local_account WHERE id = 1", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()?
+            .is_some_and(|v| v != 0))
+    }
+
+    pub fn mark_persona(&self) -> Result<()> {
+        self.conn
+            .execute("UPDATE local_account SET persona = 1 WHERE id = 1", [])?;
+        Ok(())
+    }
+
+    /// Records a persona. Fails if the label is taken.
+    pub fn add_persona(&self, p: &PersonaRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO personas (persona_id, label, db_key, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![&p.persona_id[..], p.label, &p.db_key[..], p.created_at_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// All personas, oldest first.
+    pub fn personas(&self) -> Result<Vec<PersonaRow>> {
+        let mut q = self
+            .conn
+            .prepare("SELECT persona_id, label, db_key, created_at_ms FROM personas ORDER BY created_at_ms, label")?;
+        let rows = q.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, String>(1)?,
+                Zeroizing::new(r.get::<_, Vec<u8>>(2)?),
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, label, key, created) = row?;
+            let key: [u8; 32] = key
+                .as_slice()
+                .try_into()
+                .map_err(|_| StorageError::Corrupt("persona key length"))?;
+            out.push(PersonaRow {
+                persona_id: id16(id)?,
+                label,
+                db_key: Zeroizing::new(key),
+                created_at_ms: created as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Forgets a persona. Returns whether it existed.
+    pub fn remove_persona(&self, persona_id: &Id16) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM personas WHERE persona_id = ?1", [&persona_id[..]])?
+            > 0)
     }
 
     /// Fast path settings that differ from the defaults: `(name, on)`.
@@ -1242,9 +1323,10 @@ impl Store {
             ],
         )?;
         for t in targets {
+            let first = now_ms + self.send_delay.map_or(0, |d| d());
             tx.execute(
                 "INSERT INTO outbox (message_id, target_device, attempts, next_attempt_ms) VALUES (?1, ?2, 0, ?3)",
-                params![&message_id.as_bytes()[..], &t[..], now_ms as i64],
+                params![&message_id.as_bytes()[..], &t[..], first as i64],
             )?;
         }
         tx.commit()?;
@@ -1678,6 +1760,63 @@ mod tests {
         let s = Store::open(&path, DbKey::Raw(&K1)).unwrap();
         assert_eq!(s.local_identity().unwrap().unwrap().device_name, "test");
         assert_eq!(s.schema_version().unwrap(), migrations::MIGRATIONS.len() as u32);
+    }
+
+    #[test]
+    fn personas_are_kept_and_marked() {
+        let mut s = Store::open_in_memory(DbKey::Raw(&K1)).unwrap();
+        s.init_identity(&ident(), 0).unwrap();
+        assert!(!s.is_persona().unwrap());
+        s.mark_persona().unwrap();
+        assert!(s.is_persona().unwrap());
+        let row = |id: u8, label: &str, t: u64| PersonaRow {
+            persona_id: [id; 16],
+            label: label.into(),
+            db_key: Zeroizing::new([id; 32]),
+            created_at_ms: t,
+        };
+        s.add_persona(&row(1, "work", 5)).unwrap();
+        s.add_persona(&row(2, "club", 9)).unwrap();
+        assert!(s.add_persona(&row(3, "work", 10)).is_err(), "labels are unique");
+        assert_eq!(s.personas().unwrap(), vec![row(1, "work", 5), row(2, "club", 9)]);
+        assert!(s.remove_persona(&[1; 16]).unwrap());
+        assert!(!s.remove_persona(&[1; 16]).unwrap());
+        assert_eq!(s.personas().unwrap(), vec![row(2, "club", 9)]);
+    }
+
+    #[test]
+    fn send_delay_postpones_the_first_attempt() {
+        let mut s = Store::open_in_memory(DbKey::Raw(&K1)).unwrap();
+        s.init_identity(&ident(), 0).unwrap();
+        let (peer, peer_dev) = ([5u8; 16], [6u8; 16]);
+        s.ensure_contact(&peer, "bob", 0).unwrap();
+        s.upsert_contact_device(
+            &peer,
+            &ContactDevice {
+                device_id: peer_dev,
+                device_cert: vec![1],
+                address: Some("h:1".into()),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        s.set_send_delay(Some(|| 7_000));
+        let id = Uuid::new_v4();
+        s.insert_outgoing(
+            MessageKind::Text,
+            id,
+            &peer,
+            &[1; 16],
+            &[2; 16],
+            b"x",
+            1_000,
+            1,
+            &[peer_dev],
+        )
+        .unwrap();
+        assert!(s.due_outbox(7_999, 10).unwrap().is_empty());
+        assert_eq!(s.due_outbox(8_000, 10).unwrap().len(), 1);
     }
 
     #[test]

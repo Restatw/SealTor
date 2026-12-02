@@ -203,4 +203,18 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE outbox ADD COLUMN olm_inner BLOB;
     "#,
+    // v12 — personas (docs/GROUPS.md §3). A persona is a separate account in
+    // its own data directory; `persona` marks such a database. The main
+    // account keeps each persona's database key, so unlocking the main
+    // account unlocks its personas.
+    r#"
+    ALTER TABLE local_account ADD COLUMN persona INTEGER NOT NULL DEFAULT 0;
+
+    CREATE TABLE personas (
+        persona_id      BLOB PRIMARY KEY,   -- 16 random bytes; its directory is the hex form
+        label           TEXT NOT NULL UNIQUE,
+        db_key          BLOB NOT NULL,      -- 32 bytes
+        created_at_ms   INTEGER NOT NULL
+    );
+    "#,
 ];

@@ -325,12 +325,18 @@ pub(crate) fn seal(s: &mut Store, inner: &Inner, item: &OutboxItem, now: u64) ->
     if dev.send_intro {
         s.set_send_intro(&dev_id, false)?;
     }
+    // Personas show others only whole minutes (docs/GROUPS.md §3).
+    let (sent_at_ms, hlc) = if inner.persona {
+        crate::persona::coarse_time(m.sent_at_ms, m.counter)
+    } else {
+        (m.sent_at_ms, m.hlc)
+    };
     let payload = Payload {
         message_id: m.message_id,
         sender_account: me.account_id,
         counter: m.counter,
-        sent_at_ms: m.sent_at_ms,
-        hlc: m.hlc,
+        sent_at_ms,
+        hlc,
         intro,
         content,
     };
