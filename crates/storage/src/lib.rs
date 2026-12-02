@@ -937,6 +937,56 @@ impl Store {
         Ok(())
     }
 
+    /// Records a proposal; `false` if it was known.
+    pub fn put_proposal(&self, group_id: &Id16, hash: &[u8; 32], proposal: &[u8]) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO group_proposals (hash, group_id, proposal) VALUES (?1, ?2, ?3)",
+            params![&hash[..], &group_id[..], proposal],
+        )? > 0)
+    }
+
+    /// Proposals (postcard) with their state `(closed, frozen)`, oldest first.
+    pub fn proposals(&self, group_id: &Id16) -> Result<Vec<(Vec<u8>, bool, bool)>> {
+        let mut q = self
+            .conn
+            .prepare("SELECT proposal, closed, frozen FROM group_proposals WHERE group_id = ?1 ORDER BY rowid")?;
+        let rows = q.query_map([&group_id[..]], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)? != 0))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn set_proposal_closed(&self, hash: &[u8; 32]) -> Result<()> {
+        self.conn
+            .execute("UPDATE group_proposals SET closed = 1 WHERE hash = ?1", [&hash[..]])?;
+        Ok(())
+    }
+
+    pub fn set_proposal_frozen(&self, hash: &[u8; 32]) -> Result<()> {
+        self.conn
+            .execute("UPDATE group_proposals SET frozen = 1 WHERE hash = ?1", [&hash[..]])?;
+        Ok(())
+    }
+
+    /// Records a ballot for a known proposal; `false` if it was known (or the
+    /// proposal is not).
+    pub fn put_ballot(&self, proposal: &[u8; 32], voter: &[u8; 32], veto: bool, ballot: &[u8]) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO group_ballots (proposal, voter, veto, ballot)
+             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM group_proposals WHERE hash = ?1)",
+            params![&proposal[..], &voter[..], veto as i64, ballot],
+        )? > 0)
+    }
+
+    /// The ballots (postcard) for a proposal.
+    pub fn ballots(&self, proposal: &[u8; 32]) -> Result<Vec<Vec<u8>>> {
+        let mut q = self
+            .conn
+            .prepare("SELECT ballot FROM group_ballots WHERE proposal = ?1 ORDER BY rowid")?;
+        let rows = q.query_map([&proposal[..]], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Renames a contact (a numeric suffix is added if the name is taken).
     pub fn rename_contact(&self, account_id: &Id16, name: &str) -> Result<String> {
         let mut candidate = name.to_owned();

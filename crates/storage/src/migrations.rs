@@ -265,6 +265,24 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (group_id, account_id)
     );
 
+    -- Proposals (docs/GROUPS.md §6), until counted or dropped.
+    CREATE TABLE group_proposals (
+        hash            BLOB PRIMARY KEY,
+        group_id        BLOB NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,
+        proposal        BLOB NOT NULL,      -- postcard(Proposal)
+        closed          INTEGER NOT NULL DEFAULT 0, -- counted, applied or dropped
+        frozen          INTEGER NOT NULL DEFAULT 0  -- its freeze was published
+    );
+
+    -- Yes votes and vetoes, as signed.
+    CREATE TABLE group_ballots (
+        proposal        BLOB NOT NULL REFERENCES group_proposals(hash) ON DELETE CASCADE,
+        voter           BLOB NOT NULL,
+        veto            INTEGER NOT NULL,
+        ballot          BLOB NOT NULL,      -- postcard(Ballot)
+        PRIMARY KEY (proposal, voter, veto)
+    );
+
     -- Signed leaves, until a roster drops the member (and as its evidence).
     CREATE TABLE group_leaves (
         group_id        BLOB NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,

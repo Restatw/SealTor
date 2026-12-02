@@ -458,6 +458,15 @@ fn print_event(ev: Event) {
         Event::GroupUpdated { changes } => println!("* group roster changed ({} changes)", changes.len()),
         Event::GroupJoinRequest { name } => println!("* {} asks to join the group", clean(&name)),
         Event::GroupJoined { group } => println!("* joined the group {}", clean(&group)),
+        Event::GroupProposed { proposal } => println!("* {} made a group proposal", clean(&proposal.proposer)),
+        Event::GroupBallot { voter, veto, .. } => {
+            println!(
+                "* {} {} a group proposal",
+                clean(&voter),
+                if veto { "vetoed" } else { "voted for" }
+            )
+        }
+        Event::GroupProposalClosed { .. } => println!("* a group proposal did not pass"),
         Event::FastPath { contact, state } => {
             let c = clean(&contact);
             match state {

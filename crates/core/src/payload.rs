@@ -156,6 +156,10 @@ pub(crate) enum Content {
     },
     /// A member leaves (signed, so an admin can drop it from the roster).
     GroupLeave(crate::group::Leave),
+    /// A proposal to change the group (docs/GROUPS.md §6).
+    GroupProposal(crate::vote::Proposal),
+    /// A yes vote or a veto on a proposal.
+    GroupBallot(crate::vote::Ballot),
 }
 
 /// A member's devices, for other members to reach it: its signed device

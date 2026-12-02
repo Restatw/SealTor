@@ -2,7 +2,8 @@
 
 use crate::{
     Api, AppEvent, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo, GroupAction,
-    GroupChange, GroupInfo, GroupTransport, Info, MessageInfo, NetStatus, OwnDevice, Result,
+    GroupChange, GroupInfo, GroupTransport, Info, MessageInfo, MotionRequest, NetStatus, OwnDevice, ProposalInfo,
+    Result,
 };
 use async_trait::async_trait;
 use sealtor_core::{Core, Event};
@@ -270,5 +271,17 @@ impl Api for Local {
 
     async fn group_set_direct(&self, on: bool) -> Result<()> {
         Ok(self.core.group_set_direct(on).await?)
+    }
+
+    async fn group_propose(&self, motion: MotionRequest) -> Result<ProposalInfo> {
+        Ok(self.core.group_propose(motion).await?)
+    }
+
+    async fn group_vote(&self, id: &str, veto: bool) -> Result<ProposalInfo> {
+        Ok(self.core.group_vote(id, veto).await?)
+    }
+
+    async fn group_proposals(&self) -> Result<Vec<ProposalInfo>> {
+        Ok(self.core.group_proposals().await?)
     }
 }

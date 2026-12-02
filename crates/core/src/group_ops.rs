@@ -52,6 +52,28 @@ pub(crate) fn wants_onion(g: Option<&GroupRow>) -> bool {
     })
 }
 
+/// The group clock in minutes (shifted in tests, see [`Core::test_advance_group_clock`]).
+pub(crate) fn clock(inner: &Inner) -> u64 {
+    now_min() + inner.group_clock_skew.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Checks `next` after `prev`, with the base roster and known vetoes a
+/// vote or a freeze needs.
+fn verify_next(s: &Store, inner: &Inner, prev: &Roster, next: &Roster) -> Result<Vec<Change>> {
+    let gid = prev.body.group_id;
+    let (base, vetoes) = match &next.proof {
+        group::Proof::Vote(c) | group::Proof::Freeze(c) => {
+            let base = s
+                .roster_version(&gid, c.proposal.base_version)?
+                .map(|b| decode(&b))
+                .transpose()?;
+            (base, crate::group_votes::ballots_for(s, &c.proposal.hash())?)
+        }
+        group::Proof::Admin { .. } => (None, Vec::new()),
+    };
+    Ok(check_next(prev, next, clock(inner), base.as_ref(), &vetoes)?)
+}
+
 /// Edits one member of the next roster: (member, roster time, our key).
 type MemberEdit = Box<dyn FnOnce(&mut Member, u64, [u8; 32])>;
 
@@ -70,6 +92,8 @@ pub struct GroupInfo {
     pub state: GroupState,
     /// How copies travel (docs/GROUPS.md §8.1).
     pub transport: Transport,
+    /// The group's settings (changed only by a vote).
+    pub policy: group::Policy,
     /// Our name in the group (the one asked for, while joining).
     pub me: String,
     pub version: u64,
@@ -120,6 +144,34 @@ fn decode(bytes: &[u8]) -> Result<Roster> {
     Ok(postcard::from_bytes(bytes)?)
 }
 
+pub(crate) fn decode_roster(bytes: &[u8]) -> Result<Roster> {
+    decode(bytes)
+}
+
+pub(crate) fn latest_roster(s: &Store, gid: &[u8; 16]) -> Result<Option<Roster>> {
+    latest(s, gid)
+}
+
+pub(crate) fn sign_key(s: &Store) -> Result<AccountKey> {
+    account_key(s)
+}
+
+pub(crate) fn joined_group(s: &Store) -> Result<(GroupRow, Roster)> {
+    joined(s)
+}
+
+/// Every member's devices (suspended ones too) and our other devices.
+pub(crate) fn devices_to_all(s: &Store, r: &Roster, me: &[u8; 32]) -> Result<Vec<DeviceId>> {
+    devices_of(s, r, me, |_| true)
+}
+
+/// Stores and sends a roster nobody signs (a vote's result or a freeze).
+pub(crate) fn publish_any(s: &mut Store, inner: &Inner, prev: &Roster, next: &Roster) -> Result<Vec<Change>> {
+    let changes = s.atomic(|s| publish(s, inner, prev, next, None, crate::now_ms()))?;
+    crate::group_votes::settled(s, next)?;
+    Ok(changes)
+}
+
 fn encode(r: &Roster) -> Result<Vec<u8>> {
     Ok(postcard::to_stdvec(r)?)
 }
@@ -128,7 +180,7 @@ fn latest(s: &Store, gid: &[u8; 16]) -> Result<Option<Roster>> {
     s.latest_roster(gid)?.map(|b| decode(&b)).transpose()
 }
 
-fn my_key(inner: &Inner) -> [u8; 32] {
+pub(crate) fn my_key(inner: &Inner) -> [u8; 32] {
     inner.me().cert.account_pub
 }
 
@@ -211,7 +263,7 @@ fn publish(
     keep: Option<AccountId>,
     now: u64,
 ) -> Result<Vec<Change>> {
-    let changes = check_next(prev, next, now_min())?;
+    let changes = verify_next(s, inner, prev, next)?;
     let gid = next.body.group_id;
     s.put_roster(&gid, next.body.version, &encode(next)?)?;
     let me = my_key(inner);
@@ -251,8 +303,8 @@ fn applied(s: &mut Store, next: &Roster, keep: Option<AccountId>) -> Result<()> 
 
 /// The next version's body, with what is due anyway: members who left (with
 /// their leaves as evidence) and suspensions older than a week dropped.
-fn next_body(s: &Store, prev: &Roster) -> Result<RosterBody> {
-    let mut b = prev.next_body(now_min());
+fn next_body(s: &Store, inner: &Inner, prev: &Roster) -> Result<RosterBody> {
+    let mut b = prev.next_body(clock(inner));
     for leave in leaving(s, &prev.body.group_id)? {
         if let Some(pos) = b.members.iter().position(|m| m.account == leave.account) {
             b.members.remove(pos);
@@ -279,7 +331,7 @@ fn change(
         Some((_, m)) if m.role == Role::Admin => {}
         _ => return Err(CoreError::NotGroupAdmin),
     }
-    let mut body = next_body(s, &prev)?;
+    let mut body = next_body(s, inner, &prev)?;
     edit(&mut body, &prev)?;
     if body.members.is_empty() {
         return Err(CoreError::Internal("a group needs at least one member".into()));
@@ -499,7 +551,7 @@ pub(crate) fn refusal(
                 match &member {
                     None => Some("not a member of our group"),
                     Some(m) if m.suspended.is_some() || gone => Some("member suspended or leaving"),
-                    Some(m) if m.muted(now_min()) => Some("member muted"),
+                    Some(m) if m.muted(clock(inner)) => Some("member muted"),
                     Some(_) => None,
                 }
             }
@@ -547,7 +599,7 @@ fn apply_now(
     let Some(g) = s.group()? else {
         // From our own device (checked): the group it made or joined.
         if let Content::GroupRoster(r) = content
-            && check_welcome(r, &my_key(inner), now_min()).is_ok()
+            && check_welcome(r, &my_key(inner), clock(inner)).is_ok()
         {
             let row = GroupRow {
                 group_id: r.body.group_id,
@@ -597,7 +649,7 @@ fn apply_now(
         }
         Content::GroupWelcome { roster, cards } => {
             if g.state == JOINING {
-                if let Err(e) = check_welcome(roster, &my_key(inner), now_min()) {
+                if let Err(e) = check_welcome(roster, &my_key(inner), clock(inner)) {
                     events.push(Event::Warning(format!("refused the group's welcome: {e}")));
                     return Ok(());
                 }
@@ -672,7 +724,7 @@ fn on_roster(
             && let Some(before) = s.roster_version(&gid, v - 1)?
         {
             let before = decode(&before)?;
-            if check_next(&before, r, now_min()).is_ok() {
+            if verify_next(s, inner, &before, r).is_ok() {
                 s.put_roster(&gid, v, &encode(r)?)?;
                 applied(s, r, Some(sender_account))?;
                 events.push(Event::Warning(
@@ -692,9 +744,10 @@ fn on_roster(
         };
         return queue(s, inner, &gid, &[sender], &req, now_ms());
     }
-    match check_next(&prev, r, now_min()) {
+    match verify_next(s, inner, &prev, r) {
         Ok(changes) => {
             s.put_roster(&gid, v, &encode(r)?)?;
+            crate::group_votes::settled(s, r)?;
             let known: HashSet<_> = leaving(s, &gid)?.into_iter().map(|l| l.account).collect();
             applied(s, r, Some(sender_account))?;
             // A leave was already shown when it arrived.
@@ -711,7 +764,13 @@ fn on_roster(
                 events.push(Event::GroupUpdated { changes });
             }
         }
-        Err(e) => events.push(Event::Warning(format!("refused a group roster: {e}"))),
+        Err(e) => {
+            // A vote we know was vetoed: the others should know it too.
+            if matches!(e, CoreError::Group(GroupError::NotAllowed)) {
+                crate::group_votes::spread_vetoes(s, inner, r)?;
+            }
+            events.push(Event::Warning(format!("refused a group roster: {e}")))
+        }
     }
     Ok(())
 }
@@ -799,7 +858,7 @@ impl Core {
                 let key = account_key(s)?;
                 let mut gid = [0u8; 16];
                 rand_core::OsRng.fill_bytes(&mut gid);
-                let at = now_min();
+                let at = clock(&inner);
                 let roster = Roster::sign(
                     RosterBody {
                         group_id: gid,
@@ -819,6 +878,7 @@ impl Core {
                             ..Default::default()
                         },
                         departures: Vec::new(),
+                        frozen: Vec::new(),
                     },
                     &key,
                 );
@@ -1014,7 +1074,7 @@ impl Core {
                 if mine.suspended.is_some() {
                     return Err(CoreError::GroupSuspended);
                 }
-                if mine.muted(now_min()) {
+                if mine.muted(clock(&inner)) {
                     return Err(CoreError::GroupMuted);
                 }
                 let gone: HashSet<_> = leaving(s, &g.group_id)?.into_iter().map(|l| l.account).collect();
@@ -1150,7 +1210,7 @@ impl Core {
             .db_core(move |s| {
                 let (g, r) = joined(s)?;
                 let key = account_key(s)?;
-                let leave = Leave::sign(&key, g.group_id, now_min());
+                let leave = Leave::sign(&key, g.group_id, clock(&inner));
                 let me = key.public();
                 s.atomic(|s| {
                     let targets = devices_of(s, &r, &me, |_| true)?;
@@ -1179,7 +1239,7 @@ fn info(s: &Store, inner: &Inner) -> Result<GroupInfo> {
     let r = latest(s, &g.group_id)?;
     let me = my_key(inner);
     let gone: HashSet<_> = leaving(s, &g.group_id)?.into_iter().map(|l| l.account).collect();
-    let now = now_min();
+    let now = clock(inner);
     let members = r
         .as_ref()
         .map(|r| {
@@ -1205,6 +1265,7 @@ fn info(s: &Store, inner: &Inner) -> Result<GroupInfo> {
     Ok(GroupInfo {
         name: r.as_ref().map(|r| r.body.name.clone()).unwrap_or_default(),
         transport: r.as_ref().map(|r| r.body.policy.transport).unwrap_or_default(),
+        policy: r.as_ref().map(|r| r.body.policy.clone()).unwrap_or_default(),
         state: match g.state {
             JOINING => GroupState::Joining,
             LEFT => GroupState::Left,

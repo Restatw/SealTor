@@ -667,6 +667,9 @@ fn accept(
     if let Some(why) = crate::group_ops::refusal(s, inner, &payload.content, &account, &account_pub, is_self)? {
         refuse!("{why}");
     }
+    if let Some(why) = crate::group_votes::refusal(s, inner, &payload.content, &account_pub)? {
+        refuse!("{why}");
+    }
 
     // 4. Persist: keys/routes, ratchet state, message — all in the caller's transaction.
     let mut events = Vec::new();
@@ -740,6 +743,13 @@ fn accept(
         Content::PersonaRemoved { persona_id } => crate::persona::on_removed(s, *persona_id, &mut events)?,
         Content::PersonaHello => crate::persona::on_hello(s, inner, sender, now)?,
         Content::GroupText { .. } => {}
+        c @ (Content::GroupProposal(_) | Content::GroupBallot(_)) => {
+            let mut mine = Vec::new();
+            match s.atomic(|s| crate::group_votes::apply(s, inner, c, &mut mine)) {
+                Ok(()) => events.extend(mine),
+                Err(e) => events.push(Event::Warning(format!("a vote could not be applied: {e}"))),
+            }
+        }
         c @ (Content::GroupRoster(_)
         | Content::GroupRosterRequest { .. }
         | Content::GroupJoin { .. }

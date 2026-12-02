@@ -22,8 +22,8 @@ pub use profiles::Profiles;
 pub use remote::RemoteClient;
 pub use sealtor_core::{
     FastOption, FastOverride, FastSession, FastSettings, FastState, FileInfo, FileStatus, GroupAction, GroupInfo,
-    GroupState, GroupTransport, MemberInfo, MessageKind, MessageState, Mode, OwnDevice, PersonaInfo,
-    group::Change as GroupChange,
+    GroupState, GroupTransport, MemberInfo, MessageKind, MessageState, Mode, MotionRequest, MotionView, OwnDevice,
+    PersonaInfo, ProposalInfo, group::Change as GroupChange, group::Policy as GroupPolicy,
 };
 pub use server::serve;
 pub use types::{AppEvent, ContactDeviceInfo, ContactInfo, FileData, Info, MessageInfo, NetStatus, Tagged, TorState};
@@ -132,6 +132,12 @@ pub trait Api: Send + Sync {
     async fn group_leave(&self) -> Result<()>;
     /// Our own onion service in a group with direct connections.
     async fn group_set_direct(&self, on: bool) -> Result<()>;
+    /// Votes (docs/GROUPS.md §6). Proposing votes yes on it.
+    async fn group_propose(&self, motion: MotionRequest) -> Result<ProposalInfo>;
+    /// Yes, or a veto. `id` may be a prefix of the proposal's id.
+    async fn group_vote(&self, id: &str, veto: bool) -> Result<ProposalInfo>;
+    /// Newest first.
+    async fn group_proposals(&self) -> Result<Vec<ProposalInfo>>;
 }
 
 /// The main account and its personas.

@@ -15,17 +15,20 @@ mod files;
 pub mod fuzzing;
 pub mod group;
 mod group_ops;
+mod group_votes;
 mod hlc;
 mod invite;
 mod keyfile;
 mod net;
 mod payload;
 mod persona;
+pub mod vote;
 
 pub use fast::{FastOption, FastOverride, FastSession, FastSettings, FastState};
 pub use files::{CHUNK_SIZE, MAX_FILE_BYTES, clean_name};
 pub use group::Transport as GroupTransport;
 pub use group_ops::{GroupAction, GroupInfo, GroupState, MemberInfo};
+pub use group_votes::{MotionRequest, MotionView, ProposalInfo};
 pub use invite::{INVITE_TTL_MS, Invite, InviteError, LINK_TTL_MS, LinkRequest};
 pub use persona::{MAX_LABEL_CHARS, PERSONA_DEVICE_NAME, PERSONAS_DIR, PersonaInfo, PersonaOpen};
 pub use sealtor_crypto::kdf::KdfParams;
@@ -145,6 +148,18 @@ pub enum CoreError {
     GroupSuspended,
     #[error("this group uses Tor only: without your onion service nobody can reach you")]
     GroupNeedsDirect,
+    #[error("you have an open proposal already; wait until it is counted")]
+    ProposalOpen,
+    #[error("no proposal {0} (see /group proposals)")]
+    UnknownProposal(String),
+    #[error("voting on that proposal is over")]
+    VoteClosed,
+    #[error("you cannot veto it: only members who joined before the proposer can, and not about themselves")]
+    CannotVeto,
+    #[error("you cannot vote on it: you joined too recently")]
+    CannotVote,
+    #[error("you voted yes on proposal {0}, which conflicts with this one")]
+    ConflictingVote(String),
     #[error(transparent)]
     Group(#[from] group::GroupError),
     #[error("internal: {0}")]
@@ -270,6 +285,21 @@ pub enum Event {
     /// An admin let us into the group.
     GroupJoined {
         group: String,
+    },
+    /// A member proposed a change; vote with [`Core::group_vote`].
+    GroupProposed {
+        proposal: ProposalInfo,
+    },
+    /// A member voted yes on a proposal, or vetoed it.
+    GroupBallot {
+        id: String,
+        voter: String,
+        veto: bool,
+    },
+    /// A proposal was counted and did not pass (a passed one changes the roster).
+    GroupProposalClosed {
+        id: String,
+        passed: bool,
     },
     /// A fast path to a contact opened, closed, was declined or failed.
     FastPath {
@@ -411,6 +441,8 @@ pub(crate) struct Inner {
     /// A persona runs an onion service for its group (Mixed or Tor transport,
     /// docs/GROUPS.md §8.1); see [`Inner::listens`].
     pub persona_direct: std::sync::atomic::AtomicBool,
+    /// Minutes added to the group clock (tests only).
+    pub group_clock_skew: std::sync::atomic::AtomicU64,
     /// Networking was started (and not paused).
     pub started: std::sync::atomic::AtomicBool,
     /// Devices we could not reach directly lately (ms): sent through their
@@ -872,6 +904,7 @@ impl Core {
             focus_until: Default::default(),
             persona_direct: std::sync::atomic::AtomicBool::new(persona_direct),
             started: Default::default(),
+            group_clock_skew: Default::default(),
             unreachable: Mutex::new(Default::default()),
             persona_codes: Mutex::new(Default::default()),
         });

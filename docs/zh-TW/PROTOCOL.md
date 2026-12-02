@@ -132,7 +132,9 @@ Content =
   GroupCards { group_id, cards: [Card] }    │
   GroupHello { group_id }                   │
   GroupText { group_id, roster: RosterRef, text }
-  GroupLeave(Leave)                         ┘
+  GroupLeave(Leave)                         │
+  GroupProposal(Proposal)                   │
+  GroupBallot(Ballot)                       ┘
 FastOffer   { session: [u8;16], cert: QUIC 憑證的 SHA-256, candidates: [FastCandidate]（≤ 16）, expires_ms }
 FastAnswer  { session, cert: Option<…>（None = 拒絕）, candidates: [FastCandidate] }
 FastCandidate { path: lan|upnp|direct|relayed, addr: "ip:port"（≤ 64 位元組；`lan` 必須是私有或 loopback IPv4） }
@@ -316,3 +318,20 @@ Card        { list: DeviceList, devices: [DeviceInfo] }
 **送出：** 一則群組訊息是一筆訊息紀錄，對話鍵是群組 id；每位會收到訊息的成員的每台裝置，以及我們自己的其他裝置（`SentText { peer: group_id }`）各有一筆 outbox。每份副本各自加密、各自封裝；從虛擬身分送出時，各自隨機延遲。
 
 **整理：** 套用名冊後，虛擬身分裡不在名冊上（也不在等待核准）的聯絡人會被移除。套用群組訊息時發生錯誤會回滾並回報，不會卡住信箱。
+
+**投票**（GROUPS.md §6）：
+
+```
+Proposal    { group_id, base_version, motion, proposer, created_at（分鐘）, signature }
+            簽署 "sealtor-group-proposal-v1" ‖ postcard(欄位)；截止 = created_at + 7 天，截止後再過 1 天開票
+Motion      = promote | demote | remove | reinstate { member } | rename { name } | policy { policy }
+Ballot      { proposal（其 SHA-256）, voter, veto, signature }   簽署 "sealtor-group-ballot-v1" ‖ proposal ‖ voter ‖ veto
+Certificate { proposal, votes: [同意的 Ballot] }
+Proof       = … | Vote(Certificate) | Freeze(Certificate)
+RosterBody  … frozen: [{ admin, until, proposal }]
+```
+
+- 選民是基準名冊中、在 `created_at` 之前至少 `vote_wait_hours` 就已加入的成員，包括被停權的成員。同意票達到選民的 ⌈2/3⌉ 即通過；已知有否決時需要 ⌈5/6⌉（否決者須是比提案人早加入的選民，且不是提案所涉及的成員）。每位成員同時只能有一個進行中的提案；被停權的成員只能提案恢復自己，或針對停權他的管理員。
+- `GroupProposal` 和 `GroupBallot` 寄給每位成員（包括被停權的），且只接受來自成員的（否決可以由任何人轉寄；同意票只接受投票者本人）。每個客戶端都會保存，並在每次變動和每一輪收信後計票。
+- **投票通過：** 從開票時間起，數到足夠同意票的客戶端發布第 n+1 版 = 目前名冊套用提案內容（並移除該提案造成的凍結），其他一律不變；收件人依基準名冊和自己知道的否決檢查，拒收時把那些否決轉寄出去。
+- **凍結：** 投票期間，撤換或移除管理員的提案達到 ⌈1/3⌉ 同意票時，任何人都可以發布第 n+1 版 = 目前名冊，把該管理員凍結到開票時間，並撤銷他在基準名冊之後做的停權。被凍結管理員簽署的名冊一律拒收；管理員名冊必須原樣保留進行中的凍結。

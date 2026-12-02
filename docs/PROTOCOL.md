@@ -138,7 +138,9 @@ Content =
   GroupCards { group_id, cards: [Card] }    │
   GroupHello { group_id }                   │
   GroupText { group_id, roster: RosterRef, text }
-  GroupLeave(Leave)                         ┘
+  GroupLeave(Leave)                         │
+  GroupProposal(Proposal)                   │
+  GroupBallot(Ballot)                       ┘
 FastOffer   { session: [u8;16], cert: SHA-256 of the QUIC certificate, candidates: [FastCandidate] (≤ 16), expires_ms }
 FastAnswer  { session, cert: Option<…> (None = declined), candidates: [FastCandidate] }
 FastCandidate { path: lan|upnp|direct|relayed, addr: "ip:port" (≤ 64 bytes; `lan` must be a private or loopback IPv4) }
@@ -372,3 +374,35 @@ random delay.
 **Housekeeping:** after a roster is applied, contacts of the persona that are
 not in it (and not waiting for approval) are removed. A failure while applying
 a group message is rolled back and reported; it never blocks the mailbox.
+
+**Votes** (GROUPS.md §6):
+
+```
+Proposal    { group_id, base_version, motion, proposer, created_at (minutes), signature }
+            signed "sealtor-group-proposal-v1" ‖ postcard(fields); deadline = created_at + 7 days, counted from deadline + 1 day
+Motion      = promote | demote | remove | reinstate { member } | rename { name } | policy { policy }
+Ballot      { proposal (its SHA-256), voter, veto, signature }   signed "sealtor-group-ballot-v1" ‖ proposal ‖ voter ‖ veto
+Certificate { proposal, votes: [yes Ballot] }
+Proof       = … | Vote(Certificate) | Freeze(Certificate)
+RosterBody  … frozen: [{ admin, until, proposal }]
+```
+
+- The electorate is the base roster's members who joined at least
+  `vote_wait_hours` before `created_at`, suspended members included. A
+  proposal passes with ⌈2/3⌉ of it in yes votes, ⌈5/6⌉ if a veto is known (by
+  a member of the electorate who joined before the proposer, not the member it
+  is about). A member has one open proposal at a time; a suspended member
+  proposes only its own reinstatement or against the admin who suspended it.
+- `GroupProposal` and `GroupBallot` go to every member, suspended ones too, and
+  are accepted from members only (a veto may be forwarded by anyone; a yes vote
+  only from its voter). Each client stores them and counts after every change
+  and every mailbox round.
+- **Vote:** from `closes` on, a client counting enough yes votes publishes
+  version n+1 = the current roster with the motion applied (and the proposal's
+  freeze, if any, removed), nothing else; receivers check it against the base
+  roster and the vetoes they know, and send those vetoes on when they refuse it.
+- **Freeze:** while the vote is open, ⌈1/3⌉ yes votes on demoting or removing
+  an admin let anyone publish version n+1 = the current roster with that admin
+  frozen until `closes` and its suspensions made since the base roster lifted.
+  Rosters signed by a frozen admin are refused; admin rosters carry the
+  running freezes unchanged.

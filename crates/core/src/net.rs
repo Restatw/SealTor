@@ -224,8 +224,28 @@ pub(crate) async fn mailbox_loop(inner: Arc<Inner>) {
     }
 }
 
-/// Drains every mailbox once. Returns the number of new messages.
+/// Drains every mailbox once. Returns the number of new messages. A persona
+/// then counts its group's open votes.
 pub(crate) async fn run_mailboxes_once(inner: &Arc<Inner>) -> usize {
+    let n = drain_all(inner).await;
+    if inner.persona {
+        let i = inner.clone();
+        let counted = inner
+            .db_core(move |s| {
+                let mut events = Vec::new();
+                s.atomic(|s| crate::group_votes::tick(s, &i, &mut events))?;
+                Ok(events)
+            })
+            .await;
+        match counted {
+            Ok(events) => events.into_iter().for_each(|e| inner.emit(e)),
+            Err(e) => tracing::debug!("counting votes failed: {e}"),
+        }
+    }
+    n
+}
+
+async fn drain_all(inner: &Arc<Inner>) -> usize {
     let _exclusive = inner.mailbox_run.lock().await;
     let boxes = inner.my_mailboxes.lock().unwrap().clone();
     let mut total = 0;

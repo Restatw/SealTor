@@ -428,6 +428,26 @@ impl App {
                 let name = clean(&name);
                 tr!("群組改名為「{name}」", "the group is now called \"{name}\"")
             }
+            GroupChange::Promoted { name } => {
+                let name = clean(&name);
+                tr!("投票通過：{name} 成為管理員", "by vote: {name} is now an admin")
+            }
+            GroupChange::Demoted { name } => {
+                let name = clean(&name);
+                tr!("投票通過：{name} 不再是管理員", "by vote: {name} is no longer an admin")
+            }
+            GroupChange::Frozen { name } => {
+                let name = clean(&name);
+                tr!(
+                    "管理員 {name} 已被凍結：三分之一的成員支持撤換他，投票結束前他不能做任何管理操作，他做的停權也已撤銷",
+                    "admin {name} is frozen: a third of the members support removing them, so until the vote ends they can do nothing, and their suspensions are undone"
+                )
+            }
+            GroupChange::PolicyChanged => trs!(
+                "投票通過：群組設定已變更（/group 查看）",
+                "by vote: the group's settings changed (see /group)"
+            )
+            .to_owned(),
         };
         self.note(line);
     }
@@ -551,6 +571,29 @@ impl App {
                     "{name} 想加入群組：/group approve {name} 讓他加入，或 /group reject {name}",
                     "{name} wants to join: /group approve {name} lets them in, /group reject {name} does not"
                 ));
+            }
+            Event::GroupProposed { proposal } => {
+                let (by, id) = (clean(&proposal.proposer), proposal.id[..8].to_owned());
+                let what = commands::motion_text(&proposal.motion);
+                self.warn(tr!(
+                    "{by} 提案：{what}。投票：/group vote {id} yes（資深成員可以 veto），/group proposals 看票數",
+                    "{by} proposes: {what}. Vote: /group vote {id} yes (earlier members may veto); /group proposals shows the count"
+                ));
+            }
+            Event::GroupBallot { id, voter, veto } => {
+                let (voter, id) = (clean(&voter), id[..8].to_owned());
+                self.note(if veto {
+                    tr!(
+                        "{voter} 否決了提案 {id}（現在需要六分之五同意）",
+                        "{voter} vetoed proposal {id} (it now needs five-sixths)"
+                    )
+                } else {
+                    tr!("{voter} 同意提案 {id}", "{voter} voted yes on proposal {id}")
+                });
+            }
+            Event::GroupProposalClosed { id, .. } => {
+                let id = id[..8].to_owned();
+                self.note(tr!("提案 {id} 未通過", "proposal {id} did not pass"));
             }
             Event::GroupJoined { group } => {
                 let group = clean(&group);
@@ -1022,6 +1065,7 @@ mod tests {
             state: GroupState::Member,
             transport: Default::default(),
             direct: false,
+            policy: Default::default(),
             me: "ann".into(),
             version: 3,
             members: vec![member("ann", "🦊"), member("bob", "🐢")],

@@ -17,7 +17,7 @@
 //! Replies may come back in any order; match them by `id`. Bytes (file
 //! contents) are base64.
 
-use crate::{Accounts, Api, ApiError, FastOption, FastOverride, GroupAction, GroupTransport, Tagged};
+use crate::{Accounts, Api, ApiError, FastOption, FastOverride, GroupAction, GroupTransport, MotionRequest, Tagged};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
@@ -144,6 +144,14 @@ pub enum Request {
     GroupSetDirect {
         on: bool,
     },
+    GroupPropose {
+        motion: MotionRequest,
+    },
+    GroupVote {
+        id: String,
+        veto: bool,
+    },
+    GroupProposals,
     Personas,
     CreatePersona {
         label: String,
@@ -265,6 +273,9 @@ pub async fn dispatch(api: &dyn Api, req: Request) -> Result<Value, ApiError> {
         R::GroupAdmin { action } => json(api.group_admin(action).await?),
         R::GroupLeave => json(api.group_leave().await?),
         R::GroupSetDirect { on } => json(api.group_set_direct(on).await?),
+        R::GroupPropose { motion } => json(api.group_propose(motion).await?),
+        R::GroupVote { id, veto } => json(api.group_vote(&id, veto).await?),
+        R::GroupProposals => json(api.group_proposals().await?),
     }
 }
 
