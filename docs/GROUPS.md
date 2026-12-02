@@ -17,7 +17,7 @@
 
 ## 1. Goals and non-goals
 
-- **Goal:** no relay changes and no new server role. Groups reuse invites, Olm sessions, sealed sender, mailboxes, the outbox, retries and de-duplication. They work with any relay and over direct onion connections.
+- **Goal:** no relay changes and no new server role. Groups reuse invites, Olm sessions, sealed sender, mailboxes, the outbox, retries and de-duplication. They work with any SealTor relay; members may each use different relays.
 - **Goal:** members do not learn each other's real accounts. Each group has its own persona (§3), which is never linked to the main account or to other personas.
 - **Goal:** to a relay, a group is persona accounts exchanging one-to-one messages. No group ID, roster or member list ever reaches a relay.
 - **Goal:** an admin cannot use removals to win a vote. Admins act only on members who joined after them, and a member they remove keeps a vote for 7 days (§7.2).
@@ -61,7 +61,7 @@ Keys alone do not keep personas apart: personas that share circuits, fetch at th
 | Fetching at the same moment | Each persona fetches on its own schedule: a random interval (default 1–3 minutes while the app is open), starting at a random offset. Never batched with the main account or other personas. |
 | Sending at the same moment | The copies of a group message are queued in random order, each after its own random delay of 0–30 seconds. |
 | Clock and device details | Persona messages carry time in whole minutes, with a counter for order. Persona devices are named `device` and send no platform or app version. |
-| Onion service | Personas use relay mailboxes only. An onion address per persona is possible but off by default: services of one device go up and down together, which links them. |
+| Onion service | Personas use relay mailboxes only and have no onion address: anyone who knows an onion address can see when it is online, and services of one device go up and down together, which would link a persona to the main account. So a group needs at least one relay; without any, personas cannot receive anything. |
 | Mistakes in the UI | The composer always shows which persona and name you write as. Forwarding between a group and any other conversation asks first and never carries the original's metadata. |
 
 **What this does not hide:** a device compromise reveals every persona on it. A writing style can be recognised. When only one persona is active at a given hour, that timing is a hint. The Tor guard is shared, but a guard sees only that you use Tor, not where your traffic goes.
