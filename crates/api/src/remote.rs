@@ -4,8 +4,8 @@ use crate::ipc::{self, BoxConn};
 use crate::wire::{self, ClientFrame, PROTOCOL_VERSION, Reply, Request, ServerFrame};
 use crate::{
     Accounts, Api, ApiError, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo,
-    GroupAction, GroupChange, GroupInfo, GroupTransport, Info, MessageInfo, MotionRequest, NetStatus, OwnDevice,
-    PersonaInfo, ProposalInfo, RelayChoice, Result, Tagged,
+    GroupAction, GroupChange, GroupInfo, GroupTransport, Info, MessageInfo, NetStatus, OwnDevice, PersonaInfo,
+    RelayChoice, Result, Tagged,
 };
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -425,17 +425,5 @@ impl Api for RemoteClient {
 
     async fn group_files(&self) -> Result<Vec<FileInfo>> {
         self.call(Request::GroupFiles).await
-    }
-
-    async fn group_propose(&self, motion: MotionRequest) -> Result<ProposalInfo> {
-        self.call(Request::GroupPropose { motion }).await
-    }
-
-    async fn group_vote(&self, id: &str, veto: bool) -> Result<ProposalInfo> {
-        self.call(Request::GroupVote { id: id.into(), veto }).await
-    }
-
-    async fn group_proposals(&self) -> Result<Vec<ProposalInfo>> {
-        self.call(Request::GroupProposals).await
     }
 }

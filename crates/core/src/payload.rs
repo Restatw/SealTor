@@ -152,16 +152,10 @@ pub(crate) enum Content {
     GroupText {
         group_id: [u8; 16],
         roster: crate::group::RosterRef,
-        /// The sending device's message number in this group (gap detection).
-        seq: u64,
         text: String,
     },
     /// A member leaves (signed, so an admin can drop it from the roster).
     GroupLeave(crate::group::Leave),
-    /// A proposal to change the group (docs/GROUPS.md §6).
-    GroupProposal(crate::vote::Proposal),
-    /// A yes vote or a veto on a proposal.
-    GroupBallot(crate::vote::Ballot),
     /// A member starts a new group and invites us (docs/GROUPS.md §7.3).
     GroupOffer {
         group_id: [u8; 16],
@@ -172,7 +166,6 @@ pub(crate) enum Content {
     GroupFile {
         group_id: [u8; 16],
         roster: crate::group::RosterRef,
-        seq: u64,
         file: FileOffer,
     },
 }

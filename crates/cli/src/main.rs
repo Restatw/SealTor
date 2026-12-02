@@ -461,22 +461,12 @@ fn print_event(ev: Event) {
         Event::GroupFileReceived { from, name, .. } => {
             println!("[group] {} sent a file: {}", clean(&from), clean(&name))
         }
-        Event::GroupProposed { proposal } => println!("* {} made a group proposal", clean(&proposal.proposer)),
-        Event::GroupBallot { voter, veto, .. } => {
-            println!(
-                "* {} {} a group proposal",
-                clean(&voter),
-                if veto { "vetoed" } else { "voted for" }
-            )
-        }
-        Event::GroupProposalClosed { .. } => println!("* a group proposal did not pass"),
         Event::GroupOffer { from, group, .. } => {
             println!("* {} invites you to a new group: {}", clean(&from), clean(&group))
         }
         Event::RelayAccessRefused { relay, .. } => {
             println!("! relay {} refused the access code (or needs one)", clean(&relay))
         }
-        Event::GroupGap { from, missing } => println!("! {missing} group message(s) from {} are missing", clean(&from)),
         Event::FastPath { contact, state } => {
             let c = clean(&contact);
             match state {

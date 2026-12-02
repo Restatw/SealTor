@@ -155,7 +155,7 @@ A persona made on one of your devices appears on the others by itself (they must
 
 ### Groups
 
-Every group gets its own persona, so the members never learn your real account, and relays see only one-to-one messages ([docs/GROUPS.md](docs/GROUPS.md)). Up to 50 members; text only for now.
+Every group gets its own persona, so the members never learn your real account, and relays see only one-to-one messages ([docs/GROUPS.md](docs/GROUPS.md)). Up to 50 members; text and files.
 
 ```sh
 /group new ann Book club          # start a group as "ann" (a new persona; you are its admin)
@@ -164,7 +164,8 @@ Every group gets its own persona, so the members never learn your real account, 
 /group join <code> bob            # join as "bob" (a new persona; an admin lets you in)
 /group                            # members, admins, mutes; symbols next to names are key fingerprints
 /group mute bob 60 · /group remove bob · /group approve dee · /group leave    # see /group help
-/group propose admin bob · /group vote <id> yes|veto · /group proposals       # votes: two-thirds, five-sixths after a veto
+/group admin bob · /group demote bob   # admins act only on members who joined after them
+/group takeover                   # every admin gone: the most senior member takes over after 30 quiet days
 /group fork ann New club          # a new group; its invite goes privately to this group's members
 /block bob                        # drop bob's messages on this device (he cannot tell)
 ```

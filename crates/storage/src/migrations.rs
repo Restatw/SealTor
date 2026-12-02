@@ -326,4 +326,22 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (group_id, account)
     );
     "#,
+    // v14 — groups without votes, suspensions or message numbers
+    // (docs/GROUPS.md §6). Rosters of 0.3.0 cannot be read any more, so its
+    // groups are dropped from their personas; their messages stay.
+    // `groups.next_seq` stays, unused: SQLite cannot drop a table's last
+    // column when a comment follows it in the table's definition.
+    r#"
+    DROP TABLE group_ballots;
+    DROP TABLE group_proposals;
+    DROP TABLE group_missing;
+    DROP TABLE group_seen;
+    DROP TABLE group_sent;
+    DELETE FROM group_invite_uses;
+    DELETE FROM group_invites;
+    DELETE FROM group_requests;
+    DELETE FROM group_leaves;
+    DELETE FROM group_rosters;
+    DELETE FROM groups;
+    "#,
 ];

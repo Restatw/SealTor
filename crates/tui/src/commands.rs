@@ -10,7 +10,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use sealtor_api::{
     Accounts, Api, FileData, FileInfo, FileStatus, GroupAction, GroupState, GroupTransport, MessageInfo, MessageKind,
-    MessageState, MotionRequest, MotionView, PersonaInfo, RelayChoice,
+    MessageState, PersonaInfo, RelayChoice,
 };
 use sealtor_app::{clean, human_size};
 use std::collections::HashMap;
@@ -530,7 +530,7 @@ pub async fn persona(accounts: &dyn Accounts, current: Option<&str>, rest: &str)
     Ok(out)
 }
 
-const GROUP_HELP: [[&str; 2]; 17] = [
+const GROUP_HELP: [[&str; 2]; 16] = [
     ["/group", "/group"],
     ["/group new <我的名字> <群組名稱>", "/group new <my name> <group name>"],
     ["/group join <邀請碼> <我的名字>", "/group join <code> <my name>"],
@@ -542,19 +542,18 @@ const GROUP_HELP: [[&str; 2]; 17] = [
     ["/group mute <名字> [分鐘]", "/group mute <name> [minutes]"],
     ["/group unmute <名字>", "/group unmute <name>"],
     ["/group remove <名字>", "/group remove <name>"],
-    ["/group reinstate <名字>", "/group reinstate <name>"],
+    ["/group admin <名字>", "/group admin <name>"],
+    ["/group demote <名字>", "/group demote <name>"],
     ["/group approve <名字>", "/group approve <name>"],
     ["/group reject <名字>", "/group reject <name>"],
     ["/group rename <新名稱>", "/group rename <new name>"],
     ["/group direct on|off", "/group direct on|off"],
-    ["/group propose <…>", "/group propose <…>"],
-    ["/group proposals", "/group proposals"],
-    ["/group vote <編號> yes|veto", "/group vote <id> yes|veto"],
+    ["/group takeover", "/group takeover"],
     ["/group leave", "/group leave"],
 ];
 
-const GROUP_HELP_TEXT: [[&str; 2]; 17] = [
-    ["成員、管理員、禁言與停權狀態", "members, admins, mutes and suspensions"],
+const GROUP_HELP_TEXT: [[&str; 2]; 16] = [
+    ["成員、管理員與禁言狀態", "members, admins and mutes"],
     [
         "建立群組：新的虛擬身分，你是管理員",
         "start a group: a new persona, you are its admin",
@@ -577,10 +576,11 @@ const GROUP_HELP_TEXT: [[&str; 2]; 17] = [
     ],
     ["管理員：解除禁言", "admins: unmute"],
     [
-        "管理員：停權，7 天後正式移出",
-        "admins: suspend; removed for good after 7 days",
+        "管理員：移出群組（可以再邀請回來）",
+        "admins: remove (they can be invited again)",
     ],
-    ["管理員：撤銷停權", "admins: lift a suspension"],
+    ["管理員：升為管理員", "admins: make an admin"],
+    ["管理員：撤除管理員身分", "admins: take the admin role away"],
     ["管理員：核准加入申請", "admins: let a request in"],
     ["管理員：拒絕加入申請", "admins: turn a request down"],
     ["管理員：群組改名", "admins: rename the group"],
@@ -589,13 +589,8 @@ const GROUP_HELP_TEXT: [[&str; 2]; 17] = [
         "mixed groups: your own direct connections (on: members see when you are online)",
     ],
     [
-        "提案：admin|demote|remove|reinstate <名字>、rename <名稱>、transport <方式>、files <MiB>",
-        "propose: admin|demote|remove|reinstate <name>, rename <name>, transport <mode>, files <MiB>",
-    ],
-    ["提案列表與票數", "proposals and their votes"],
-    [
-        "投票：yes 同意；veto 否決（只有比提案人早加入的成員，否決後需要六分之五）",
-        "vote: yes; veto (members who joined before the proposer; then it needs five-sixths)",
+        "群組 30 天沒有任何變動時，最資深的非管理員可以接手成為管理員",
+        "after 30 days without any change, the most senior non-admin may become an admin",
     ],
     [
         "離開群組（之後可以 /persona delete 刪掉這個虛擬身分）",
@@ -616,42 +611,19 @@ async fn persona_for(accounts: &dyn Accounts, name: &str, relays: Option<Vec<Rel
     bail!(trs!("找不到可用的名稱", "no free persona name"))
 }
 
-/// A motion in words.
-pub fn motion_text(m: &MotionView) -> String {
-    match m {
-        MotionView::Promote { name } => {
-            let name = clean(name);
-            tr!("讓 {name} 成為管理員", "make {name} an admin")
-        }
-        MotionView::Demote { name } => {
-            let name = clean(name);
-            tr!("撤除 {name} 的管理員身分", "take {name}'s admin role away")
-        }
-        MotionView::Remove { name } => {
-            let name = clean(name);
-            tr!("把 {name} 移出群組", "remove {name} from the group")
-        }
-        MotionView::Reinstate { name } => {
-            let name = clean(name);
-            tr!("撤銷 {name} 的停權", "lift {name}'s suspension")
-        }
-        MotionView::Rename { name } => {
-            let name = clean(name);
-            tr!("群組改名為「{name}」", "rename the group to \"{name}\"")
-        }
-        MotionView::Policy { policy } => {
-            let t = transport_name(policy.transport);
-            let (f, r, w) = (
-                policy.file_max_mib,
-                policy.admin_removals_per_day,
-                policy.vote_wait_hours,
-            );
-            tr!(
-                "群組設定改為：傳輸方式 {t}、檔案上限 {f} MiB、管理員每日停權 {r} 人、新成員 {w} 小時後可投票",
-                "settings: transport {t}, files up to {f} MiB, {r} suspensions per admin a day, newcomers vote after {w} hours"
-            )
-        }
-    }
+/// `YYYY-MM-DD` (UTC) of a time in milliseconds since the epoch.
+fn utc_date(ms: u64) -> String {
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let z = (ms / 86_400_000) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// Takes `--name value` out of `words`.
@@ -792,9 +764,6 @@ pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result
                     let t = &sealtor_app::fmt_time(t)[..5];
                     tags.push(tr!("禁言到 {t}", "muted until {t}"));
                 }
-                if m.suspended {
-                    tags.push(trs!("停權中", "suspended").to_owned());
-                }
                 if m.leaving {
                     tags.push(trs!("已離開", "left").to_owned());
                 }
@@ -814,6 +783,13 @@ pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result
                     ),
                     Style::new().fg(Color::Yellow),
                 ));
+            }
+            if let Some(t) = g.take_over_at_ms {
+                let t = utc_date(t);
+                lines.push(dim(tr!(
+                    "如果群組到 {t} 都沒有變動（例如管理員全部失聯），你可以用 /group takeover 成為管理員",
+                    "if the group stays unchanged until {t} (say, every admin is gone), /group takeover makes you an admin"
+                )));
             }
             lines.push(dim(trs!(
                 "數字是加入順序（越前面越資深）；名字旁的圖案是金鑰指紋，名字看起來一樣但圖案不同就是不同的人",
@@ -837,7 +813,7 @@ pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result
                     "/group fork 要在群組的虛擬身分裡使用",
                     "/group fork works from a group's persona"
                 ))?;
-                let others = g.members.iter().filter(|m| !m.me && !m.suspended).count();
+                let others = g.members.iter().filter(|m| !m.me && !m.leaving).count();
                 Some(if only.is_empty() { others } else { only.len() })
             } else {
                 None
@@ -885,8 +861,8 @@ pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result
             }
             let mode = transport_name(transport);
             lines.push(dim(tr!(
-                "傳輸方式：{mode}（建立後只能由成員投票修改）。其他選項：--mode relay|mixed|tor",
-                "transport: {mode} (once created, only a vote of the members changes it). Options: --mode relay|mixed|tor"
+                "傳輸方式：{mode}（建立後不能修改）。其他選項：--mode relay|mixed|tor",
+                "transport: {mode} (fixed once created). Options: --mode relay|mixed|tor"
             )));
             out.push(Out::Switch(Some(p)));
             out.push(Out::Personas(accounts.personas().await?));
@@ -982,17 +958,32 @@ pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result
             out.push(Out::GroupChanged);
         }
         "remove" => {
-            admin(GroupAction::Suspend {
+            admin(GroupAction::Remove {
                 name: name_arg("/group remove <name>")?,
             })
             .await?;
             out.push(Out::GroupChanged);
         }
-        "reinstate" => {
-            admin(GroupAction::Reinstate {
-                name: name_arg("/group reinstate <name>")?,
+        "admin" => {
+            admin(GroupAction::Promote {
+                name: name_arg("/group admin <name>")?,
             })
             .await?;
+            out.push(Out::GroupChanged);
+        }
+        "demote" => {
+            admin(GroupAction::Demote {
+                name: name_arg("/group demote <name>")?,
+            })
+            .await?;
+            out.push(Out::GroupChanged);
+        }
+        "takeover" => {
+            admin(GroupAction::TakeOver).await?;
+            lines.push(ok(trs!(
+                "你現在是管理員了（排在原有管理員之後，動不了他們）",
+                "you are an admin now (after the admins already there: you cannot act on them)"
+            )));
             out.push(Out::GroupChanged);
         }
         "approve" => {
@@ -1015,107 +1006,6 @@ pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result
             })
             .await?;
             out.push(Out::GroupChanged);
-        }
-        "propose" => {
-            let (what, rest) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
-            let usage = || {
-                anyhow::anyhow!(trs!(
-                    "用法：/group propose admin|demote|remove|reinstate <名字>、rename <新名稱>、transport relay|mixed|tor、files <MiB>",
-                    "usage: /group propose admin|demote|remove|reinstate <name>, rename <new name>, transport relay|mixed|tor, files <MiB>"
-                ))
-            };
-            if rest.is_empty() {
-                return Err(usage());
-            }
-            let name = rest.to_owned();
-            let motion = match what {
-                "admin" => MotionRequest::Promote { name },
-                "demote" => MotionRequest::Demote { name },
-                "remove" => MotionRequest::Remove { name },
-                "reinstate" => MotionRequest::Reinstate { name },
-                "rename" => MotionRequest::Rename { name },
-                "transport" | "files" => {
-                    let mut policy = api.group_info().await?.context(trs!("沒有群組", "no group"))?.policy;
-                    if what == "transport" {
-                        policy.transport = match rest {
-                            "relay" => GroupTransport::Relay,
-                            "mixed" => GroupTransport::Mixed,
-                            "tor" => GroupTransport::Tor,
-                            _ => return Err(usage()),
-                        };
-                    } else {
-                        policy.file_max_mib = rest.parse().ok().filter(|n| (1..=16).contains(n)).ok_or_else(usage)?;
-                    }
-                    MotionRequest::Policy { policy }
-                }
-                _ => return Err(usage()),
-            };
-            let p = api.group_propose(motion).await?;
-            let (what, id, need) = (motion_text(&p.motion), p.id[..8].to_owned(), p.needed);
-            lines.push(ok(tr!(
-                "已提案：{what}（編號 {id}）。需要 {need} 票同意，投票 7 天，之後再等 1 天才開票；你已自動投下同意",
-                "proposed: {what} (id {id}). It needs {need} yes votes; voting lasts 7 days, counting a day later; you voted yes"
-            )));
-            if p.electorate == 0 {
-                lines.push(dim(trs!(
-                    "（目前沒有人能投票：成員加入 72 小時後才有投票權）",
-                    "(nobody can vote yet: members vote 72 hours after joining)"
-                )));
-            }
-        }
-        "proposals" => {
-            let all = api.group_proposals().await?;
-            if all.is_empty() {
-                lines.push(dim(trs!("（沒有提案）", "(no proposals)")));
-            }
-            for p in all {
-                let (id, by, what) = (p.id[..8].to_owned(), clean(&p.proposer), motion_text(&p.motion));
-                let state = if p.closed {
-                    trs!("已結束", "closed").to_owned()
-                } else {
-                    let until = sealtor_app::fmt_time(p.deadline_ms);
-                    let until = &until[..5];
-                    let (y, n) = (p.yes, p.needed);
-                    let veto = if p.vetoed {
-                        trs!("，已被否決", ", vetoed")
-                    } else {
-                        ""
-                    };
-                    tr!(
-                        "{y}/{n} 票{veto}，投票到 {until}（UTC）",
-                        "{y}/{n} votes{veto}, voting until {until} (UTC)"
-                    )
-                };
-                let mine = match p.mine {
-                    Some(false) => trs!(" · 你：同意", " · you: yes"),
-                    Some(true) => trs!(" · 你：否決", " · you: veto"),
-                    None if p.can_vote => trs!(" · 你還沒投", " · you have not voted"),
-                    None => "",
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(format!("  {id} "), COPYABLE),
-                    Span::raw(format!("{what} — {by}  ")),
-                    Span::styled(format!("{state}{mine}"), Style::new().fg(Color::DarkGray)),
-                ]));
-            }
-        }
-        "vote" => {
-            let (id, how) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
-            let veto = match how {
-                "yes" => false,
-                "veto" => true,
-                _ => bail!(trs!(
-                    "用法：/group vote <編號> yes|veto",
-                    "usage: /group vote <id> yes|veto"
-                )),
-            };
-            let p = api.group_vote(id, veto).await?;
-            let (y, n) = (p.yes, p.needed);
-            lines.push(ok(if veto {
-                tr!("已否決，現在需要 {n} 票同意", "vetoed; it now needs {n} yes votes")
-            } else {
-                tr!("已投同意，目前 {y}/{n} 票", "voted yes; {y}/{n} votes so far")
-            }));
         }
         "direct" => {
             let on = match arg {
@@ -1523,8 +1413,8 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
             let name = clean(&api.set_blocked(name, on).await?);
             lines.push(ok(if on {
                 tr!(
-                    "已封鎖 {name}：他的訊息和檔案在這台裝置上一律丟棄（他看不出被封鎖）。群組的名冊和投票照常處理",
-                    "blocked {name}: their messages and files are dropped on this device (they cannot tell). Group rosters and votes still count"
+                    "已封鎖 {name}：他的訊息和檔案在這台裝置上一律丟棄（他看不出被封鎖）。群組的名冊照常處理",
+                    "blocked {name}: their messages and files are dropped on this device (they cannot tell). Group rosters still count"
                 )
             } else {
                 tr!("已解除封鎖 {name}", "unblocked {name}")
@@ -1903,4 +1793,14 @@ pub fn help() -> Vec<Line<'static>> {
         ]));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn utc_dates() {
+        assert_eq!(super::utc_date(0), "1970-01-01");
+        assert_eq!(super::utc_date(951_782_400_000), "2000-02-29");
+        assert_eq!(super::utc_date(1_798_761_599_000), "2026-12-31");
+    }
 }

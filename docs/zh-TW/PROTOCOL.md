@@ -1,4 +1,4 @@
-# SealTor 協定規格（協定 v6、資料庫 schema v13）
+# SealTor 協定規格（協定 v6、資料庫 schema v14）
 
 [English](../PROTOCOL.md) | **繁體中文**
 
@@ -131,12 +131,10 @@ Content =
   GroupWelcome { roster, cards: [Card] }    │ 群組（§8）；只限虛擬身分之間
   GroupCards { group_id, cards: [Card] }    │
   GroupHello { group_id }                   │
-  GroupText { group_id, roster: RosterRef, seq, text }
+  GroupText { group_id, roster: RosterRef, text }
   GroupLeave(Leave)                         │
-  GroupFile { group_id, roster, seq, file } │
-  GroupOffer { group_id, name, code }       │
-  GroupProposal(Proposal)                   │
-  GroupBallot(Ballot)                       ┘
+  GroupFile { group_id, roster, file }      │
+  GroupOffer { group_id, name, code }       ┘
 FastOffer   { session: [u8;16], cert: QUIC 憑證的 SHA-256, candidates: [FastCandidate]（≤ 16）, expires_ms }
 FastAnswer  { session, cert: Option<…>（None = 拒絕）, candidates: [FastCandidate] }
 FastCandidate { path: lan|upnp|direct|relayed, addr: "ip:port"（≤ 64 位元組；`lan` 必須是私有或 loopback IPv4） }
@@ -247,7 +245,7 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
 - 線路：取信、確認和關閉自己的某個信箱時，使用該信箱專屬的 Tor 線路（隔離鍵為 `fetch`、relay、mailbox_id）；存信時每個目標信箱各用一條（`deposit`、relay、mailbox_id）；直連則每個位址各用一條。隔離鍵不同的連線永遠不會共用線路。
 - 直連不上的裝置，如果有 relay 信箱，接下來 5 分鐘直接投到它的信箱，不先試直連。
 - 送往同一台裝置的訊息依序送出（依 HLC）：同一台裝置有較早的訊息在等重試時，較晚的都不送；relay 拒收某一則時，這一輪就不再存入它之後的訊息。因此即將被連結的裝置一定會先收到 `Link`（§4.2），才收到帳號的其他訊息；否則它會把那些訊息當成陌生人寄來的而拒收。
-- 虛擬身分（GROUPS.md §3）存信時每台 relay 只用一條線路（`persona-deposit`、虛擬身分帳號 id、relay），而不是每個目標信箱一條；取信同上。虛擬身分沒有 onion 位址、不用快速通道，每 1–3 分鐘隨機取信一次（第一次在隨機 0–60 秒後），每筆新的 outbox 項目第一次送出前隨機延遲 0–30 秒。
+- 虛擬身分（GROUPS.md §3）存信時每台 relay 只用一條線路（`persona-deposit`、虛擬身分帳號 id、relay），而不是每個目標信箱一條；取信同上。虛擬身分不用快速通道，只在允許直連的群組裡才有 onion 位址（§8），依自己的排程每 10–15 秒隨機取信一次（第一次在隨機 0–10 秒後）；它的訊息立即送出。
 - 虛擬身分 `Payload` 中的 `sent_at_ms` 會向下取整到分鐘，`hlc` 為 `(該分鐘 << 16) | (counter & 0xffff)`。
 
 ## 6. Relay 限制（預設值）
@@ -292,17 +290,23 @@ Client 端 onion listener：同時 32 條連線；每連線突發 200、每秒 2
 群組存在虛擬身分裡；虛擬身分的聯絡人就是其他成員。有簽章的聲明使用虛擬身分的帳號金鑰，所以只有建立或加入時用的那台裝置能簽署（邀請碼、管理員變更、離開）。
 
 ```
-Roster      { body: RosterBody, proof: Admin { signer: 帳號金鑰, signature } }
+Roster      { body: RosterBody, signer: 帳號金鑰, signature }
 RosterBody  { group_id, version, at（分鐘）, name, members: [Member]（1–50，依加入順序）, policy, departures: [Leave] }
-Member      { 帳號金鑰, name（1–32 字元）, role: Admin|Member, since, muted_until, suspended: Option<{ by, at }> }
+Member      { 帳號金鑰, name（1–32 字元）, role: Admin|Member, since, muted_until }
+Policy      { file_max_mib, transport: relay|mixed|tor }   在第 1 版決定，之後不變
 Leave       { group_id, account, at, signature }        簽署 "sealtor-group-leave-v1" ‖ group_id ‖ account ‖ BE64(at)
-簽署內容    "sealtor-roster-v1" ‖ group_id ‖ BE64(version) ‖ postcard(body)
+簽署內容    "sealtor-roster-v2" ‖ group_id ‖ BE64(version) ‖ postcard(body)
 GroupInvite { group_id, name, invite: Invite, max_uses（1–50）, expires_at_ms（≤ 7 天）, manual, signature }
-            代碼 "sealtor-group1:" + base64url(postcard)，由邀請的帳號簽署 "sealtor-group-invite-v1" ‖ postcard(欄位)
+            代碼 "sealtor-group2:" + base64url(postcard)，由邀請的帳號簽署 "sealtor-group-invite-v2" ‖ postcard(欄位)
 Card        { list: DeviceList, devices: [DeviceInfo] }
 ```
 
-**第 1 版**只有建立者一人，身分為管理員，由他自己簽署。**新成員的第一份名冊**（在 `GroupWelcome` 裡）必須格式正確、由其中一位管理員簽署，並且列出新成員。**之後每個版本** n+1，只有在以下條件都成立時才接受（GROUPS.md §5.1–5.2）：由第 n 版的管理員簽署；`at` 不早於第 n 版，且最多比本機時鐘快 60 分鐘；設定未改變；保留的成員維持原順序並排在所有新成員之前；新成員是一般成員且沒有任何設定；沒有人的名稱、角色或 `since` 被改；禁言（最多 24 小時後）與停權（由簽署者、時間為 `at`）只能改動順位在簽署者之後的一般成員，且簽署者過去 24 小時的停權不超過 `admin_removals_per_day`；成員只有在 `departures` 附有他有效的 `Leave`，或停權滿一週後，才能移出。版本不連續時不套用，改向寄件人送 `GroupRosterRequest`。同一個版本號有兩份不同的名冊時，SHA-256 較小者勝出。
+**第 1 版**只有建立者一人，身分為管理員，由他自己簽署。**新成員的第一份名冊**（在 `GroupWelcome` 裡）必須格式正確、由其中一位管理員簽署，並且列出新成員。**之後每個版本** n+1，只有在以下條件都成立時才接受（GROUPS.md §5.1–5.2）：`at` 不早於第 n 版，且最多比本機時鐘快 60 分鐘；設定未改變；保留的成員維持原順序並排在所有新成員之前；沒有人的名稱或 `since` 被改；而且簽署者是第 n 版的成員，並有權做出每一項差異：
+
+- **管理員：** 新增成員（一般成員、加入時間不早於 `at`、沒有任何設定）；修改群組名稱；對順位在他之後的成員（包括管理員）變更角色、設定或解除禁言（最多 24 小時後），或把他們移出；
+- **接手者：** 第 n 版中第 k 位非管理員成員（k = 0, 1, …），在 `at` ≥ 第 n 版的 `at` + (k + 1) × 30 天之後；只能讓自己成為管理員。
+
+其他成員只有在 `departures` 附有他有效的 `Leave` 時，才能移出。版本不連續時不套用，改向寄件人送 `GroupRosterRequest`。同一個版本號有兩份不同的名冊時，SHA-256 較小者勝出。收件人發現自己已不在名冊上時，把群組標記為已離開。
 
 收件規則（否則拒收，且在任何寫入之前）：
 
@@ -313,32 +317,15 @@ Card        { list: DeviceList, devices: [DeviceInfo] }
 | `GroupJoin { name }` | 我們是管理員且是成員，寄件人兌換過本群組的邀請碼，名稱有效。自動邀請：把寄件人加進名冊（名稱自動避免重複），把它的 `Card` 寄給成員（`GroupCards`），把名冊和成員的名片寄給寄件人（`GroupWelcome`，每則 8 張名片）。手動邀請：保留到管理員核准 |
 | `GroupWelcome` | 加入中時，只接受我們透過他加入的帳號；成為成員後，只接受管理員 |
 | `GroupCards`、`GroupHello` | 來自成員 |
-| `GroupText { roster: RosterRef, text }` | 我們是成員；寄件人是成員，未被停權、未離開、未被禁言；文字 ≤ 16 KiB。`RosterRef` 較新或不同時，向寄件人要它的名冊 |
+| `GroupText { roster: RosterRef, text }` | 我們是成員；寄件人是成員，未離開、未被禁言；文字 ≤ 16 KiB。`RosterRef` 較新或不同時，向寄件人要它的名冊 |
 | `GroupFile { roster, file }` | 同 `GroupText`，且 `file.size` ≤ 群組設定的 `file_max_mib`；檔案區塊是寄件帳號的一般 `FileChunk`，檔案屬於群組的對話 |
 | `GroupOffer { name, code }` | 來自成員，且我們仍是成員；`code`（≤ 8 KiB）是有效的群組邀請碼。顯示給使用者，由他決定是否用新的虛擬身分加入 |
 | `GroupLeave(Leave)` | 簽章有效，且是寄件人自己的離開聲明。能簽署的管理員會立刻把該成員移出 |
 
-**新增的授權情況**（§4.3）：虛擬身分接受兌換了它某個群組邀請碼的陌生帳號（每個 token 依帳號計數，上限 `max_uses`），或是名冊上未被停權的成員。這類聯絡人以名冊上的名稱命名。成員之間雙向建立 session：新成員對 `Welcome` 裡的每張名片送 `GroupHello`，每位成員也對新成員的名片送；哪一則在收件人已有名冊之後送達，就由哪一則建立 session。
+**新增的授權情況**（§4.3）：虛擬身分接受兌換了它某個群組邀請碼的陌生帳號（每個 token 依帳號計數，上限 `max_uses`），或是名冊上的成員。這類聯絡人以名冊上的名稱命名。成員之間雙向建立 session：新成員對 `Welcome` 裡的每張名片送 `GroupHello`，每位成員也對新成員的名片送；哪一則在收件人已有名冊之後送達，就由哪一則建立 session。
 
-**傳輸方式**（`Policy.transport`，GROUPS.md §8.1）：`relay`（預設）、`mixed` 或 `tor`，在第 1 版設定，管理員不能更改。傳輸方式為 `tor`，或為 `mixed` 且成員沒有關閉時，虛擬身分會為群組開 onion 服務；否則沒有，它的路由也不帶位址。邀請碼帶有傳輸方式，並以邀請者虛擬身分的 relay 作為建議；`relay` 群組的邀請碼永遠不帶 onion 位址。`tor` 群組的虛擬身分沒有信箱。
+**傳輸方式**（`Policy.transport`，GROUPS.md §8.1）：`relay`（預設）、`mixed` 或 `tor`，在第 1 版設定，之後不能更改。傳輸方式為 `tor`，或為 `mixed` 且成員沒有關閉時，虛擬身分會為群組開 onion 服務；否則沒有，它的路由也不帶位址。邀請碼帶有傳輸方式，並以邀請者虛擬身分的 relay 作為建議；`relay` 群組的邀請碼永遠不帶 onion 位址。`tor` 群組的虛擬身分沒有信箱。
 
-**送出：** 一則群組訊息是一筆訊息紀錄，對話鍵是群組 id；每位會收到訊息的成員的每台裝置，以及我們自己的其他裝置（`SentText { peer: group_id }`）各有一筆 outbox。每份副本各自加密、各自封裝；從虛擬身分送出時，各自隨機延遲。
+**送出：** 一則群組訊息是一筆訊息紀錄，對話鍵是群組 id；每位會收到訊息的成員的每台裝置，以及我們自己的其他裝置（`SentText { peer: group_id }`）各有一筆 outbox。每份副本各自加密、各自封裝。
 
-**整理：** 套用名冊後，虛擬身分裡不在名冊上（也不在等待核准）的聯絡人會被移除。套用群組訊息時發生錯誤會回滾並回報，不會卡住信箱。
-
-**投票**（GROUPS.md §6）：
-
-```
-Proposal    { group_id, base_version, motion, proposer, created_at（分鐘）, signature }
-            簽署 "sealtor-group-proposal-v1" ‖ postcard(欄位)；截止 = created_at + 7 天，截止後再過 1 天開票
-Motion      = promote | demote | remove | reinstate { member } | rename { name } | policy { policy }
-Ballot      { proposal（其 SHA-256）, voter, veto, signature }   簽署 "sealtor-group-ballot-v1" ‖ proposal ‖ voter ‖ veto
-Certificate { proposal, votes: [同意的 Ballot] }
-Proof       = … | Vote(Certificate) | Freeze(Certificate)
-RosterBody  … frozen: [{ admin, until, proposal }]
-```
-
-- 選民是基準名冊中、在 `created_at` 之前至少 `vote_wait_hours` 就已加入的成員，包括被停權的成員。同意票達到選民的 ⌈2/3⌉ 即通過；已知有否決時需要 ⌈5/6⌉（否決者須是比提案人早加入的選民，且不是提案所涉及的成員）。每位成員同時只能有一個進行中的提案；被停權的成員只能提案恢復自己，或針對停權他的管理員。
-- `GroupProposal` 和 `GroupBallot` 寄給每位成員（包括被停權的），且只接受來自成員的（否決可以由任何人轉寄；同意票只接受投票者本人）。每個客戶端都會保存，並在每次變動和每一輪收信後計票。
-- **投票通過：** 從開票時間起，數到足夠同意票的客戶端發布第 n+1 版 = 目前名冊套用提案內容（並移除該提案造成的凍結），其他一律不變；收件人依基準名冊和自己知道的否決檢查，拒收時把那些否決轉寄出去。
-- **凍結：** 投票期間，撤換或移除管理員的提案達到 ⌈1/3⌉ 同意票時，任何人都可以發布第 n+1 版 = 目前名冊，把該管理員凍結到開票時間，並撤銷他在基準名冊之後做的停權。被凍結管理員簽署的名冊一律拒收；管理員名冊必須原樣保留進行中的凍結。
+**整理：** 套用名冊後，虛擬身分裡不在名冊上（也不在等待核准）的聯絡人，等 outbox 裡沒有要寄給他的東西後就會被移除（被移除的成員仍然必須收到移除他的那份名冊）。套用群組訊息時發生錯誤會回滾並回報，不會卡住信箱。

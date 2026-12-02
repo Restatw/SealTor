@@ -1,4 +1,4 @@
-# SealTor Protocol Specification (protocol v6, database schema v13)
+# SealTor Protocol Specification (protocol v6, database schema v14)
 
 **English** | [繁體中文](zh-TW/PROTOCOL.md)
 
@@ -137,12 +137,10 @@ Content =
   GroupWelcome { roster, cards: [Card] }    │ groups (§8); only between personas
   GroupCards { group_id, cards: [Card] }    │
   GroupHello { group_id }                   │
-  GroupText { group_id, roster: RosterRef, seq, text }
+  GroupText { group_id, roster: RosterRef, text }
   GroupLeave(Leave)                         │
-  GroupFile { group_id, roster, seq, file } │
-  GroupOffer { group_id, name, code }       │
-  GroupProposal(Proposal)                   │
-  GroupBallot(Ballot)                       ┘
+  GroupFile { group_id, roster, file }      │
+  GroupOffer { group_id, name, code }       ┘
 FastOffer   { session: [u8;16], cert: SHA-256 of the QUIC certificate, candidates: [FastCandidate] (≤ 16), expires_ms }
 FastAnswer  { session, cert: Option<…> (None = declined), candidates: [FastCandidate] }
 FastCandidate { path: lan|upnp|direct|relayed, addr: "ip:port" (≤ 64 bytes; `lan` must be a private or loopback IPv4) }
@@ -267,7 +265,7 @@ Content restrictions:
 - Circuits: fetching, acking and closing one of our mailboxes uses a Tor circuit of its own (isolation key `fetch`, relay, mailbox_id); deposits use one circuit per target mailbox (`deposit`, relay, mailbox_id); direct connections one per address. Connections with different keys never share a circuit.
 - A device we could not reach directly is sent to through its relay mailboxes (if it has any) for the next 5 minutes, without trying directly first.
 - Messages to one device leave in order (by HLC): none is sent while an earlier one for the same device waits for its retry, and when a relay refuses a deposit, the ones after it are not deposited in that round. A device about to be linked thus always gets the `Link` (§4.2) before anything else of the account, which it would otherwise refuse as coming from a stranger.
-- Personas (GROUPS.md §3) deposit over one circuit per relay (`persona-deposit`, persona account id, relay) instead of one per target mailbox; fetching is as above. They have no onion address and no fast path, and fetch every 10–15 s at random, on a schedule of their own (first fetch after a random 0–10 s). Their messages are sent at once.
+- Personas (GROUPS.md §3) deposit over one circuit per relay (`persona-deposit`, persona account id, relay) instead of one per target mailbox; fetching is as above. They use no fast path, have an onion address only in groups with direct connections (§8), and fetch every 10–15 s at random, on a schedule of their own (first fetch after a random 0–10 s). Their messages are sent at once.
 - In a persona's `Payload`, `sent_at_ms` is rounded down to the minute and `hlc` is `(that minute << 16) | (counter & 0xffff)`.
 
 ## 6. Relay limits (defaults)
@@ -324,30 +322,36 @@ Signed statements use the persona's account key, so only the device that
 created or joined with the persona signs (invites, admin changes, leaving).
 
 ```
-Roster      { body: RosterBody, proof: Admin { signer: account key, signature } }
+Roster      { body: RosterBody, signer: account key, signature }
 RosterBody  { group_id, version, at (minutes), name, members: [Member] (1–50, joining order), policy, departures: [Leave] }
-Member      { account key, name (1–32 chars), role: Admin|Member, since, muted_until, suspended: Option<{ by, at }> }
+Member      { account key, name (1–32 chars), role: Admin|Member, since, muted_until }
+Policy      { file_max_mib, transport: relay|mixed|tor }   fixed in version 1
 Leave       { group_id, account, at, signature }        signed "sealtor-group-leave-v1" ‖ group_id ‖ account ‖ BE64(at)
-signed      "sealtor-roster-v1" ‖ group_id ‖ BE64(version) ‖ postcard(body)
+signed      "sealtor-roster-v2" ‖ group_id ‖ BE64(version) ‖ postcard(body)
 GroupInvite { group_id, name, invite: Invite, max_uses (1–50), expires_at_ms (≤ 7 days), manual, signature }
-            code "sealtor-group1:" + base64url(postcard), signed "sealtor-group-invite-v1" ‖ postcard(fields) by the invite's account
+            code "sealtor-group2:" + base64url(postcard), signed "sealtor-group-invite-v2" ‖ postcard(fields) by the invite's account
 Card        { list: DeviceList, devices: [DeviceInfo] }
 ```
 
 **Version 1** has the creator alone, as admin, signed by it. **The first
 roster of a newcomer** (in `GroupWelcome`) must be well formed, signed by one
 of its admins and list the newcomer. **Every later version** n+1 is accepted
-only if (GROUPS.md §5.1–5.2): an admin of version n signed it; `at` is not
-earlier than n's and at most 60 minutes ahead of the local clock; the policy is
-unchanged; members kept are in their old order and before any newcomer;
-newcomers are plain members with nothing set; nobody's name, role or `since`
-changed; mutes (at most 24 hours ahead) and suspensions (by the signer, at
-`at`) change only for plain members ranked after the signer, with at most
-`admin_removals_per_day` suspensions by the signer in the last 24 hours; and a
-member is dropped only with its valid `Leave` in `departures` or a week after
-its suspension. A version with a gap is not applied: the receiver asks the
-sender with `GroupRosterRequest`. Two different versions with the same number:
-the lower SHA-256 wins.
+only if (GROUPS.md §5.1–5.2): `at` is not earlier than n's and at most 60
+minutes ahead of the local clock; the policy is unchanged; members kept are in
+their old order and before any newcomer; nobody's name or `since` changed; and
+the signer is a member of version n that may make every difference:
+
+- **an admin:** adds newcomers (plain members, joined at `at` or later, nothing
+  set); renames the group; and, only for members (admins too) ranked after it,
+  changes the role, sets or lifts a mute (at most 24 hours ahead) or drops them;
+- **a successor:** the k-th member of version n that is not an admin (k = 0,
+  1, …), once `at` ≥ n's `at` + (k + 1) × 30 days; it only makes itself an
+  admin.
+
+Anybody else is dropped only with its valid `Leave` in `departures`. A version
+with a gap is not applied: the receiver asks the sender with
+`GroupRosterRequest`. Two different versions with the same number: the lower
+SHA-256 wins. A receiver no longer in the roster sets its group to left.
 
 Receiver rules (refused otherwise, before any write):
 
@@ -358,21 +362,21 @@ Receiver rules (refused otherwise, before any write):
 | `GroupJoin { name }` | we are an admin and a member, the sender redeemed one of our group invites, the name is valid. Automatic invites: we add the sender to the roster (name made unique), send the members its `Card` (`GroupCards`) and the sender the roster and the members' cards (`GroupWelcome`, 8 cards per message). Manual: kept until an admin approves |
 | `GroupWelcome` | while joining, from the account we joined through; once a member, from an admin |
 | `GroupCards`, `GroupHello` | from a member |
-| `GroupText { roster: RosterRef, text }` | we are a member; the sender is a member, not suspended, not leaving, not muted; text ≤ 16 KiB. A newer or different `RosterRef` makes us ask the sender for its roster |
+| `GroupText { roster: RosterRef, text }` | we are a member; the sender is a member, not leaving, not muted; text ≤ 16 KiB. A newer or different `RosterRef` makes us ask the sender for its roster |
 | `GroupFile { roster, file }` | as `GroupText`, and `file.size` ≤ the policy's `file_max_mib`; its chunks are ordinary `FileChunk`s of the sender's account, and the file belongs to the group's conversation |
 | `GroupOffer { name, code }` | from a member, while we are one; `code` (≤ 8 KiB) is a valid group invite. Shown to the user, who may join that group with a new persona |
 | `GroupLeave(Leave)` | the signature is valid and the leave is the sender's own. An admin that can sign drops the member at once |
 
 **New authorization case** (§4.3): a persona accepts an unknown account that
 redeems one of its group invites (each token counts accounts up to
-`max_uses`), or that is a member of its group's roster and not suspended. Such
+`max_uses`), or that is a member of its group's roster. Such
 a contact is named as in the roster. Members open sessions both ways: the
 newcomer says `GroupHello` to every card in the `Welcome`, and every member to
 the newcomer's card, so whichever arrives after the receiver has the roster
 opens it.
 
 **Transport** (`Policy.transport`, GROUPS.md §8.1): `relay` (default),
-`mixed` or `tor`, set in version 1 and never changed by an admin. A persona runs
+`mixed` or `tor`, set in version 1 and never changed. A persona runs
 an onion service for its group when the transport is `tor`, or `mixed` and the
 member has not switched it off; otherwise it has none, and its routes carry no
 address. Invites carry the transport and, as suggestions, the inviting
@@ -385,37 +389,7 @@ messages and for our own other devices (`SentText { peer: group_id }`). Each
 copy is encrypted and sealed on its own.
 
 **Housekeeping:** after a roster is applied, contacts of the persona that are
-not in it (and not waiting for approval) are removed. A failure while applying
-a group message is rolled back and reported; it never blocks the mailbox.
-
-**Votes** (GROUPS.md §6):
-
-```
-Proposal    { group_id, base_version, motion, proposer, created_at (minutes), signature }
-            signed "sealtor-group-proposal-v1" ‖ postcard(fields); deadline = created_at + 7 days, counted from deadline + 1 day
-Motion      = promote | demote | remove | reinstate { member } | rename { name } | policy { policy }
-Ballot      { proposal (its SHA-256), voter, veto, signature }   signed "sealtor-group-ballot-v1" ‖ proposal ‖ voter ‖ veto
-Certificate { proposal, votes: [yes Ballot] }
-Proof       = … | Vote(Certificate) | Freeze(Certificate)
-RosterBody  … frozen: [{ admin, until, proposal }]
-```
-
-- The electorate is the base roster's members who joined at least
-  `vote_wait_hours` before `created_at`, suspended members included. A
-  proposal passes with ⌈2/3⌉ of it in yes votes, ⌈5/6⌉ if a veto is known (by
-  a member of the electorate who joined before the proposer, not the member it
-  is about). A member has one open proposal at a time; a suspended member
-  proposes only its own reinstatement or against the admin who suspended it.
-- `GroupProposal` and `GroupBallot` go to every member, suspended ones too, and
-  are accepted from members only (a veto may be forwarded by anyone; a yes vote
-  only from its voter). Each client stores them and counts after every change
-  and every mailbox round.
-- **Vote:** from `closes` on, a client counting enough yes votes publishes
-  version n+1 = the current roster with the motion applied (and the proposal's
-  freeze, if any, removed), nothing else; receivers check it against the base
-  roster and the vetoes they know, and send those vetoes on when they refuse it.
-- **Freeze:** while the vote is open, ⌈1/3⌉ yes votes on demoting or removing
-  an admin let anyone publish version n+1 = the current roster with that admin
-  frozen until `closes` and its suspensions made since the base roster lifted.
-  Rosters signed by a frozen admin are refused; admin rosters carry the
-  running freezes unchanged.
+not in it (and not waiting for approval) are removed, once nothing waits in the
+outbox for them (a removed member must still get the roster that removes it).
+A failure while applying a group message is rolled back and reported; it never
+blocks the mailbox.

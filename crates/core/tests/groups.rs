@@ -119,7 +119,7 @@ async fn invite_join_and_talk() {
         Err(CoreError::GroupExists)
     ));
     let code = ann.p.group_invite(5, false).await.unwrap();
-    assert!(code.starts_with("sealtor-group1:"));
+    assert!(code.starts_with("sealtor-group2:"));
     // The invite shows the transport and suggests the admin persona's relays.
     let gi = sealtor_core::group::GroupInvite::decode(&code, u64::MAX / 2 - 1).err();
     assert!(gi.is_some(), "expired far in the future");
@@ -195,7 +195,7 @@ async fn invite_join_and_talk() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn admins_mute_suspend_approve_and_members_leave() {
+async fn admins_mute_remove_approve_and_members_leave() {
     let relay = start_relay().await;
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
     let mut ann = person(dirs[0].path(), &relay).await;
@@ -235,48 +235,48 @@ async fn admins_mute_suspend_approve_and_members_leave() {
     assert!(matches!(bob.p.group_send("can I?").await, Err(CoreError::GroupMuted)));
     // Members cannot act as admins.
     assert!(matches!(
-        bob.p.group_admin(GroupAction::Suspend { name: "cat".into() }).await,
+        bob.p.group_admin(GroupAction::Remove { name: "cat".into() }).await,
         Err(CoreError::NotGroupAdmin)
     ));
 
-    // Suspended: cat gets nothing more and is refused.
+    // Removed: cat learns it, gets nothing more and cannot write.
     ann.p
-        .group_admin(GroupAction::Suspend { name: "cat".into() })
+        .group_admin(GroupAction::Remove { name: "cat".into() })
         .await
         .unwrap();
-    until(
-        "cat is suspended everywhere",
-        &mut [&mut ann, &mut bob, &mut cat],
-        |p| {
+    until("cat is removed everywhere", &mut [&mut ann, &mut bob, &mut cat], |p| {
+        p[1..].iter().all(|x| {
             got(
-                p[2],
-                |e| matches!(e, Event::GroupUpdated { changes } if matches!(changes[..], [Change::Suspended { .. }])),
+                x,
+                |e| matches!(e, Event::GroupUpdated { changes } if matches!(changes[..], [Change::Removed { .. }])),
             )
-        },
-    )
-    .await;
-    assert!(matches!(
-        cat.p.group_send("still here").await,
-        Err(CoreError::GroupSuspended)
-    ));
-    ann.p.group_send("after the suspension").await.unwrap();
-    until("bob reads it", &mut [&mut ann, &mut bob, &mut cat], |p| {
-        said(p[1], "ann", "after the suspension")
+        })
     })
     .await;
-    assert!(!said(&cat, "ann", "after the suspension"));
+    assert_eq!(cat.p.group_info().await.unwrap().unwrap().state, GroupState::Left);
+    assert!(matches!(
+        cat.p.group_send("still here").await,
+        Err(CoreError::GroupLeft)
+    ));
+    ann.p.group_send("after the removal").await.unwrap();
+    until("bob reads it", &mut [&mut ann, &mut bob, &mut cat], |p| {
+        said(p[1], "ann", "after the removal")
+    })
+    .await;
+    assert!(!said(&cat, "ann", "after the removal"));
+    assert!(!knows(&bob, "cat").await, "bob forgot cat");
 
     // Bob leaves: the admin drops him from the roster with his signature.
     bob.p.group_leave().await.unwrap();
     assert_eq!(bob.p.group_info().await.unwrap().unwrap().state, GroupState::Left);
     until("ann drops bob", &mut [&mut ann, &mut bob], |_| true).await;
     for _ in 0..120 {
-        if names(&ann).await == ["ann", "cat"] {
+        if names(&ann).await == ["ann"] {
             break;
         }
         round(&mut [&mut ann, &mut bob]).await;
     }
-    assert_eq!(names(&ann).await, ["ann", "cat"], "{:#?}", ann.events);
+    assert_eq!(names(&ann).await, ["ann"], "{:#?}", ann.events);
 
     // A manual invite: ann has to approve.
     let manual = ann.p.group_invite(1, true).await.unwrap();
@@ -295,7 +295,7 @@ async fn admins_mute_suspend_approve_and_members_leave() {
         got(p[1], |e| matches!(e, Event::GroupJoined { .. }))
     })
     .await;
-    assert_eq!(names(&eve).await, ["ann", "cat", "eve"]);
+    assert_eq!(names(&eve).await, ["ann", "eve"]);
 }
 
 /// Mixed: members online at the same time talk directly; a member who keeps
@@ -389,190 +389,11 @@ fn skip(people: &[&Person], minutes: u64) {
     }
 }
 
-/// Votes (docs/GROUPS.md §6): a proposal that passes, one an earlier member
-/// vetoes, and a freeze that stops an admin. Clocks are moved forward
-/// instead of waiting days.
+/// Every admin is gone: after 30 days without a change, the most senior
+/// member makes itself an admin (docs/GROUPS.md §5.1). Clocks are moved
+/// forward instead of waiting.
 #[tokio::test(flavor = "multi_thread")]
-async fn votes_vetoes_and_freezes() {
-    use sealtor_core::MotionRequest;
-    let relay = start_relay().await;
-    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
-    let mut ann = person(dirs[0].path(), &relay).await;
-    let mut bob = person(dirs[1].path(), &relay).await;
-    let mut cat = person(dirs[2].path(), &relay).await;
-    let mut dan = person(dirs[3].path(), &relay).await;
-    ann.p.create_group("club", "ann", Transport::Relay).await.unwrap();
-    let code = ann.p.group_invite(3, false).await.unwrap();
-    for (x, name) in [(&bob, "bob"), (&cat, "cat"), (&dan, "dan")] {
-        x.p.join_group(&code, name).await.unwrap();
-    }
-    until("everyone is in", &mut [&mut ann, &mut bob, &mut cat, &mut dan], |p| {
-        p[1..]
-            .iter()
-            .all(|x| got(x, |e| matches!(e, Event::GroupJoined { .. })))
-    })
-    .await;
-    for _ in 0..40 {
-        if knows(&dan, "bob").await && knows(&dan, "cat").await && knows(&bob, "cat").await {
-            break;
-        }
-        round(&mut [&mut ann, &mut bob, &mut cat, &mut dan]).await;
-    }
-    // Members vote only 72 hours after joining.
-    assert!(matches!(
-        dan.p.group_propose(MotionRequest::Rename { name: "too soon".into() }).await,
-        Ok(p) if p.electorate == 0
-    ));
-    // That first proposal has nobody to pass it; let it close.
-    skip(&[&ann, &bob, &cat, &dan], 8 * 24 * 60 + 10);
-    for x in [&ann, &bob, &cat, &dan] {
-        x.p.group_count_votes().await.unwrap();
-    }
-    round(&mut [&mut ann, &mut bob, &mut cat, &mut dan]).await;
-
-    // 1. Passes with three of four: the group is renamed everywhere.
-    let p = dan
-        .p
-        .group_propose(MotionRequest::Rename {
-            name: "book club".into(),
-        })
-        .await
-        .unwrap();
-    assert_eq!((p.electorate, p.needed, p.yes), (4, 3, 1));
-    until(
-        "everyone has the proposal",
-        &mut [&mut ann, &mut bob, &mut cat, &mut dan],
-        |x| {
-            x[1..3].iter().all(|y| {
-                got(
-                    y,
-                    |e| matches!(e, Event::GroupProposed { proposal } if proposal.id == p.id),
-                )
-            })
-        },
-    )
-    .await;
-    bob.p.group_vote(&p.id, false).await.unwrap();
-    cat.p.group_vote(&p.id, false).await.unwrap();
-    // A member who joined after dan cannot veto; ann could but does not.
-    assert!(matches!(
-        dan.p.group_vote(&p.id, true).await,
-        Err(CoreError::CannotVeto)
-    ));
-    until(
-        "the votes are everywhere",
-        &mut [&mut ann, &mut bob, &mut cat, &mut dan],
-        |x| {
-            [0, 1, 3].iter().all(|i| {
-                got(
-                    x[*i],
-                    |e| matches!(e, Event::GroupBallot { voter, .. } if voter == "cat"),
-                )
-            })
-        },
-    )
-    .await;
-    skip(&[&ann, &bob, &cat, &dan], 8 * 24 * 60 + 10);
-    for x in [&ann, &bob, &cat, &dan] {
-        x.p.group_count_votes().await.unwrap();
-    }
-    for _ in 0..40 {
-        let mut all = true;
-        for x in [&ann, &bob, &cat, &dan] {
-            all &= x.p.group_info().await.unwrap().unwrap().name == "book club";
-        }
-        if all {
-            break;
-        }
-        round(&mut [&mut ann, &mut bob, &mut cat, &mut dan]).await;
-    }
-    for x in [&ann, &bob, &cat, &dan] {
-        assert_eq!(x.p.group_info().await.unwrap().unwrap().name, "book club");
-    }
-
-    // 2. An earlier member's veto: three of four is no longer enough.
-    let p = dan
-        .p
-        .group_propose(MotionRequest::Promote { name: "dan".into() })
-        .await
-        .unwrap();
-    until("everyone has it", &mut [&mut ann, &mut bob, &mut cat, &mut dan], |x| {
-        x[..3].iter().all(|y| {
-            got(
-                y,
-                |e| matches!(e, Event::GroupProposed { proposal } if proposal.id == p.id),
-            )
-        })
-    })
-    .await;
-    ann.p.group_vote(&p.id, true).await.unwrap();
-    bob.p.group_vote(&p.id, false).await.unwrap();
-    cat.p.group_vote(&p.id, false).await.unwrap();
-    for _ in 0..10 {
-        round(&mut [&mut ann, &mut bob, &mut cat, &mut dan]).await;
-    }
-    let seen = dan.p.group_proposals().await.unwrap();
-    let mine = seen.iter().find(|x| x.id == p.id).unwrap();
-    assert!(mine.vetoed && mine.yes == 3 && mine.needed == 4);
-    skip(&[&ann, &bob, &cat, &dan], 8 * 24 * 60 + 10);
-    for x in [&ann, &bob, &cat, &dan] {
-        x.p.group_count_votes().await.unwrap();
-    }
-    for _ in 0..6 {
-        round(&mut [&mut ann, &mut bob, &mut cat, &mut dan]).await;
-    }
-    let info = dan.p.group_info().await.unwrap().unwrap();
-    assert!(!info.members.iter().find(|m| m.name == "dan").unwrap().admin, "vetoed");
-
-    // 3. A third against the admin freezes her at once.
-    let p = bob
-        .p
-        .group_propose(MotionRequest::Demote { name: "ann".into() })
-        .await
-        .unwrap();
-    until("cat has it", &mut [&mut bob, &mut cat], |x| {
-        got(
-            x[1],
-            |e| matches!(e, Event::GroupProposed { proposal } if proposal.id == p.id),
-        )
-    })
-    .await;
-    // Ann cannot veto a proposal about herself.
-    until("ann has it", &mut [&mut ann, &mut bob], |x| {
-        got(
-            x[0],
-            |e| matches!(e, Event::GroupProposed { proposal } if proposal.id == p.id),
-        )
-    })
-    .await;
-    assert!(matches!(
-        ann.p.group_vote(&p.id, true).await,
-        Err(CoreError::CannotVeto)
-    ));
-    cat.p.group_vote(&p.id, false).await.unwrap();
-    until("ann is frozen", &mut [&mut ann, &mut bob, &mut cat, &mut dan], |x| {
-        got(
-            x[0],
-            |e| matches!(e, Event::GroupUpdated { changes } if matches!(changes[..], [Change::Frozen { .. }])),
-        )
-    })
-    .await;
-    assert!(
-        ann.p
-            .group_admin(GroupAction::Mute {
-                name: "dan".into(),
-                minutes: 10
-            })
-            .await
-            .is_err(),
-        "a frozen admin signs nothing"
-    );
-}
-
-/// A suspended member keeps its vote and appeals (docs/GROUPS.md §7.2).
-#[tokio::test(flavor = "multi_thread")]
-async fn a_suspended_member_appeals() {
-    use sealtor_core::MotionRequest;
+async fn a_successor_takes_over_a_quiet_group() {
     let relay = start_relay().await;
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let mut ann = person(dirs[0].path(), &relay).await;
@@ -594,58 +415,52 @@ async fn a_suspended_member_appeals() {
         }
         round(&mut [&mut ann, &mut bob, &mut cat]).await;
     }
-    skip(&[&ann, &bob, &cat], 73 * 60);
-    ann.p
-        .group_admin(GroupAction::Suspend { name: "cat".into() })
-        .await
-        .unwrap();
-    until("cat is suspended", &mut [&mut ann, &mut bob, &mut cat], |p| {
+    // Ann is gone from now on. Too early: nobody may take over.
+    assert!(matches!(
+        bob.p.group_admin(GroupAction::TakeOver).await,
+        Err(CoreError::NotSuccessorYet(_))
+    ));
+    let info = bob.p.group_info().await.unwrap().unwrap();
+    assert!(info.take_over_at_ms.is_some());
+    skip(&[&bob, &cat], 30 * 24 * 60 + 1);
+    // Cat is second in line: she waits twice as long.
+    assert!(matches!(
+        cat.p.group_admin(GroupAction::TakeOver).await,
+        Err(CoreError::NotSuccessorYet(_))
+    ));
+    assert_eq!(
+        bob.p.group_admin(GroupAction::TakeOver).await.unwrap(),
+        [Change::Promoted { name: "bob".into() }]
+    );
+    until("cat sees bob take over", &mut [&mut bob, &mut cat], |p| {
         got(
-            p[2],
-            |e| matches!(e, Event::GroupUpdated { changes } if matches!(changes[..], [Change::Suspended { .. }])),
+            p[1],
+            |e| matches!(e, Event::GroupUpdated { changes } if matches!(changes[..], [Change::Promoted { .. }])),
         )
     })
     .await;
-    // Cat may propose only her own reinstatement (or against ann).
+    // Bob is a real admin now: he can mute cat (who joined after him)…
+    bob.p
+        .group_admin(GroupAction::Mute {
+            name: "cat".into(),
+            minutes: 10,
+        })
+        .await
+        .unwrap();
+    until("cat is muted", &mut [&mut bob, &mut cat], |p| {
+        got(
+            p[1],
+            |e| matches!(e, Event::GroupUpdated { changes } if matches!(changes[..], [Change::Muted { .. }])),
+        )
+    })
+    .await;
+    // …but not ann, who joined before him.
     assert!(
-        cat.p
-            .group_propose(MotionRequest::Rename { name: "mine".into() })
+        bob.p
+            .group_admin(GroupAction::Demote { name: "ann".into() })
             .await
             .is_err()
     );
-    let p = cat
-        .p
-        .group_propose(MotionRequest::Reinstate { name: "cat".into() })
-        .await
-        .unwrap();
-    assert_eq!((p.electorate, p.needed), (3, 2));
-    until("bob has it", &mut [&mut ann, &mut bob, &mut cat], |x| {
-        got(
-            x[1],
-            |e| matches!(e, Event::GroupProposed { proposal } if proposal.id == p.id),
-        )
-    })
-    .await;
-    bob.p.group_vote(&p.id, false).await.unwrap();
-    for _ in 0..6 {
-        round(&mut [&mut ann, &mut bob, &mut cat]).await;
-    }
-    skip(&[&ann, &bob, &cat], 8 * 24 * 60 + 10);
-    for x in [&ann, &bob, &cat] {
-        x.p.group_count_votes().await.unwrap();
-    }
-    until("cat is back", &mut [&mut ann, &mut bob, &mut cat], |p| {
-        got(
-            p[2],
-            |e| matches!(e, Event::GroupUpdated { changes } if matches!(changes[..], [Change::Reinstated { .. }])),
-        )
-    })
-    .await;
-    cat.p.group_send("thanks").await.unwrap();
-    until("ann reads cat again", &mut [&mut ann, &mut bob, &mut cat], |p| {
-        said(p[0], "cat", "thanks")
-    })
-    .await;
 }
 
 /// Blocking a member drops its messages here, unseen by it; the group goes on.

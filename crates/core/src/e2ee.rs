@@ -670,14 +670,11 @@ fn accept(
     if let Some(why) = crate::group_ops::refusal(s, inner, &payload.content, &account, &account_pub, is_self)? {
         refuse!("{why}");
     }
-    if let Some(why) = crate::group_votes::refusal(s, inner, &payload.content, &account_pub)? {
-        refuse!("{why}");
-    }
 
     // 4. Persist: keys/routes, ratchet state, message — all in the caller's transaction.
     let mut events = Vec::new();
     // Blocked locally: messages and files are acknowledged (the sender cannot
-    // tell) but dropped; everything else, group rosters and votes included,
+    // tell) but dropped; everything else, group rosters included,
     // is handled as usual.
     let blocked = !is_self && s.is_blocked(&account)?;
     let mut rotate = false;
@@ -752,13 +749,6 @@ fn accept(
         Content::PersonaRemoved { persona_id } => crate::persona::on_removed(s, *persona_id, &mut events)?,
         Content::PersonaHello => crate::persona::on_hello(s, inner, sender, now)?,
         Content::GroupText { .. } => {}
-        c @ (Content::GroupProposal(_) | Content::GroupBallot(_)) => {
-            let mut mine = Vec::new();
-            match s.atomic(|s| crate::group_votes::apply(s, inner, c, &mut mine)) {
-                Ok(()) => events.extend(mine),
-                Err(e) => events.push(Event::Warning(format!("a vote could not be applied: {e}"))),
-            }
-        }
         c @ (Content::GroupRoster(_)
         | Content::GroupRosterRequest { .. }
         | Content::GroupJoin { .. }
@@ -834,13 +824,8 @@ fn accept(
         }
         // Kept only to recognize redeliveries; the data is in the file.
         Content::FileChunk { .. } => (account, false, MessageKind::FileChunk, Vec::new()),
-        Content::GroupFile {
-            group_id,
-            roster,
-            seq,
-            file,
-        } => {
-            let name = crate::group_ops::text(s, inner, sender, &account_pub, roster, *seq, &mut events)?;
+        Content::GroupFile { group_id, roster, file } => {
+            let name = crate::group_ops::text(s, inner, sender, &account_pub, roster, &mut events)?;
             events.push(Event::GroupFileReceived {
                 from: name,
                 message_id: payload.message_id,
@@ -850,13 +835,8 @@ fn accept(
             });
             (*group_id, false, MessageKind::File, file.file_id.to_vec())
         }
-        Content::GroupText {
-            group_id,
-            roster,
-            seq,
-            text,
-        } => {
-            let name = crate::group_ops::text(s, inner, sender, &account_pub, roster, *seq, &mut events)?;
+        Content::GroupText { group_id, roster, text } => {
+            let name = crate::group_ops::text(s, inner, sender, &account_pub, roster, &mut events)?;
             events.push(Event::GroupMessage {
                 from: name,
                 message_id: payload.message_id,

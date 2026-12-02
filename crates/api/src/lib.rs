@@ -22,8 +22,8 @@ pub use profiles::Profiles;
 pub use remote::RemoteClient;
 pub use sealtor_core::{
     FastOption, FastOverride, FastSession, FastSettings, FastState, FileInfo, FileStatus, GroupAction, GroupInfo,
-    GroupState, GroupTransport, MemberInfo, MessageKind, MessageState, Mode, MotionRequest, MotionView, OwnDevice,
-    PersonaInfo, ProposalInfo, group::Change as GroupChange, group::Policy as GroupPolicy,
+    GroupState, GroupTransport, MemberInfo, MessageKind, MessageState, Mode, OwnDevice, PersonaInfo,
+    group::Change as GroupChange, group::Policy as GroupPolicy,
 };
 pub use server::serve;
 pub use types::{
@@ -144,12 +144,6 @@ pub trait Api: Send + Sync {
     /// A file for every member (up to the group's limit).
     async fn group_send_file(&self, name: &str, data: Vec<u8>) -> Result<FileInfo>;
     async fn group_files(&self) -> Result<Vec<FileInfo>>;
-    /// Votes (docs/GROUPS.md §6). Proposing votes yes on it.
-    async fn group_propose(&self, motion: MotionRequest) -> Result<ProposalInfo>;
-    /// Yes, or a veto. `id` may be a prefix of the proposal's id.
-    async fn group_vote(&self, id: &str, veto: bool) -> Result<ProposalInfo>;
-    /// Newest first.
-    async fn group_proposals(&self) -> Result<Vec<ProposalInfo>>;
 }
 
 /// The main account and its personas.

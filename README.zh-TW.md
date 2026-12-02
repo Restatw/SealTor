@@ -154,7 +154,7 @@ daemon 和 TUI 會讓所有虛擬身分保持在線；目前沒在看的帳號�
 
 ### 群組
 
-每個群組都有自己的虛擬身分，所以成員永遠不會知道你的真實帳號，relay 看到的也只是一對一訊息（[docs/zh-TW/GROUPS.md](docs/zh-TW/GROUPS.md)）。上限 50 人，目前只支援文字。
+每個群組都有自己的虛擬身分，所以成員永遠不會知道你的真實帳號，relay 看到的也只是一對一訊息（[docs/zh-TW/GROUPS.md](docs/zh-TW/GROUPS.md)）。上限 50 人，可以傳文字和檔案。
 
 ```sh
 /group new ann 讀書會             # 以「ann」的名義建立群組（新的虛擬身分；你是管理員）
@@ -163,7 +163,8 @@ daemon 和 TUI 會讓所有虛擬身分保持在線；目前沒在看的帳號�
 /group join <邀請碼> bob          # 以「bob」的名義加入（新的虛擬身分；等管理員放行）
 /group                            # 成員、管理員、禁言狀態；名字旁的圖案是金鑰指紋
 /group mute bob 60 · /group remove bob · /group approve dee · /group leave    # 見 /group help
-/group propose admin bob · /group vote <編號> yes|veto · /group proposals     # 投票：三分之二，被否決後六分之五
+/group admin bob · /group demote bob   # 管理員只能處置比自己晚加入的成員
+/group takeover                   # 管理員全部失聯：群組 30 天沒有變動後，最資深的成員可以接手
 /group fork ann 新讀書會          # 另開新群組，邀請碼私下寄給這個群組的成員
 /block bob                        # 在這台裝置上丟棄 bob 的訊息（他看不出來）
 ```

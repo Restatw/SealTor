@@ -15,20 +15,17 @@ mod files;
 pub mod fuzzing;
 pub mod group;
 mod group_ops;
-mod group_votes;
 mod hlc;
 mod invite;
 mod keyfile;
 mod net;
 mod payload;
 mod persona;
-pub mod vote;
 
 pub use fast::{FastOption, FastOverride, FastSession, FastSettings, FastState};
 pub use files::{CHUNK_SIZE, MAX_FILE_BYTES, clean_name};
 pub use group::Transport as GroupTransport;
 pub use group_ops::{GroupAction, GroupInfo, GroupState, MemberInfo};
-pub use group_votes::{MotionRequest, MotionView, ProposalInfo};
 pub use invite::{INVITE_TTL_MS, Invite, InviteError, LINK_TTL_MS, LinkRequest};
 pub use persona::{MAX_LABEL_CHARS, PERSONA_DEVICE_NAME, PERSONAS_DIR, PersonaInfo, PersonaOpen};
 pub use sealtor_crypto::kdf::KdfParams;
@@ -144,8 +141,6 @@ pub enum CoreError {
     BadGroupName,
     #[error("an admin muted you for now")]
     GroupMuted,
-    #[error("an admin suspended you from this group")]
-    GroupSuspended,
     #[error("this group uses Tor only: without your onion service nobody can reach you")]
     GroupNeedsDirect,
     #[error("relay {0} refused the access code (or needs one): check it with its operator")]
@@ -154,18 +149,8 @@ pub enum CoreError {
     BadAccessCode,
     #[error("files in this group are limited to {0} MiB")]
     GroupFileTooLarge(u8),
-    #[error("you have an open proposal already; wait until it is counted")]
-    ProposalOpen,
-    #[error("no proposal {0} (see /group proposals)")]
-    UnknownProposal(String),
-    #[error("voting on that proposal is over")]
-    VoteClosed,
-    #[error("you cannot veto it: only members who joined before the proposer can, and not about themselves")]
-    CannotVeto,
-    #[error("you cannot vote on it: you joined too recently")]
-    CannotVote,
-    #[error("you voted yes on proposal {0}, which conflicts with this one")]
-    ConflictingVote(String),
+    #[error("you cannot take over yet: the group must stay unchanged for {0} more days")]
+    NotSuccessorYet(u64),
     #[error(transparent)]
     Group(#[from] group::GroupError),
     #[error("internal: {0}")]
@@ -306,26 +291,6 @@ pub enum Event {
         from: String,
         group: String,
         code: String,
-    },
-    /// Messages from a member's device stayed missing (lost on the way).
-    GroupGap {
-        from: String,
-        missing: u64,
-    },
-    /// A member proposed a change; vote with [`Core::group_vote`].
-    GroupProposed {
-        proposal: ProposalInfo,
-    },
-    /// A member voted yes on a proposal, or vetoed it.
-    GroupBallot {
-        id: String,
-        voter: String,
-        veto: bool,
-    },
-    /// A proposal was counted and did not pass (a passed one changes the roster).
-    GroupProposalClosed {
-        id: String,
-        passed: bool,
     },
     /// A private relay refused our access code (or we have none for it): its
     /// mailboxes wait until [`Core::set_relay_code`] gives a new one.
@@ -1132,8 +1097,8 @@ impl Core {
 
     /// Marks a contact as verified (after comparing safety numbers) or not.
     /// Blocks a contact (or a group member) on this device: its messages and
-    /// files are acknowledged but dropped unseen. Group rosters and votes
-    /// from it still count. Returns the contact's name.
+    /// files are acknowledged but dropped unseen. Group rosters from it
+    /// still count. Returns the contact's name.
     pub async fn set_blocked(&self, name: &str, blocked: bool) -> Result<String> {
         let c = self.contact(name).await?;
         let (account, shown) = (c.account_id, c.name.clone());
@@ -1622,7 +1587,7 @@ impl Core {
             return Err(CoreError::FileTooLarge);
         }
         let (c, targets) = self.recipients(contact).await?;
-        self.queue_file(c.account_id, targets, name, data, false).await
+        self.queue_file(c.account_id, targets, name, data).await
     }
 
     /// Queues a file for `targets` in the conversation `peer` (a contact's
@@ -1633,7 +1598,6 @@ impl Core {
         targets: Vec<[u8; 16]>,
         name: &str,
         data: Vec<u8>,
-        group: bool,
     ) -> Result<FileInfo> {
         let mut file_id = [0u8; 16];
         rand_core::OsRng.fill_bytes(&mut file_id);
@@ -1675,10 +1639,6 @@ impl Core {
                     }
                     s.set_file_status(&acct, &file_id, FileStatus::Complete)?;
                     let hlc = inner.hlc.lock().unwrap().tick(now);
-                    if group {
-                        let seq = s.next_group_seq(&peer)?;
-                        s.put_group_sent(&id, seq)?;
-                    }
                     let m =
                         s.insert_outgoing(MessageKind::File, id, &peer, &acct, &dev, &file_id, now, hlc, &targets)?;
                     let f = s.file(&acct, &file_id)?.ok_or(CoreError::NoSuchFile)?;

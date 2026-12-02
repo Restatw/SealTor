@@ -85,12 +85,15 @@ async fn accept_sealed(inner: &Arc<Inner>, sealed: Sealed) -> Result<bool, Rejec
             new_text,
             rotate,
         }) => {
-            let joined = events.iter().any(|e| matches!(e, Event::GroupJoined { .. }));
+            // Joined, or the roster changed (we may have been removed).
+            let joined = events
+                .iter()
+                .any(|e| matches!(e, Event::GroupJoined { .. } | Event::GroupUpdated { .. }));
             for e in events {
                 inner.emit(e);
             }
             if joined {
-                // A group with direct connections: start our onion service.
+                // Start (or stop) our onion service for the group.
                 let i = inner.clone();
                 tokio::spawn(async move {
                     if let Err(e) = i.apply_group_transport().await {
@@ -223,26 +226,9 @@ pub(crate) async fn mailbox_loop(inner: Arc<Inner>) {
     }
 }
 
-/// Drains every mailbox once. Returns the number of new messages. A persona
-/// then counts its group's open votes.
+/// Drains every mailbox once. Returns the number of new messages.
 pub(crate) async fn run_mailboxes_once(inner: &Arc<Inner>) -> usize {
-    let n = drain_all(inner).await;
-    if inner.persona {
-        let i = inner.clone();
-        let counted = inner
-            .db_core(move |s| {
-                let mut events = Vec::new();
-                s.atomic(|s| crate::group_votes::tick(s, &i, &mut events))?;
-                s.atomic(|s| crate::group_ops::report_gaps(s, &mut events))?;
-                Ok(events)
-            })
-            .await;
-        match counted {
-            Ok(events) => events.into_iter().for_each(|e| inner.emit(e)),
-            Err(e) => tracing::debug!("counting votes failed: {e}"),
-        }
-    }
-    n
+    drain_all(inner).await
 }
 
 async fn drain_all(inner: &Arc<Inner>) -> usize {

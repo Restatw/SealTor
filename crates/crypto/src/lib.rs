@@ -85,7 +85,7 @@ impl AccountKey {
     }
 
     /// Signs a statement made by the account (group rosters, invites, …).
-    /// `msg` must start with its own domain tag (e.g. `sealtor-roster-v1`),
+    /// `msg` must start with its own domain tag (e.g. `sealtor-roster-v2`),
     /// so a statement of one kind can never pass as another.
     pub fn sign_statement(&self, msg: &[u8]) -> [u8; 64] {
         self.sign(msg)

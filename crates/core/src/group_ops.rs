@@ -9,8 +9,8 @@
 //! writes the group.
 
 use crate::group::{
-    self, Change, GroupError, GroupInvite, Leave, Member, Role, Roster, RosterBody, Suspension, Transport,
-    check_genesis, check_next, check_welcome, now_min,
+    self, Change, GroupError, GroupInvite, Leave, Member, Role, Roster, RosterBody, Transport, check_genesis,
+    check_next, check_welcome, now_min,
 };
 use crate::payload::{Card, Content};
 use crate::{Core, CoreError, Event, Inner, Invite, MAX_TEXT_BYTES, Result, e2ee, invite, now_ms};
@@ -57,25 +57,23 @@ pub(crate) fn clock(inner: &Inner) -> u64 {
     now_min() + inner.group_clock_skew.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Checks `next` after `prev`, with the base roster and known vetoes a
-/// vote or a freeze needs.
-fn verify_next(s: &Store, inner: &Inner, prev: &Roster, next: &Roster) -> Result<Vec<Change>> {
-    let gid = prev.body.group_id;
-    let (base, vetoes) = match &next.proof {
-        group::Proof::Vote(c) | group::Proof::Freeze(c) => {
-            let base = s
-                .roster_version(&gid, c.proposal.base_version)?
-                .map(|b| decode(&b))
-                .transpose()?;
-            (base, crate::group_votes::ballots_for(s, &c.proposal.hash())?)
-        }
-        group::Proof::Admin { .. } => (None, Vec::new()),
-    };
-    Ok(check_next(prev, next, clock(inner), base.as_ref(), &vetoes)?)
+fn verify_next(inner: &Inner, prev: &Roster, next: &Roster) -> Result<Vec<Change>> {
+    Ok(check_next(prev, next, clock(inner))?)
 }
 
-/// Edits one member of the next roster: (member, roster time, our key).
-type MemberEdit = Box<dyn FnOnce(&mut Member, u64, [u8; 32])>;
+/// **Tests only.** Moves this account's group clock `minutes` ahead (to
+/// reach a succession without waiting a month).
+impl Core {
+    #[doc(hidden)]
+    pub fn test_advance_group_clock(&self, minutes: u64) {
+        self.inner
+            .group_clock_skew
+            .fetch_add(minutes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Edits one member of the next roster: (member, roster time).
+type MemberEdit = Box<dyn FnOnce(&mut Member, u64)>;
 
 const JOINING: u8 = 0;
 const MEMBER: u8 = 1;
@@ -92,7 +90,7 @@ pub struct GroupInfo {
     pub state: GroupState,
     /// How copies travel (docs/GROUPS.md §8.1).
     pub transport: Transport,
-    /// The group's settings (changed only by a vote).
+    /// The group's settings (set when it was made).
     pub policy: group::Policy,
     /// Our name in the group (the one asked for, while joining).
     pub me: String,
@@ -103,6 +101,10 @@ pub struct GroupInfo {
     pub requests: Vec<String>,
     /// Our own onion service is on (only matters with direct connections).
     pub direct: bool,
+    /// Not an admin: from when we may make ourselves one if the group stays
+    /// unchanged (docs/GROUPS.md §5.1).
+    #[serde(default)]
+    pub take_over_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,54 +124,46 @@ pub struct MemberInfo {
     pub admin: bool,
     pub me: bool,
     pub muted_until_ms: Option<u64>,
-    pub suspended: bool,
     /// Sent its signed leave; not yet dropped from the roster.
     pub leaving: bool,
 }
 
-/// What an admin can do alone (docs/GROUPS.md §5.1).
+/// What an admin can do (docs/GROUPS.md §5.1), to members who joined after
+/// it; and `TakeOver`, for a successor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupAction {
-    Mute { name: String, minutes: u64 },
-    Unmute { name: String },
-    Suspend { name: String },
-    Reinstate { name: String },
-    Approve { name: String },
-    Reject { name: String },
-    Rename { name: String },
+    Mute {
+        name: String,
+        minutes: u64,
+    },
+    Unmute {
+        name: String,
+    },
+    Remove {
+        name: String,
+    },
+    Promote {
+        name: String,
+    },
+    Demote {
+        name: String,
+    },
+    Approve {
+        name: String,
+    },
+    Reject {
+        name: String,
+    },
+    Rename {
+        name: String,
+    },
+    /// Make ourselves an admin of a group left unchanged long enough.
+    TakeOver,
 }
 
 fn decode(bytes: &[u8]) -> Result<Roster> {
     Ok(postcard::from_bytes(bytes)?)
-}
-
-pub(crate) fn decode_roster(bytes: &[u8]) -> Result<Roster> {
-    decode(bytes)
-}
-
-pub(crate) fn latest_roster(s: &Store, gid: &[u8; 16]) -> Result<Option<Roster>> {
-    latest(s, gid)
-}
-
-pub(crate) fn sign_key(s: &Store) -> Result<AccountKey> {
-    account_key(s)
-}
-
-pub(crate) fn joined_group(s: &Store) -> Result<(GroupRow, Roster)> {
-    joined(s)
-}
-
-/// Every member's devices (suspended ones too) and our other devices.
-pub(crate) fn devices_to_all(s: &Store, r: &Roster, me: &[u8; 32]) -> Result<Vec<DeviceId>> {
-    devices_of(s, r, me, |_| true)
-}
-
-/// Stores and sends a roster nobody signs (a vote's result or a freeze).
-pub(crate) fn publish_any(s: &mut Store, inner: &Inner, prev: &Roster, next: &Roster) -> Result<Vec<Change>> {
-    let changes = s.atomic(|s| publish(s, inner, prev, next, None, crate::now_ms()))?;
-    crate::group_votes::settled(s, next)?;
-    Ok(changes)
 }
 
 fn encode(r: &Roster) -> Result<Vec<u8>> {
@@ -230,9 +224,9 @@ fn devices_of(s: &Store, roster: &Roster, me: &[u8; 32], pick: impl Fn(&Member) 
     Ok(out)
 }
 
-/// Members who still get group messages: not suspended, not leaving.
+/// Members who still get group messages: not leaving.
 fn receiving(m: &Member, gone: &HashSet<[u8; 32]>) -> bool {
-    m.suspended.is_none() && !gone.contains(&m.account)
+    !gone.contains(&m.account)
 }
 
 fn queue(s: &mut Store, inner: &Inner, gid: &[u8; 16], targets: &[DeviceId], c: &Content, now: u64) -> Result<()> {
@@ -263,7 +257,7 @@ fn publish(
     keep: Option<AccountId>,
     now: u64,
 ) -> Result<Vec<Change>> {
-    let changes = verify_next(s, inner, prev, next)?;
+    let changes = verify_next(inner, prev, next)?;
     let gid = next.body.group_id;
     s.put_roster(&gid, next.body.version, &encode(next)?)?;
     let me = my_key(inner);
@@ -281,7 +275,9 @@ fn publish(
 /// Housekeeping after accepting `next`: contacts that are no longer members
 /// (and are not waiting to be let in) are forgotten, with their leaves.
 /// `keep` is the sender of the message being received, if any: its device
-/// must stay until that message is stored; the next change sweeps it.
+/// must stay until that message is stored. A contact with messages still
+/// to send stays too: a removed member must get the roster that removes it.
+/// The next change sweeps both.
 fn applied(s: &mut Store, next: &Roster, keep: Option<AccountId>) -> Result<()> {
     let gid = next.body.group_id;
     let waiting: HashSet<AccountId> = s.group_requests(&gid)?.into_iter().map(|q| q.account_id).collect();
@@ -289,7 +285,7 @@ fn applied(s: &mut Store, next: &Roster, keep: Option<AccountId>) -> Result<()> 
         if c.is_self || Some(c.account_id) == keep || waiting.contains(&c.account_id) {
             continue;
         }
-        if next.member_by_id(&c.account_id).is_none() {
+        if next.member_by_id(&c.account_id).is_none() && !s.has_pending_outbox(&c.account_id)? {
             s.remove_contact(&c.account_id)?;
         }
     }
@@ -301,8 +297,8 @@ fn applied(s: &mut Store, next: &Roster, keep: Option<AccountId>) -> Result<()> 
     Ok(())
 }
 
-/// The next version's body, with what is due anyway: members who left (with
-/// their leaves as evidence) and suspensions older than a week dropped.
+/// The next version's body, with what is due anyway: members who left
+/// dropped, with their leaves as evidence.
 fn next_body(s: &Store, inner: &Inner, prev: &Roster) -> Result<RosterBody> {
     let mut b = prev.next_body(clock(inner));
     for leave in leaving(s, &prev.body.group_id)? {
@@ -311,13 +307,11 @@ fn next_body(s: &Store, inner: &Inner, prev: &Roster) -> Result<RosterBody> {
             b.departures.push(leave);
         }
     }
-    let at = b.at;
-    b.members
-        .retain(|m| !m.suspended.as_ref().is_some_and(|x| x.at + group::SUSPENSION_MIN <= at));
     Ok(b)
 }
 
-/// Signs and publishes a change of ours (we must be an admin here).
+/// Signs and publishes a change of ours (we must be an admin here, or a
+/// successor whose time has come, see [`GroupAction::TakeOver`]).
 fn change(
     s: &mut Store,
     inner: &Inner,
@@ -329,6 +323,7 @@ fn change(
     let key = account_key(s)?;
     match prev.member(&key.public()) {
         Some((_, m)) if m.role == Role::Admin => {}
+        Some(_) if prev.successor_at(&key.public()).is_some_and(|t| t <= clock(inner)) => {}
         _ => return Err(CoreError::NotGroupAdmin),
     }
     let mut body = next_body(s, inner, &prev)?;
@@ -361,7 +356,6 @@ fn admit(s: &mut Store, inner: &Inner, account: &AccountId, name: &str, now: u64
                 role: Role::Member,
                 since: b.at,
                 muted_until: None,
-                suspended: None,
             });
             Ok(())
         })?
@@ -461,9 +455,7 @@ pub(crate) fn admits(s: &Store, inner: &Inner, account_pub: &[u8; 32]) -> Result
     let Some(r) = latest(s, &g.group_id)? else {
         return Ok(None);
     };
-    Ok(r.member(account_pub)
-        .filter(|(_, m)| m.suspended.is_none())
-        .map(|(_, m)| m.name.clone()))
+    Ok(r.member(account_pub).map(|(_, m)| m.name.clone()))
 }
 
 /// Why a group message must be refused, if it must.
@@ -560,7 +552,7 @@ pub(crate) fn refusal(
             } else {
                 match &member {
                     None => Some("not a member of our group"),
-                    Some(m) if m.suspended.is_some() || gone => Some("member suspended or leaving"),
+                    Some(_) if gone => Some("member leaving"),
                     Some(m) if m.muted(clock(inner)) => Some("member muted"),
                     Some(_) => None,
                 }
@@ -755,7 +747,7 @@ fn on_roster(
             && let Some(before) = s.roster_version(&gid, v - 1)?
         {
             let before = decode(&before)?;
-            if verify_next(s, inner, &before, r).is_ok() {
+            if verify_next(inner, &before, r).is_ok() {
                 s.put_roster(&gid, v, &encode(r)?)?;
                 applied(s, r, Some(sender_account))?;
                 events.push(Event::Warning(
@@ -775,10 +767,13 @@ fn on_roster(
         };
         return queue(s, inner, &gid, &[sender], &req, now_ms());
     }
-    match verify_next(s, inner, &prev, r) {
+    match verify_next(inner, &prev, r) {
         Ok(changes) => {
             s.put_roster(&gid, v, &encode(r)?)?;
-            crate::group_votes::settled(s, r)?;
+            // Removed by an admin: the group is over for us, as after leaving.
+            if r.member(&my_key(inner)).is_none() {
+                s.set_group_state(&gid, LEFT)?;
+            }
             let known: HashSet<_> = leaving(s, &gid)?.into_iter().map(|l| l.account).collect();
             applied(s, r, Some(sender_account))?;
             // A leave was already shown when it arrived.
@@ -795,61 +790,25 @@ fn on_roster(
                 events.push(Event::GroupUpdated { changes });
             }
         }
-        Err(e) => {
-            // A vote we know was vetoed: the others should know it too.
-            if matches!(e, CoreError::Group(GroupError::NotAllowed)) {
-                crate::group_votes::spread_vetoes(s, inner, r)?;
-            }
-            events.push(Event::Warning(format!("refused a group roster: {e}")))
-        }
-    }
-    Ok(())
-}
-
-/// Group message numbers skipped by one device, kept to be reported at most.
-const MAX_MISSING: u64 = 100;
-/// A missing number is reported once it stayed missing this long (copies
-/// may arrive out of order: directly and through a relay).
-const MISSING_AFTER_MS: u64 = 60 * 60 * 1000;
-
-/// Reports the group messages that stayed missing (docs/GROUPS.md §8.3).
-pub(crate) fn report_gaps(s: &mut Store, events: &mut Vec<Event>) -> Result<()> {
-    let Some(g) = s.group()? else { return Ok(()) };
-    let now = crate::now_ms();
-    let gaps = s.take_group_missing(&g.group_id, now.saturating_sub(MISSING_AFTER_MS))?;
-    if gaps.is_empty() {
-        return Ok(());
-    }
-    let r = latest(s, &g.group_id)?;
-    for (device, missing) in gaps {
-        let from = s
-            .contact_device(&device)?
-            .and_then(|(account, _)| r.as_ref()?.member_by_id(&account).map(|(_, m)| m.name.clone()))
-            .unwrap_or_else(|| crate::short_hex(&device));
-        events.push(Event::GroupGap { from, missing });
+        Err(e) => events.push(Event::Warning(format!("refused a group roster: {e}"))),
     }
     Ok(())
 }
 
 /// An accepted `GroupText` or `GroupFile`: the sender's name for the event.
-/// Also notes its number (gaps), asks the sender for a roster we missed, and
-/// warns if the group split.
+/// Also asks the sender for a roster we missed, and warns if the group split.
 pub(crate) fn text(
     s: &mut Store,
     inner: &Inner,
     sender: DeviceId,
     account_pub: &[u8; 32],
     roster_ref: &group::RosterRef,
-    seq: u64,
     events: &mut Vec<Event>,
 ) -> Result<String> {
     let Some(g) = s.group()? else {
         return Ok(String::new());
     };
     let gid = g.group_id;
-    if seq > 0 {
-        s.observe_group_seq(&gid, &sender, seq, crate::now_ms(), MAX_MISSING)?;
-    }
     let Some(r) = latest(s, &gid)? else {
         return Ok(String::new());
     };
@@ -887,7 +846,6 @@ pub(crate) fn outgoing_text(
     Ok(Some(Content::GroupText {
         group_id: g.group_id,
         roster: r.reference(),
-        seq: s.group_sent_seq(&m.message_id)?.unwrap_or(0),
         text: String::from_utf8_lossy(&m.body).into_owned(),
     }))
 }
@@ -917,7 +875,6 @@ pub(crate) fn outgoing_file(
     Ok(Some(Content::GroupFile {
         group_id: g.group_id,
         roster: r.reference(),
-        seq: s.group_sent_seq(&m.message_id)?.unwrap_or(0),
         file: crate::payload::FileOffer {
             file_id,
             name: meta.name,
@@ -969,14 +926,12 @@ impl Core {
                             role: Role::Admin,
                             since: at,
                             muted_until: None,
-                            suspended: None,
                         }],
                         policy: group::Policy {
                             transport,
                             ..Default::default()
                         },
                         departures: Vec::new(),
-                        frozen: Vec::new(),
                     },
                     &key,
                 );
@@ -1179,9 +1134,6 @@ impl Core {
                 let Some((_, mine)) = r.member(&me) else {
                     return Err(CoreError::GroupLeft);
                 };
-                if mine.suspended.is_some() {
-                    return Err(CoreError::GroupSuspended);
-                }
                 if mine.muted(clock(&inner)) {
                     return Err(CoreError::GroupMuted);
                 }
@@ -1190,22 +1142,17 @@ impl Core {
                 let now = now_ms();
                 let hlc = inner.hlc.lock().unwrap().tick(now);
                 let ident = inner.me();
-                s.atomic(|s| {
-                    let seq = s.next_group_seq(&g.group_id)?;
-                    s.put_group_sent(&id, seq)?;
-                    s.insert_outgoing(
-                        MessageKind::Text,
-                        id,
-                        &g.group_id,
-                        &ident.account_id,
-                        &ident.device_id,
-                        &body,
-                        now,
-                        hlc,
-                        &targets,
-                    )?;
-                    Ok::<_, CoreError>(())
-                })?;
+                s.insert_outgoing(
+                    MessageKind::Text,
+                    id,
+                    &g.group_id,
+                    &ident.account_id,
+                    &ident.device_id,
+                    &body,
+                    now,
+                    hlc,
+                    &targets,
+                )?;
                 Ok(())
             })
             .await?;
@@ -1226,9 +1173,6 @@ impl Core {
                 let Some((_, mine)) = r.member(&me) else {
                     return Err(CoreError::GroupLeft);
                 };
-                if mine.suspended.is_some() {
-                    return Err(CoreError::GroupSuspended);
-                }
                 if mine.muted(clock(&inner)) {
                     return Err(CoreError::GroupMuted);
                 }
@@ -1239,7 +1183,7 @@ impl Core {
                 Ok((g.group_id, devices_of(s, &r, &me, |m| receiving(m, &gone))?))
             })
             .await?;
-        self.queue_file(gid, targets, name, data, true).await
+        self.queue_file(gid, targets, name, data).await
     }
 
     /// Offers members of this group (`names`, or all if empty) an invite to
@@ -1332,7 +1276,6 @@ impl Core {
                 };
                 let mut set = |name: &str, f: MemberEdit| -> Result<Vec<Change>> {
                     let target = find(name)?.account;
-                    let me = my_key(&inner);
                     change(s, &inner, None, now, move |b, _| {
                         let at = b.at;
                         let m = b
@@ -1340,21 +1283,38 @@ impl Core {
                             .iter_mut()
                             .find(|m| m.account == target)
                             .ok_or(CoreError::Group(GroupError::Invalid("member left")))?;
-                        f(m, at, me);
+                        f(m, at);
                         Ok(())
                     })
                 };
                 match action {
                     GroupAction::Mute { name, minutes } => set(
                         &name,
-                        Box::new(move |m, at, _| m.muted_until = Some(at + minutes.clamp(1, group::MUTE_MAX_MIN))),
+                        Box::new(move |m, at| m.muted_until = Some(at + minutes.clamp(1, group::MUTE_MAX_MIN))),
                     ),
-                    GroupAction::Unmute { name } => set(&name, Box::new(|m, _, _| m.muted_until = None)),
-                    GroupAction::Suspend { name } => set(
-                        &name,
-                        Box::new(|m, at, me| m.suspended = Some(Suspension { by: me, at })),
-                    ),
-                    GroupAction::Reinstate { name } => set(&name, Box::new(|m, _, _| m.suspended = None)),
+                    GroupAction::Unmute { name } => set(&name, Box::new(|m, _| m.muted_until = None)),
+                    GroupAction::Promote { name } => set(&name, Box::new(|m, _| m.role = Role::Admin)),
+                    GroupAction::Demote { name } => set(&name, Box::new(|m, _| m.role = Role::Member)),
+                    GroupAction::Remove { name } => {
+                        let target = find(&name)?.account;
+                        change(s, &inner, None, now, move |b, _| {
+                            b.members.retain(|m| m.account != target);
+                            Ok(())
+                        })
+                    }
+                    GroupAction::TakeOver => {
+                        let me = my_key(&inner);
+                        let mine = match r.member(&me) {
+                            Some((_, m)) if m.role == Role::Admin => return Ok(Vec::new()),
+                            None => return Err(CoreError::GroupLeft),
+                            Some((_, m)) => m.name.clone(),
+                        };
+                        let (at, now) = (r.successor_at(&me).unwrap_or(u64::MAX), clock(&inner));
+                        if at > now {
+                            return Err(CoreError::NotSuccessorYet((at - now).div_ceil(24 * 60)));
+                        }
+                        set(&mine, Box::new(|m, _| m.role = Role::Admin))
+                    }
                     GroupAction::Rename { name } => {
                         let name = name.trim().to_owned();
                         if !group::valid_name(&name, group::MAX_GROUP_NAME_CHARS) {
@@ -1443,7 +1403,6 @@ fn info(s: &Store, inner: &Inner) -> Result<GroupInfo> {
                     admin: m.role == Role::Admin,
                     me: m.account == me,
                     muted_until_ms: m.muted_until.filter(|t| *t > now).map(|t| t * 60_000),
-                    suspended: m.suspended.is_some(),
                     leaving: gone.contains(&m.account),
                 })
                 .collect()
@@ -1472,5 +1431,9 @@ fn info(s: &Store, inner: &Inner) -> Result<GroupInfo> {
             .filter(|q| q.manual)
             .map(|q| q.name)
             .collect(),
+        take_over_at_ms: r.as_ref().and_then(|r| r.successor_at(&me)).map(|t| {
+            let skew = inner.group_clock_skew.load(std::sync::atomic::Ordering::Relaxed);
+            t.saturating_sub(skew) * 60_000
+        }),
     })
 }

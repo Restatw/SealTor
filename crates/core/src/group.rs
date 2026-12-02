@@ -18,8 +18,11 @@ pub const MAX_NAME_CHARS: usize = 32;
 pub const MAX_GROUP_NAME_CHARS: usize = 64;
 /// An admin mutes for at most this long at a time (renewable).
 pub const MUTE_MAX_MIN: u64 = 24 * 60;
-/// A suspended member may be dropped from the roster after this long.
-pub const SUSPENSION_MIN: u64 = 7 * 24 * 60;
+/// When the roster has not changed for this long, the earliest member who
+/// is not an admin may make itself one; the next after twice as long, and so
+/// on (docs/GROUPS.md §5.1). It ranks after the admins already there, so it
+/// can do nothing to them.
+pub const SUCCESSION_MIN: u64 = 30 * 24 * 60;
 /// A roster's time may be this far ahead of the receiver's clock.
 pub const FUTURE_SLACK_MIN: u64 = 60;
 /// Longest validity of a group invite.
@@ -28,10 +31,12 @@ pub const INVITE_MAX_MS: u64 = 7 * 24 * 3600 * 1000;
 pub const MAX_SUGGESTED_RELAYS: usize = 8;
 const MAX_RELAY_ADDRESS: usize = 128;
 
-const ROSTER_TAG: &[u8] = b"sealtor-roster-v1";
+/// v2: rosters without votes or suspensions (after 0.3.0), whose rosters are not accepted.
+const ROSTER_TAG: &[u8] = b"sealtor-roster-v2";
 const LEAVE_TAG: &[u8] = b"sealtor-group-leave-v1";
-const INVITE_TAG: &[u8] = b"sealtor-group-invite-v1";
-const INVITE_PREFIX: &str = "sealtor-group1:";
+/// v2 with the rosters: a 0.3.0 group invite is refused as unknown.
+const INVITE_TAG: &[u8] = b"sealtor-group-invite-v2";
+const INVITE_PREFIX: &str = "sealtor-group2:";
 
 pub fn now_min() -> u64 {
     now_ms() / 60_000
@@ -60,13 +65,6 @@ pub enum Role {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Suspension {
-    /// The admin who suspended the member.
-    pub by: [u8; 32],
-    pub at: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     /// The member's persona account key.
     pub account: [u8; 32],
@@ -75,7 +73,6 @@ pub struct Member {
     /// When the member joined (minutes).
     pub since: u64,
     pub muted_until: Option<u64>,
-    pub suspended: Option<Suspension>,
 }
 
 impl Member {
@@ -106,10 +103,9 @@ impl Transport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Set when the group is made; never changed.
 pub struct Policy {
     pub file_max_mib: u8,
-    pub admin_removals_per_day: u8,
-    pub vote_wait_hours: u16,
     pub transport: Transport,
 }
 
@@ -117,8 +113,6 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             file_max_mib: 2,
-            admin_removals_per_day: 5,
-            vote_wait_hours: 72,
             transport: Transport::Relay,
         }
     }
@@ -173,40 +167,18 @@ pub struct RosterBody {
     pub name: String,
     pub members: Vec<Member>,
     pub policy: Policy,
-    /// Leaves of the members dropped in this version (evidence).
+    /// Leaves of the members who left in this version (evidence).
     pub departures: Vec<Leave>,
-    /// Admins frozen by a proposal against them (docs/GROUPS.md §6.1).
-    pub frozen: Vec<Frozen>,
 }
 
-/// An admin who may sign nothing until `until` (minutes), because a third
-/// of the electorate supports a proposal to demote or remove it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Frozen {
-    pub admin: [u8; 32],
-    pub until: u64,
-    /// The proposal (its hash); a certificate for it ends the freeze.
-    pub proposal: [u8; 32],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Proof {
-    /// Signed by an admin of the previous version (of this one, for version 1).
-    Admin {
-        signer: [u8; 32],
-        #[serde(with = "sig_bytes")]
-        signature: [u8; 64],
-    },
-    /// A proposal that passed (docs/GROUPS.md §6): anyone may publish it.
-    Vote(Box<crate::vote::Certificate>),
-    /// A third of the electorate against an admin: it is frozen.
-    Freeze(Box<crate::vote::Certificate>),
-}
-
+/// A roster: its body, signed by an admin of the previous version (of this
+/// one, for version 1), or by a successor (§5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Roster {
     pub body: RosterBody,
-    pub proof: Proof,
+    pub signer: [u8; 32],
+    #[serde(with = "sig_bytes")]
+    pub signature: [u8; 64],
 }
 
 /// Names a roster version in every group message (docs/GROUPS.md §4).
@@ -229,29 +201,13 @@ impl Roster {
         let signature = key.sign_statement(&signed_bytes(&body));
         Self {
             body,
-            proof: Proof::Admin {
-                signer: key.public(),
-                signature,
-            },
+            signer: key.public(),
+            signature,
         }
     }
 
-    /// The admin who signed it (`None` for a vote or a freeze).
-    pub fn signer(&self) -> Option<[u8; 32]> {
-        match &self.proof {
-            Proof::Admin { signer, .. } => Some(*signer),
-            Proof::Vote(_) | Proof::Freeze(_) => None,
-        }
-    }
-
-    /// The admin signature, if it is signed by one.
     fn signature_ok(&self) -> bool {
-        match &self.proof {
-            Proof::Admin { signer, signature } => {
-                verify_statement(signer, &signed_bytes(&self.body), signature).is_ok()
-            }
-            Proof::Vote(_) | Proof::Freeze(_) => false,
-        }
+        verify_statement(&self.signer, &signed_bytes(&self.body), &self.signature).is_ok()
     }
 
     pub fn hash(&self) -> [u8; 32] {
@@ -296,14 +252,21 @@ impl Roster {
             version: self.body.version + 1,
             at,
             departures: Vec::new(),
-            frozen: still_frozen(&self.body.frozen, at),
             ..self.body.clone()
         }
     }
 
-    /// Whether `admin` is frozen at `at`.
-    pub fn frozen(&self, admin: &[u8; 32], at: u64) -> bool {
-        self.body.frozen.iter().any(|f| f.admin == *admin && f.until > at)
+    /// When the member `account` may make itself an admin (minutes), if it
+    /// is not one: the k-th member who is not an admin (k = 0, 1, …) after
+    /// (k + 1) × [`SUCCESSION_MIN`] without a change.
+    pub fn successor_at(&self, account: &[u8; 32]) -> Option<u64> {
+        let k = self
+            .body
+            .members
+            .iter()
+            .filter(|m| m.role == Role::Member)
+            .position(|m| m.account == *account)? as u64;
+        Some(self.body.at + (k + 1) * SUCCESSION_MIN)
     }
 }
 
@@ -361,7 +324,7 @@ pub fn check_genesis(r: &Roster) -> Result<(), GroupError> {
         return Err(GroupError::Invalid("not a new group"));
     }
     let m = &b.members[0];
-    if m.role != Role::Admin || Some(m.account) != r.signer() || m.muted_until.is_some() || m.suspended.is_some() {
+    if m.role != Role::Admin || m.account != r.signer || m.muted_until.is_some() {
         return Err(GroupError::NotAllowed);
     }
     if !r.signature_ok() {
@@ -381,13 +344,8 @@ pub fn check_welcome(r: &Roster, me: &[u8; 32], now_min: u64) -> Result<(), Grou
     if r.member(me).is_none() {
         return Err(GroupError::Invalid("the newcomer is not in it"));
     }
-    // A version made by a vote carries no admin signature; the admin who
-    // sends it vouches for it, as for the invite.
-    let Some(signer) = r.signer() else {
-        return Ok(());
-    };
-    match r.member(&signer) {
-        Some((_, m)) if m.role == Role::Admin && m.suspended.is_none() => {}
+    match r.member(&r.signer) {
+        Some((_, m)) if m.role == Role::Admin => {}
         _ => return Err(GroupError::NotAllowed),
     }
     if !r.signature_ok() {
@@ -396,64 +354,23 @@ pub fn check_welcome(r: &Roster, me: &[u8; 32], now_min: u64) -> Result<(), Grou
     Ok(())
 }
 
-/// Freezes still running at `at`.
-pub(crate) fn still_frozen(frozen: &[Frozen], at: u64) -> Vec<Frozen> {
-    frozen.iter().filter(|f| f.until > at).cloned().collect()
-}
-
 /// What changed between two accepted versions (for people to read).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Change {
-    Joined {
-        name: String,
-    },
-    Left {
-        name: String,
-    },
-    Removed {
-        name: String,
-    },
-    Muted {
-        name: String,
-        until_min: u64,
-    },
-    Unmuted {
-        name: String,
-    },
-    Suspended {
-        name: String,
-        by: String,
-    },
-    Reinstated {
-        name: String,
-    },
-    Renamed {
-        name: String,
-    },
-    Promoted {
-        name: String,
-    },
-    Demoted {
-        name: String,
-    },
-    /// An admin may sign nothing until the vote on it closes.
-    Frozen {
-        name: String,
-    },
-    PolicyChanged,
+    Joined { name: String },
+    Left { name: String },
+    Removed { name: String },
+    Muted { name: String, until_min: u64 },
+    Unmuted { name: String },
+    Renamed { name: String },
+    Promoted { name: String },
+    Demoted { name: String },
 }
 
-/// Accepts `next` after `prev` (docs/GROUPS.md §5.2): signed by an admin of
-/// `prev` within an admin's rights (§5.1), or made by a vote (§6) on a
-/// proposal against roster `base`, with `vetoes` the vetoes known for it.
-pub fn check_next(
-    prev: &Roster,
-    next: &Roster,
-    now_min: u64,
-    base: Option<&Roster>,
-    vetoes: &[crate::vote::Ballot],
-) -> Result<Vec<Change>, GroupError> {
+/// Accepts `next` after `prev` (docs/GROUPS.md §5): signed by an admin of
+/// `prev` within an admin's rights, or by a successor.
+pub fn check_next(prev: &Roster, next: &Roster, now_min: u64) -> Result<Vec<Change>, GroupError> {
     let (p, n) = (&prev.body, &next.body);
     if n.group_id != p.group_id || n.version != p.version + 1 {
         return Err(GroupError::NotNext);
@@ -462,31 +379,18 @@ pub fn check_next(
         return Err(GroupError::BadTime);
     }
     check_shape(n)?;
-    match &next.proof {
-        Proof::Admin { .. } => check_admin(prev, next),
-        Proof::Vote(cert) => crate::vote::check_vote(prev, next, cert, base, vetoes, now_min),
-        Proof::Freeze(cert) => crate::vote::check_freeze(prev, next, cert, base, now_min),
-    }
-}
-
-/// An admin's change (docs/GROUPS.md §5.1).
-fn check_admin(prev: &Roster, next: &Roster) -> Result<Vec<Change>, GroupError> {
-    let (p, n) = (&prev.body, &next.body);
     if n.policy != p.policy {
         return Err(GroupError::NotAllowed);
     }
-    let signer = next.signer().ok_or(GroupError::NotAllowed)?;
-    let (signer_rank, signer_entry) = prev.member(&signer).ok_or(GroupError::NotAllowed)?;
-    if signer_entry.role != Role::Admin || signer_entry.suspended.is_some() || prev.frozen(&signer, n.at) {
-        return Err(GroupError::NotAllowed);
-    }
-    if n.frozen != still_frozen(&p.frozen, n.at) {
+    let (signer_rank, signer_entry) = prev.member(&next.signer).ok_or(GroupError::NotAllowed)?;
+    // Not an admin: only a successor making itself one (§5.1).
+    let successor = signer_entry.role == Role::Member;
+    if successor && prev.successor_at(&next.signer).is_none_or(|t| n.at < t) {
         return Err(GroupError::NotAllowed);
     }
     if !next.signature_ok() {
         return Err(GroupError::BadSignature);
     }
-    let name_of = |a: &[u8; 32]| prev.member(a).map(|(_, m)| m.name.clone()).unwrap_or_default();
 
     // Order: the members kept, in their old order, then the new ones.
     let mut last_rank = None;
@@ -500,10 +404,12 @@ fn check_admin(prev: &Roster, next: &Roster) -> Result<Vec<Change>, GroupError> 
             kept += 1;
         }
     }
+    // Admins act only on members (admins too) who joined after them.
+    let later = |rank: usize| !successor && rank > signer_rank;
 
     let mut changes = Vec::new();
-    // Members dropped: left (with their signed Leave), or suspended long enough.
-    for old in &p.members {
+    // Members dropped: left (with their signed leave), or removed.
+    for (rank, old) in p.members.iter().enumerate() {
         if next.member(&old.account).is_some() {
             continue;
         }
@@ -511,10 +417,9 @@ fn check_admin(prev: &Roster, next: &Roster) -> Result<Vec<Change>, GroupError> 
             .departures
             .iter()
             .any(|l| l.account == old.account && l.group_id == n.group_id && l.verify());
-        let expired = old.suspended.as_ref().is_some_and(|s| s.at + SUSPENSION_MIN <= n.at);
         if left {
             changes.push(Change::Left { name: old.name.clone() });
-        } else if expired {
+        } else if later(rank) {
             changes.push(Change::Removed { name: old.name.clone() });
         } else {
             return Err(GroupError::NotAllowed);
@@ -530,22 +435,29 @@ fn check_admin(prev: &Roster, next: &Roster) -> Result<Vec<Change>, GroupError> 
     for (i, m) in n.members.iter().enumerate() {
         let Some((rank, old)) = prev.member(&m.account) else {
             // A newcomer: an ordinary member, just joined, with nothing set.
-            if i < kept || m.role != Role::Member || m.since < p.at || m.muted_until.is_some() || m.suspended.is_some()
-            {
+            if successor || i < kept || m.role != Role::Member || m.since < p.at || m.muted_until.is_some() {
                 return Err(GroupError::NotAllowed);
             }
             changes.push(Change::Joined { name: m.name.clone() });
             continue;
         };
-        if m.role != old.role || m.since != old.since || m.name != old.name {
+        if m.since != old.since || m.name != old.name {
             return Err(GroupError::NotAllowed);
         }
-        let touched = m.muted_until != old.muted_until || m.suspended != old.suspended;
-        // Admins act only on ordinary members who joined after them.
-        if touched && (rank <= signer_rank || old.role != Role::Member) {
-            return Err(GroupError::NotAllowed);
+        if m.role != old.role {
+            let own_succession = successor && m.account == next.signer && m.role == Role::Admin;
+            if !(own_succession || later(rank)) {
+                return Err(GroupError::NotAllowed);
+            }
+            changes.push(match m.role {
+                Role::Admin => Change::Promoted { name: m.name.clone() },
+                Role::Member => Change::Demoted { name: m.name.clone() },
+            });
         }
         if m.muted_until != old.muted_until {
+            if !later(rank) {
+                return Err(GroupError::NotAllowed);
+            }
             match m.muted_until {
                 Some(t) if t > n.at + MUTE_MAX_MIN => return Err(GroupError::NotAllowed),
                 Some(t) => changes.push(Change::Muted {
@@ -555,26 +467,11 @@ fn check_admin(prev: &Roster, next: &Roster) -> Result<Vec<Change>, GroupError> 
                 None => changes.push(Change::Unmuted { name: m.name.clone() }),
             }
         }
-        match (&old.suspended, &m.suspended) {
-            (None, Some(s)) if s.by == signer && s.at == n.at => changes.push(Change::Suspended {
-                name: m.name.clone(),
-                by: name_of(&signer),
-            }),
-            (Some(_), None) => changes.push(Change::Reinstated { name: m.name.clone() }),
-            (a, b) if a == b => {}
-            _ => return Err(GroupError::NotAllowed),
-        }
-    }
-    let recent = n
-        .members
-        .iter()
-        .filter_map(|m| m.suspended.as_ref())
-        .filter(|s| s.by == signer && s.at + 24 * 60 > n.at)
-        .count();
-    if recent > p.policy.admin_removals_per_day as usize {
-        return Err(GroupError::NotAllowed);
     }
     if n.name != p.name {
+        if successor {
+            return Err(GroupError::NotAllowed);
+        }
         changes.push(Change::Renamed { name: n.name.clone() });
     }
     Ok(changes)
@@ -676,7 +573,7 @@ mod tests {
     use super::*;
 
     fn chk(prev: &Roster, next: &Roster, now: u64) -> Result<Vec<Change>, GroupError> {
-        check_next(prev, next, now, None, &[])
+        check_next(prev, next, now)
     }
 
     struct P {
@@ -699,7 +596,6 @@ mod tests {
                 role,
                 since,
                 muted_until: None,
-                suspended: None,
             }
         }
     }
@@ -714,7 +610,6 @@ mod tests {
                 members: vec![admin.member("ann", Role::Admin, 100)],
                 policy: Policy::default(),
                 departures: vec![],
-                frozen: vec![],
             },
             &admin.key,
         )
@@ -810,17 +705,10 @@ mod tests {
         assert_eq!(chk(&v3b, &swapped, 200), Err(GroupError::Reordered));
         let renamed = Roster::sign(with(&v3b, 130, |b| b.members[1].name = "bobby".into()), &ann.key);
         assert_eq!(chk(&v3b, &renamed, 200), Err(GroupError::NotAllowed));
-        let promoted = Roster::sign(with(&v3b, 130, |b| b.members[1].role = Role::Admin), &ann.key);
-        assert_eq!(chk(&v3b, &promoted, 200), Err(GroupError::NotAllowed));
         let policy = Roster::sign(with(&v3b, 130, |b| b.policy.file_max_mib = 16), &ann.key);
         assert_eq!(chk(&v3b, &policy, 200), Err(GroupError::NotAllowed));
-        let dropped = Roster::sign(
-            with(&v3b, 130, |b| {
-                b.members.remove(1);
-            }),
-            &ann.key,
-        );
-        assert_eq!(chk(&v3b, &dropped, 200), Err(GroupError::NotAllowed));
+        let since = Roster::sign(with(&v3b, 130, |b| b.members[1].since = 101), &ann.key);
+        assert_eq!(chk(&v3b, &since, 200), Err(GroupError::NotAllowed));
         let dup = Roster::sign(
             with(&v3b, 130, |b| b.members.push(bob.member("bob2", Role::Member, 130))),
             &ann.key,
@@ -854,8 +742,8 @@ mod tests {
     }
 
     #[test]
-    fn mute_suspend_and_their_limits() {
-        let (ann, bob, cat, v3) = three();
+    fn mute_remove_promote_and_demote() {
+        let (ann, _, _, v3) = three();
         let muted = Roster::sign(with(&v3, 130, |b| b.members[1].muted_until = Some(130 + 60)), &ann.key);
         assert_eq!(
             chk(&v3, &muted, 200).unwrap(),
@@ -870,64 +758,31 @@ mod tests {
         );
         assert_eq!(chk(&v3, &too_long, 200), Err(GroupError::NotAllowed));
 
-        let suspended = Roster::sign(
+        let removed = Roster::sign(
             with(&v3, 130, |b| {
-                b.members[2].suspended = Some(Suspension {
-                    by: ann.pubkey(),
-                    at: 130,
-                })
-            }),
-            &ann.key,
-        );
-        assert_eq!(
-            chk(&v3, &suspended, 200).unwrap(),
-            vec![Change::Suspended {
-                name: "cat".into(),
-                by: "ann".into()
-            }]
-        );
-        let forged_by = Roster::sign(
-            with(&v3, 130, |b| {
-                b.members[2].suspended = Some(Suspension {
-                    by: bob.pubkey(),
-                    at: 130,
-                })
-            }),
-            &ann.key,
-        );
-        assert_eq!(chk(&v3, &forged_by, 200), Err(GroupError::NotAllowed));
-
-        // Dropped only once the suspension is a week old.
-        let early = Roster::sign(
-            with(&suspended, 140, |b| {
-                b.members.remove(2);
-            }),
-            &ann.key,
-        );
-        assert_eq!(chk(&suspended, &early, 200), Err(GroupError::NotAllowed));
-        let at = 130 + SUSPENSION_MIN;
-        let dropped = Roster::sign(
-            with(&suspended, at, |b| {
                 b.members.remove(2);
             }),
             &ann.key,
         );
         assert_eq!(
-            chk(&suspended, &dropped, at).unwrap(),
+            chk(&v3, &removed, 200).unwrap(),
             vec![Change::Removed { name: "cat".into() }]
         );
-        let reinstated = Roster::sign(with(&suspended, 140, |b| b.members[2].suspended = None), &ann.key);
+        let promoted = Roster::sign(with(&v3, 130, |b| b.members[1].role = Role::Admin), &ann.key);
         assert_eq!(
-            chk(&suspended, &reinstated, 200).unwrap(),
-            vec![Change::Reinstated { name: "cat".into() }]
+            chk(&v3, &promoted, 200).unwrap(),
+            vec![Change::Promoted { name: "bob".into() }]
         );
-        let _ = cat;
+        let demoted = Roster::sign(with(&promoted, 140, |b| b.members[1].role = Role::Member), &ann.key);
+        assert_eq!(
+            chk(&promoted, &demoted, 200).unwrap(),
+            vec![Change::Demoted { name: "bob".into() }]
+        );
     }
 
     #[test]
-    fn admins_act_only_on_later_plain_members() {
-        // Two admins (only possible from the start in phase 2): ann (rank 0)
-        // and bea (rank 1); then cy, a member.
+    fn admins_act_only_on_later_members() {
+        // Two admins: ann (rank 0) and bea (rank 1); then cy, a member.
         let (ann, bea, cy) = (P::new(), P::new(), P::new());
         let v1 = Roster::sign(
             RosterBody {
@@ -942,7 +797,6 @@ mod tests {
                 ],
                 policy: Policy::default(),
                 departures: vec![],
-                frozen: vec![],
             },
             &ann.key,
         );
@@ -950,72 +804,79 @@ mod tests {
             Roster::sign(with(&v1, 130, |b| b.members[who].muted_until = Some(140)), key)
         };
         assert!(chk(&v1, &mute(2, &bea.key), 200).is_ok(), "a later member");
+        assert!(chk(&v1, &mute(1, &ann.key), 200).is_ok(), "a later admin");
         assert_eq!(
             chk(&v1, &mute(0, &bea.key), 200),
             Err(GroupError::NotAllowed),
             "an earlier one"
         );
         assert_eq!(
-            chk(&v1, &mute(1, &ann.key), 200),
-            Err(GroupError::NotAllowed),
-            "an admin"
-        );
-        assert_eq!(
             chk(&v1, &mute(0, &ann.key), 200),
             Err(GroupError::NotAllowed),
             "oneself"
         );
+        let demote_ann = Roster::sign(with(&v1, 130, |b| b.members[0].role = Role::Member), &bea.key);
+        assert_eq!(chk(&v1, &demote_ann, 200), Err(GroupError::NotAllowed));
+        let remove_ann = Roster::sign(
+            with(&v1, 130, |b| {
+                b.members.remove(0);
+            }),
+            &bea.key,
+        );
+        assert_eq!(chk(&v1, &remove_ann, 200), Err(GroupError::NotAllowed));
+        let by_member = Roster::sign(with(&v1, 130, |b| b.members[2].muted_until = Some(140)), &cy.key);
+        assert_eq!(chk(&v1, &by_member, 200), Err(GroupError::NotAllowed));
     }
 
     #[test]
-    fn suspensions_per_day_are_capped() {
-        let ann = P::new();
-        let mut r = genesis(&ann);
-        let others: Vec<P> = (0..7).map(|_| P::new()).collect();
-        for (i, o) in others.iter().enumerate() {
-            let next = Roster::sign(
-                with(&r, 101 + i as u64, |b| {
-                    b.members.push(o.member(&format!("m{i}"), Role::Member, 101 + i as u64))
-                }),
-                &ann.key,
-            );
-            chk(&r, &next, 200).unwrap();
-            r = next;
-        }
-        for i in 1..=5 {
-            let next = Roster::sign(
-                with(&r, 120, |b| {
-                    b.members[i].suspended = Some(Suspension {
-                        by: ann.pubkey(),
-                        at: 120,
-                    })
-                }),
-                &ann.key,
-            );
-            chk(&r, &next, 200).unwrap();
-            r = next;
-        }
-        let sixth = Roster::sign(
-            with(&r, 120, |b| {
-                b.members[6].suspended = Some(Suspension {
-                    by: ann.pubkey(),
-                    at: 120,
-                })
-            }),
-            &ann.key,
+    fn a_successor_takes_over_a_quiet_group() {
+        let (ann, bob, cat, v3) = three();
+        let at = v3.body.at + SUCCESSION_MIN;
+        assert_eq!(v3.successor_at(&bob.pubkey()), Some(at));
+        assert_eq!(v3.successor_at(&cat.pubkey()), Some(v3.body.at + 2 * SUCCESSION_MIN));
+        assert_eq!(v3.successor_at(&ann.pubkey()), None, "already an admin");
+        let take = |who: &P, rank: usize, at: u64| {
+            Roster::sign(with(&v3, at, |b| b.members[rank].role = Role::Admin), &who.key)
+        };
+        assert_eq!(
+            chk(&v3, &take(&bob, 1, at - 1), at),
+            Err(GroupError::NotAllowed),
+            "too early"
         );
-        assert_eq!(chk(&r, &sixth, 200), Err(GroupError::NotAllowed));
-        // A day later it is fine again.
-        let later = Roster::sign(
-            with(&r, 120 + 24 * 60, |b| {
-                b.members[6].suspended = Some(Suspension {
-                    by: ann.pubkey(),
-                    at: 120 + 24 * 60,
-                })
-            }),
-            &ann.key,
+        assert_eq!(
+            chk(&v3, &take(&bob, 1, at), at).unwrap(),
+            vec![Change::Promoted { name: "bob".into() }]
         );
-        chk(&r, &later, 120 + 24 * 60).unwrap();
+        assert_eq!(
+            chk(&v3, &take(&cat, 2, at), at),
+            Err(GroupError::NotAllowed),
+            "not first"
+        );
+        let cat_at = v3.body.at + 2 * SUCCESSION_MIN;
+        chk(&v3, &take(&cat, 2, cat_at), cat_at).unwrap();
+        // Nothing else: not another member, not a removal, not a rename.
+        let other = Roster::sign(with(&v3, at, |b| b.members[2].role = Role::Admin), &bob.key);
+        assert_eq!(chk(&v3, &other, at), Err(GroupError::NotAllowed));
+        let more = Roster::sign(
+            with(&v3, at, |b| {
+                b.members[1].role = Role::Admin;
+                b.members.remove(2);
+            }),
+            &bob.key,
+        );
+        assert_eq!(chk(&v3, &more, at), Err(GroupError::NotAllowed));
+        let rename = Roster::sign(
+            with(&v3, at, |b| {
+                b.members[1].role = Role::Admin;
+                b.name = "mine".into();
+            }),
+            &bob.key,
+        );
+        assert_eq!(chk(&v3, &rename, at), Err(GroupError::NotAllowed));
+        // As an admin it still ranks after ann: it cannot touch her.
+        let bob_admin = take(&bob, 1, at);
+        let coup = Roster::sign(with(&bob_admin, at, |b| b.members[0].role = Role::Member), &bob.key);
+        assert_eq!(chk(&bob_admin, &coup, at), Err(GroupError::NotAllowed));
     }
 
     #[test]
@@ -1031,7 +892,8 @@ mod tests {
             &ann.key,
         );
         assert_eq!(chk(&v3, &gone, 200).unwrap(), vec![Change::Left { name: "bob".into() }]);
-        // Someone else's signature does not count.
+        // Someone else's signature does not count: an admin may remove bob,
+        // but it is shown as a removal, not as bob leaving.
         let mut fake = Leave::sign(&cat.key, [7; 16], 130);
         fake.account = bob.pubkey();
         let forged = Roster::sign(
@@ -1041,7 +903,10 @@ mod tests {
             }),
             &ann.key,
         );
-        assert_eq!(chk(&v3, &forged, 200), Err(GroupError::NotAllowed));
+        assert_eq!(
+            chk(&v3, &forged, 200).unwrap(),
+            vec![Change::Removed { name: "bob".into() }]
+        );
         // A Leave for another group does not count either.
         let other_group = Leave::sign(&bob.key, [8; 16], 130);
         let wrong = Roster::sign(
@@ -1051,7 +916,13 @@ mod tests {
             }),
             &ann.key,
         );
-        assert!(chk(&v3, &wrong, 200).is_err());
+        assert_eq!(
+            chk(&v3, &wrong, 200).unwrap(),
+            vec![Change::Removed { name: "bob".into() }]
+        );
+        // Nor one of a member who stays.
+        let stays = Roster::sign(with(&v3, 130, |b| b.departures.push(leave)), &ann.key);
+        assert!(chk(&v3, &stays, 200).is_err());
     }
 
     #[test]
