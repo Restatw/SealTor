@@ -136,7 +136,10 @@ jobs:
       matrix:
         include:
           - name: linux-x86_64
-            os: ubuntu-latest
+            # The oldest supported runner: binaries need a glibc at least as
+            # old as the one they were built with (2.35 here: Debian 12,
+            # Ubuntu 22.04 and newer run them).
+            os: ubuntu-22.04
             targets: ""
             cmd: cargo build --release -p sealtor-cli -p sealtor-tui -p sealtor-relay
             artifacts: |

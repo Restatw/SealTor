@@ -4382,7 +4382,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sealtor-api"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -4405,7 +4405,7 @@ dependencies = [
 
 [[package]]
 name = "sealtor-app"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "rand_core 0.6.4",
@@ -4420,7 +4420,7 @@ dependencies = [
 
 [[package]]
 name = "sealtor-cli"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4439,7 +4439,7 @@ dependencies = [
 
 [[package]]
 name = "sealtor-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -4465,7 +4465,7 @@ dependencies = [
 
 [[package]]
 name = "sealtor-crypto"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "bip39",
@@ -4486,7 +4486,7 @@ dependencies = [
 
 [[package]]
 name = "sealtor-ffi"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "sealtor-core",
  "sealtor-platform",
@@ -4495,7 +4495,7 @@ dependencies = [
 
 [[package]]
 name = "sealtor-platform"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "directories 5.0.1",
  "keyring",
@@ -4505,7 +4505,7 @@ dependencies = [
 
 [[package]]
 name = "sealtor-proto"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "postcard",
  "serde",
@@ -4517,7 +4517,7 @@ dependencies = [
 
 [[package]]
 name = "sealtor-relay"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4539,7 +4539,7 @@ dependencies = [
 
 [[package]]
 name = "sealtor-storage"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -4551,7 +4551,7 @@ dependencies = [
 
 [[package]]
 name = "sealtor-transport"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "arti-client",
  "async-trait",
@@ -4575,7 +4575,7 @@ dependencies = [
 
 [[package]]
 name = "sealtor-tui"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -4585,6 +4585,7 @@ dependencies = [
  "sealtor-app",
  "sealtor-core",
  "sealtor-platform",
+ "sealtor-proto",
  "sealtor-transport",
  "tempfile",
  "tokio",

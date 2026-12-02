@@ -42,6 +42,7 @@ docker compose run --rm dev cargo build --release -p sealtor-cli -p sealtor-tui 
 ```
 
 Binaries: `sealtor` (command line), `sealtor-tui` (terminal UI), `sealtor-relay` (mailbox relay).
+The Linux build runs on glibc 2.35 or newer (Debian 12, Ubuntu 22.04 and later).
 
 ### Chat in the terminal UI
 

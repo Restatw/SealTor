@@ -7,6 +7,8 @@ break compatibility).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-02
+
 ### Added
 
 - `sealtor daemon`: keeps the account online in the background and serves it to front ends through a local socket (Unix: `<data dir>/sealtor.sock`, mode 0600, peer uid checked; Windows: a named pipe for the current user only).
@@ -84,6 +86,7 @@ First public release. Not yet audited — do not use for sensitive communication
   end-to-end tests on a private Tor network (chutney); per-rule refusal tests; cargo-deny.
 - Documentation in English and 繁體中文: protocol, threat model, audit preparation.
 
-[Unreleased]: https://github.com/Restatw/SealTor/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Restatw/SealTor/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Restatw/SealTor/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Restatw/SealTor/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Restatw/SealTor/releases/tag/v0.1.0

@@ -42,6 +42,7 @@ docker compose run --rm dev cargo build --release -p sealtor-cli -p sealtor-tui 
 ```
 
 執行檔：`sealtor`（命令列）、`sealtor-tui`（終端機介面）、`sealtor-relay`（信箱中繼）。
+Linux 版需要 glibc 2.35 以上（Debian 12、Ubuntu 22.04 或更新）。
 
 ### 用終端機介面聊天
 
