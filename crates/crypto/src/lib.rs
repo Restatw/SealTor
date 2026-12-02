@@ -84,6 +84,13 @@ impl AccountKey {
         self.0.sign(msg).to_bytes()
     }
 
+    /// Signs a statement made by the account (group rosters, invites, …).
+    /// `msg` must start with its own domain tag (e.g. `sealtor-roster-v1`),
+    /// so a statement of one kind can never pass as another.
+    pub fn sign_statement(&self, msg: &[u8]) -> [u8; 64] {
+        self.sign(msg)
+    }
+
     /// The account key as a 24-word BIP39 (English) recovery phrase. It *is*
     /// the key: whoever has the phrase controls the account.
     pub fn to_phrase(&self) -> zeroize::Zeroizing<String> {
@@ -111,6 +118,20 @@ impl AccountKey {
     }
 }
 
+/// Checks a signature made with [`AccountKey::sign_statement`].
+pub fn verify_statement(account_pub: &[u8; 32], msg: &[u8], signature: &[u8; 64]) -> Result<(), CryptoError> {
+    let vk = VerifyingKey::from_bytes(account_pub).map_err(|_| CryptoError::InvalidKey)?;
+    vk.verify(msg, &Signature::from_bytes(signature))
+        .map_err(|_| CryptoError::BadSignature)
+}
+
+/// The short id of an account public key (`H16`).
+pub fn account_id_of(account_pub: &[u8; 32]) -> Result<AccountId, CryptoError> {
+    Ok(short_id(
+        &VerifyingKey::from_bytes(account_pub).map_err(|_| CryptoError::InvalidKey)?,
+    ))
+}
+
 impl DeviceKey {
     /// Signs `msg`; callers must domain-separate their payloads.
     pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
@@ -129,7 +150,7 @@ pub struct DeviceCert {
     pub signature: [u8; 64],
 }
 
-pub(crate) mod sig_bytes {
+pub mod sig_bytes {
     use serde::{Deserialize, Deserializer, Serializer};
     pub fn serialize<S: Serializer>(v: &[u8; 64], s: S) -> Result<S::Ok, S::Error> {
         s.serialize_bytes(v)

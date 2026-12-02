@@ -13,6 +13,7 @@ mod fast;
 mod files;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
+pub mod group;
 mod hlc;
 mod invite;
 mod keyfile;

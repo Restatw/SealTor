@@ -60,12 +60,12 @@ pub struct LinkRequest {
 /// Link codes stop working after this long.
 pub const LINK_TTL_MS: u64 = 10 * 60 * 1000;
 
-fn encode_b64<T: Serialize>(prefix: &str, v: &T) -> String {
+pub(crate) fn encode_b64<T: Serialize>(prefix: &str, v: &T) -> String {
     let bytes = postcard::to_stdvec(v).expect("serialization cannot fail");
     format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn decode_b64<T: serde::de::DeserializeOwned>(prefix: &str, s: &str) -> Result<T, InviteError> {
+pub(crate) fn decode_b64<T: serde::de::DeserializeOwned>(prefix: &str, s: &str) -> Result<T, InviteError> {
     let body = s.trim().strip_prefix(prefix).ok_or(InviteError::BadPrefix)?;
     let bytes = URL_SAFE_NO_PAD.decode(body).map_err(|_| InviteError::Malformed)?;
     postcard::from_bytes(&bytes).map_err(|_| InviteError::Malformed)
