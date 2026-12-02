@@ -784,20 +784,50 @@ fn on_roster(
     Ok(())
 }
 
-/// An accepted `GroupText`: what to store, and the event. Also asks the
-/// sender for a roster we missed, and warns if the group split.
+/// Group message numbers skipped by one device, kept to be reported at most.
+const MAX_MISSING: u64 = 100;
+/// A missing number is reported once it stayed missing this long (copies
+/// may arrive out of order: directly and through a relay).
+const MISSING_AFTER_MS: u64 = 60 * 60 * 1000;
+
+/// Reports the group messages that stayed missing (docs/GROUPS.md §8.3).
+pub(crate) fn report_gaps(s: &mut Store, events: &mut Vec<Event>) -> Result<()> {
+    let Some(g) = s.group()? else { return Ok(()) };
+    let now = crate::now_ms();
+    let gaps = s.take_group_missing(&g.group_id, now.saturating_sub(MISSING_AFTER_MS))?;
+    if gaps.is_empty() {
+        return Ok(());
+    }
+    let r = latest(s, &g.group_id)?;
+    for (device, missing) in gaps {
+        let from = s
+            .contact_device(&device)?
+            .and_then(|(account, _)| r.as_ref()?.member_by_id(&account).map(|(_, m)| m.name.clone()))
+            .unwrap_or_else(|| crate::short_hex(&device));
+        events.push(Event::GroupGap { from, missing });
+    }
+    Ok(())
+}
+
+/// An accepted `GroupText` or `GroupFile`: the sender's name for the event.
+/// Also notes its number (gaps), asks the sender for a roster we missed, and
+/// warns if the group split.
 pub(crate) fn text(
     s: &mut Store,
     inner: &Inner,
     sender: DeviceId,
     account_pub: &[u8; 32],
     roster_ref: &group::RosterRef,
+    seq: u64,
     events: &mut Vec<Event>,
 ) -> Result<String> {
     let Some(g) = s.group()? else {
         return Ok(String::new());
     };
     let gid = g.group_id;
+    if seq > 0 {
+        s.observe_group_seq(&gid, &sender, seq, crate::now_ms(), MAX_MISSING)?;
+    }
     let Some(r) = latest(s, &gid)? else {
         return Ok(String::new());
     };
@@ -835,6 +865,7 @@ pub(crate) fn outgoing_text(
     Ok(Some(Content::GroupText {
         group_id: g.group_id,
         roster: r.reference(),
+        seq: s.group_sent_seq(&m.message_id)?.unwrap_or(0),
         text: String::from_utf8_lossy(&m.body).into_owned(),
     }))
 }
@@ -864,6 +895,7 @@ pub(crate) fn outgoing_file(
     Ok(Some(Content::GroupFile {
         group_id: g.group_id,
         roster: r.reference(),
+        seq: s.group_sent_seq(&m.message_id)?.unwrap_or(0),
         file: crate::payload::FileOffer {
             file_id,
             name: meta.name,
@@ -1126,17 +1158,22 @@ impl Core {
                 let now = now_ms();
                 let hlc = inner.hlc.lock().unwrap().tick(now);
                 let ident = inner.me();
-                s.insert_outgoing(
-                    MessageKind::Text,
-                    id,
-                    &g.group_id,
-                    &ident.account_id,
-                    &ident.device_id,
-                    &body,
-                    now,
-                    hlc,
-                    &targets,
-                )?;
+                s.atomic(|s| {
+                    let seq = s.next_group_seq(&g.group_id)?;
+                    s.put_group_sent(&id, seq)?;
+                    s.insert_outgoing(
+                        MessageKind::Text,
+                        id,
+                        &g.group_id,
+                        &ident.account_id,
+                        &ident.device_id,
+                        &body,
+                        now,
+                        hlc,
+                        &targets,
+                    )?;
+                    Ok::<_, CoreError>(())
+                })?;
                 Ok(())
             })
             .await?;
@@ -1170,7 +1207,7 @@ impl Core {
                 Ok((g.group_id, devices_of(s, &r, &me, |m| receiving(m, &gone))?))
             })
             .await?;
-        self.queue_file(gid, targets, name, data).await
+        self.queue_file(gid, targets, name, data, true).await
     }
 
     /// The group's files, oldest first.

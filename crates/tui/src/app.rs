@@ -596,6 +596,13 @@ impl App {
                     tr!("{voter} 同意提案 {id}", "{voter} voted yes on proposal {id}")
                 });
             }
+            Event::GroupGap { from, missing } => {
+                let from = clean(&from);
+                self.warn(tr!(
+                    "{from} 的 {missing} 則群組訊息沒有送到你這裡（傳送途中遺失）",
+                    "{missing} group message(s) from {from} never reached you (lost on the way)"
+                ));
+            }
             Event::GroupProposalClosed { id, .. } => {
                 let id = id[..8].to_owned();
                 self.note(tr!("提案 {id} 未通過", "proposal {id} did not pass"));

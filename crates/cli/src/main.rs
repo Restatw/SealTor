@@ -470,6 +470,7 @@ fn print_event(ev: Event) {
             )
         }
         Event::GroupProposalClosed { .. } => println!("* a group proposal did not pass"),
+        Event::GroupGap { from, missing } => println!("! {missing} group message(s) from {} are missing", clean(&from)),
         Event::FastPath { contact, state } => {
             let c = clean(&contact);
             match state {

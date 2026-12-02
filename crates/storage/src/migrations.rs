@@ -231,7 +231,30 @@ pub const MIGRATIONS: &[&str] = &[
         inviter         BLOB,               -- account we joined through (while joining)
         created_at_ms   INTEGER NOT NULL,
         transport       INTEGER NOT NULL DEFAULT 0, -- 0 relay, 1 mixed, 2 Tor (from the roster or the invite)
-        direct          INTEGER NOT NULL DEFAULT 1  -- our own onion service on, where the transport allows it
+        direct          INTEGER NOT NULL DEFAULT 1, -- our own onion service on, where the transport allows it
+        next_seq        INTEGER NOT NULL DEFAULT 1  -- this device's next group message number
+    );
+
+    -- Numbers of the group messages this device sent (the same in every copy).
+    CREATE TABLE group_sent (
+        message_id      BLOB PRIMARY KEY,
+        seq             INTEGER NOT NULL
+    );
+
+    -- The highest number seen from each sending device, and numbers missing
+    -- since when: reported once they stayed missing for a while.
+    CREATE TABLE group_seen (
+        group_id        BLOB NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,
+        device          BLOB NOT NULL,
+        last            INTEGER NOT NULL,
+        PRIMARY KEY (group_id, device)
+    );
+    CREATE TABLE group_missing (
+        group_id        BLOB NOT NULL REFERENCES groups(group_id) ON DELETE CASCADE,
+        device          BLOB NOT NULL,
+        seq             INTEGER NOT NULL,
+        since_ms        INTEGER NOT NULL,
+        PRIMARY KEY (group_id, device, seq)
     );
 
     CREATE TABLE group_rosters (

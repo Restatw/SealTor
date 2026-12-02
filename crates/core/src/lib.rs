@@ -296,6 +296,11 @@ pub enum Event {
         size: u64,
         sent_at_ms: u64,
     },
+    /// Messages from a member's device stayed missing (lost on the way).
+    GroupGap {
+        from: String,
+        missing: u64,
+    },
     /// A member proposed a change; vote with [`Core::group_vote`].
     GroupProposed {
         proposal: ProposalInfo,
@@ -1527,7 +1532,7 @@ impl Core {
             return Err(CoreError::FileTooLarge);
         }
         let (c, targets) = self.recipients(contact).await?;
-        self.queue_file(c.account_id, targets, name, data).await
+        self.queue_file(c.account_id, targets, name, data, false).await
     }
 
     /// Queues a file for `targets` in the conversation `peer` (a contact's
@@ -1538,6 +1543,7 @@ impl Core {
         targets: Vec<[u8; 16]>,
         name: &str,
         data: Vec<u8>,
+        group: bool,
     ) -> Result<FileInfo> {
         let mut file_id = [0u8; 16];
         rand_core::OsRng.fill_bytes(&mut file_id);
@@ -1579,6 +1585,10 @@ impl Core {
                     }
                     s.set_file_status(&acct, &file_id, FileStatus::Complete)?;
                     let hlc = inner.hlc.lock().unwrap().tick(now);
+                    if group {
+                        let seq = s.next_group_seq(&peer)?;
+                        s.put_group_sent(&id, seq)?;
+                    }
                     let m =
                         s.insert_outgoing(MessageKind::File, id, &peer, &acct, &dev, &file_id, now, hlc, &targets)?;
                     let f = s.file(&acct, &file_id)?.ok_or(CoreError::NoSuchFile)?;

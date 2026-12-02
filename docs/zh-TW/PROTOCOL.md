@@ -131,9 +131,9 @@ Content =
   GroupWelcome { roster, cards: [Card] }    │ 群組（§8）；只限虛擬身分之間
   GroupCards { group_id, cards: [Card] }    │
   GroupHello { group_id }                   │
-  GroupText { group_id, roster: RosterRef, text }
+  GroupText { group_id, roster: RosterRef, seq, text }
   GroupLeave(Leave)                         │
-  GroupFile { group_id, roster, file }      │
+  GroupFile { group_id, roster, seq, file } │
   GroupProposal(Proposal)                   │
   GroupBallot(Ballot)                       ┘
 FastOffer   { session: [u8;16], cert: QUIC 憑證的 SHA-256, candidates: [FastCandidate]（≤ 16）, expires_ms }

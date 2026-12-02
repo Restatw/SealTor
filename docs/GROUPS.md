@@ -246,7 +246,7 @@ Every member is already a contact of every other member. So any member can start
 
 - Every copy goes through the persona's outbox: its own envelope, retries for 7 days and the relay mailbox lifetime, as for one-to-one messages. A member who was offline gets the copies from their mailbox when they come back.
 - Messages are shown in HLC order, ties broken by message ID.
-- There is no global sequence, so a member can miss a message if the sender's copy to them failed for 7 days. **Phase 3:** a per-sender counter in group messages shows gaps, and the client says "some messages from X are missing".
+- There is no global sequence, so a member can miss a message if the sender's copy to them failed for 7 days. Each device numbers its group messages and files (`seq`); a receiver notes numbers skipped by a device and, if they are still missing an hour later (copies may arrive out of order, directly and through a relay), says "N messages from X are missing". It cannot get them back.
 
 ## 9. Threat model (to merge into THREAT_MODEL.md as section L)
 

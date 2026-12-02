@@ -234,6 +234,7 @@ pub(crate) async fn run_mailboxes_once(inner: &Arc<Inner>) -> usize {
             .db_core(move |s| {
                 let mut events = Vec::new();
                 s.atomic(|s| crate::group_votes::tick(s, &i, &mut events))?;
+                s.atomic(|s| crate::group_ops::report_gaps(s, &mut events))?;
                 Ok(events)
             })
             .await;

@@ -833,8 +833,13 @@ fn accept(
         }
         // Kept only to recognize redeliveries; the data is in the file.
         Content::FileChunk { .. } => (account, false, MessageKind::FileChunk, Vec::new()),
-        Content::GroupFile { group_id, roster, file } => {
-            let name = crate::group_ops::text(s, inner, sender, &account_pub, roster, &mut events)?;
+        Content::GroupFile {
+            group_id,
+            roster,
+            seq,
+            file,
+        } => {
+            let name = crate::group_ops::text(s, inner, sender, &account_pub, roster, *seq, &mut events)?;
             events.push(Event::GroupFileReceived {
                 from: name,
                 message_id: payload.message_id,
@@ -844,8 +849,13 @@ fn accept(
             });
             (*group_id, false, MessageKind::File, file.file_id.to_vec())
         }
-        Content::GroupText { group_id, roster, text } => {
-            let name = crate::group_ops::text(s, inner, sender, &account_pub, roster, &mut events)?;
+        Content::GroupText {
+            group_id,
+            roster,
+            seq,
+            text,
+        } => {
+            let name = crate::group_ops::text(s, inner, sender, &account_pub, roster, *seq, &mut events)?;
             events.push(Event::GroupMessage {
                 from: name,
                 message_id: payload.message_id,

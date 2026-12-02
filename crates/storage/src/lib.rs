@@ -987,6 +987,88 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Takes this device's next group message number.
+    pub fn next_group_seq(&self, group_id: &Id16) -> Result<u64> {
+        let seq: i64 = self.conn.query_row(
+            "UPDATE groups SET next_seq = next_seq + 1 WHERE group_id = ?1 RETURNING next_seq - 1",
+            [&group_id[..]],
+            |r| r.get(0),
+        )?;
+        Ok(seq as u64)
+    }
+
+    pub fn put_group_sent(&self, message_id: &Uuid, seq: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO group_sent (message_id, seq) VALUES (?1, ?2)",
+            params![&message_id.as_bytes()[..], seq as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn group_sent_seq(&self, message_id: &Uuid) -> Result<Option<u64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT seq FROM group_sent WHERE message_id = ?1",
+                [&message_id.as_bytes()[..]],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|s| s as u64))
+    }
+
+    /// Notes group message number `seq` from `device`: numbers skipped become
+    /// missing (at most `max_new` of them), a missing number that arrives is
+    /// no longer missing. The first number seen from a device starts it.
+    pub fn observe_group_seq(&self, group_id: &Id16, device: &Id16, seq: u64, now_ms: u64, max_new: u64) -> Result<()> {
+        let last: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT last FROM group_seen WHERE group_id = ?1 AND device = ?2",
+                params![&group_id[..], &device[..]],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let last = last.map(|l| l as u64);
+        self.conn.execute(
+            "DELETE FROM group_missing WHERE group_id = ?1 AND device = ?2 AND seq = ?3",
+            params![&group_id[..], &device[..], seq as i64],
+        )?;
+        if let Some(last) = last
+            && seq > last + 1
+        {
+            for missing in (last + 1..seq).rev().take(max_new as usize) {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO group_missing (group_id, device, seq, since_ms) VALUES (?1, ?2, ?3, ?4)",
+                    params![&group_id[..], &device[..], missing as i64, now_ms as i64],
+                )?;
+            }
+        }
+        if last.is_none_or(|l| seq > l) {
+            self.conn.execute(
+                "INSERT INTO group_seen (group_id, device, last) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(group_id, device) DO UPDATE SET last = excluded.last",
+                params![&group_id[..], &device[..], seq as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Takes the numbers missing since before `before_ms`: (device, how many).
+    pub fn take_group_missing(&self, group_id: &Id16, before_ms: u64) -> Result<Vec<(Id16, u64)>> {
+        let mut q = self.conn.prepare(
+            "SELECT device, count(*) FROM group_missing WHERE group_id = ?1 AND since_ms < ?2 GROUP BY device",
+        )?;
+        let rows: Vec<(Vec<u8>, i64)> = q
+            .query_map(params![&group_id[..], before_ms as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        self.conn.execute(
+            "DELETE FROM group_missing WHERE group_id = ?1 AND since_ms < ?2",
+            params![&group_id[..], before_ms as i64],
+        )?;
+        rows.into_iter().map(|(d, n)| Ok((id16(d)?, n as u64))).collect()
+    }
+
     /// Blocks or unblocks an account locally.
     pub fn set_blocked(&self, account_id: &Id16, blocked: bool) -> Result<()> {
         if blocked {
@@ -2226,6 +2308,16 @@ mod tests {
         };
         s.add_group(&g, 0).unwrap();
         assert_eq!(s.group().unwrap(), Some(g));
+        assert_eq!(s.next_group_seq(&[9; 16]).unwrap(), 1);
+        assert_eq!(s.next_group_seq(&[9; 16]).unwrap(), 2);
+        // Numbers from a device: 5, then 8 (6 and 7 missing), then 6 arrives late.
+        let dev = [4; 16];
+        s.observe_group_seq(&[9; 16], &dev, 5, 0, 100).unwrap();
+        s.observe_group_seq(&[9; 16], &dev, 8, 10, 100).unwrap();
+        s.observe_group_seq(&[9; 16], &dev, 6, 20, 100).unwrap();
+        assert!(s.take_group_missing(&[9; 16], 5).unwrap().is_empty(), "not old enough");
+        assert_eq!(s.take_group_missing(&[9; 16], 100).unwrap(), vec![(dev, 1)]);
+        assert!(s.take_group_missing(&[9; 16], 100).unwrap().is_empty(), "reported once");
         s.add_group_invite(&[1; 16], &[9; 16], 2, 1_000, true, 0).unwrap();
         assert_eq!(s.redeem_group_invite(&[1; 16], &[5; 16], 10).unwrap(), Some(true));
         assert_eq!(

@@ -152,6 +152,8 @@ pub(crate) enum Content {
     GroupText {
         group_id: [u8; 16],
         roster: crate::group::RosterRef,
+        /// The sending device's message number in this group (gap detection).
+        seq: u64,
         text: String,
     },
     /// A member leaves (signed, so an admin can drop it from the roster).
@@ -164,6 +166,7 @@ pub(crate) enum Content {
     GroupFile {
         group_id: [u8; 16],
         roster: crate::group::RosterRef,
+        seq: u64,
         file: FileOffer,
     },
 }

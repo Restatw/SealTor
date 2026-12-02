@@ -137,9 +137,9 @@ Content =
   GroupWelcome { roster, cards: [Card] }    │ groups (§8); only between personas
   GroupCards { group_id, cards: [Card] }    │
   GroupHello { group_id }                   │
-  GroupText { group_id, roster: RosterRef, text }
+  GroupText { group_id, roster: RosterRef, seq, text }
   GroupLeave(Leave)                         │
-  GroupFile { group_id, roster, file }      │
+  GroupFile { group_id, roster, seq, file } │
   GroupProposal(Proposal)                   │
   GroupBallot(Ballot)                       ┘
 FastOffer   { session: [u8;16], cert: SHA-256 of the QUIC certificate, candidates: [FastCandidate] (≤ 16), expires_ms }
