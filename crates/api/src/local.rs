@@ -2,7 +2,7 @@
 
 use crate::{
     Api, AppEvent, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo, GroupAction,
-    GroupChange, GroupInfo, Info, MessageInfo, NetStatus, OwnDevice, Result,
+    GroupChange, GroupInfo, GroupTransport, Info, MessageInfo, NetStatus, OwnDevice, Result,
 };
 use async_trait::async_trait;
 use sealtor_core::{Core, Event};
@@ -229,8 +229,13 @@ impl Api for Local {
         Ok(self.core.group_info().await?)
     }
 
-    async fn create_group(&self, name: &str, my_name: &str) -> Result<GroupInfo> {
-        Ok(self.core.create_group(name, my_name).await?)
+    async fn create_group(&self, name: &str, my_name: &str, transport: GroupTransport) -> Result<GroupInfo> {
+        Ok(self.core.create_group(name, my_name, transport).await?)
+    }
+
+    async fn focus(&self) -> Result<()> {
+        self.core.focus();
+        Ok(())
     }
 
     async fn group_invite(&self, max_uses: u8, manual: bool) -> Result<String> {

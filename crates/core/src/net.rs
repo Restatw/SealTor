@@ -199,7 +199,8 @@ pub(crate) async fn mailbox_loop(inner: Arc<Inner>) {
     loop {
         run_mailboxes_once(&inner).await;
         let wait = if inner.persona {
-            crate::persona::fetch_interval()
+            let focused = inner.focus_until.load(std::sync::atomic::Ordering::Relaxed) > now_ms();
+            crate::persona::fetch_interval(focused)
         } else {
             MAILBOX_POLL
         };

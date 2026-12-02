@@ -335,6 +335,8 @@ async fn ui_loop(
 ) -> Result<()> {
     let api = &mut api;
     let mut tick = tokio::time::interval(Duration::from_millis(120));
+    // While a persona is shown, it fetches often (renewed every two minutes).
+    let mut focused: Option<tokio::time::Instant> = None;
     loop {
         term.draw(|f| ui::draw(f, app))?;
         if let Some(text) = app.clipboard.take() {
@@ -344,6 +346,11 @@ async fn ui_loop(
         let msg = tokio::select! {
             m = rx.recv() => match m { Some(m) => m, None => return Ok(()) },
             _ = tick.tick() => {
+                if app.persona.is_some() && focused.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
+                    focused = Some(tokio::time::Instant::now());
+                    let api = api.clone();
+                    tokio::spawn(async move { api.focus().await });
+                }
                 // Only animate while something is in progress.
                 if app.busy > 0 || matches!(app.net.tor, Tor::Starting(..)) {
                     app.tick += 1;
@@ -405,6 +412,7 @@ async fn ui_loop(
                                     Ok(a) => {
                                         *api = a;
                                         app.switch(to);
+                                        focused = None;
                                         refresh_contacts(api, tx);
                                         refresh_relays(api, tx);
                                         refresh_group(api, tx);

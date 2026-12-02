@@ -3,7 +3,9 @@
 
 mod common;
 use common::*;
-use sealtor_core::{Core, CoreConfig, CoreError, Event, GroupAction, GroupState, Mode, group::Change};
+use sealtor_core::{
+    Core, CoreConfig, CoreError, Event, GroupAction, GroupState, GroupTransport as Transport, Mode, group::Change,
+};
 use sealtor_transport::TcpTransport;
 use std::path::Path;
 use std::sync::Arc;
@@ -99,19 +101,26 @@ async fn invite_join_and_talk() {
     // Only personas have groups.
     let (plain, _) = make(dirs[3].path(), "plain", Mode::Full);
     assert!(matches!(
-        plain.create_group("x", "y").await,
+        plain.create_group("x", "y", Transport::Relay).await,
         Err(CoreError::GroupNeedsPersona)
     ));
 
-    let info = ann.p.create_group("book club", "ann").await.unwrap();
+    let info = ann.p.create_group("book club", "ann", Transport::Relay).await.unwrap();
     assert_eq!(info.version, 1);
     assert!(info.members[0].admin && info.members[0].me);
     assert!(matches!(
-        ann.p.create_group("again", "ann").await,
+        ann.p.create_group("again", "ann", Transport::Relay).await,
         Err(CoreError::GroupExists)
     ));
     let code = ann.p.group_invite(5, false).await.unwrap();
     assert!(code.starts_with("sealtor-group1:"));
+    // The invite shows the transport and suggests the admin persona's relays.
+    let gi = sealtor_core::group::GroupInvite::decode(&code, u64::MAX / 2 - 1).err();
+    assert!(gi.is_some(), "expired far in the future");
+    let gi = sealtor_core::group::GroupInvite::decode(&code, 0).unwrap();
+    assert_eq!(gi.transport, Transport::Relay);
+    assert_eq!(gi.relays, vec![relay.clone()]);
+    assert!(gi.invite.routes.address.is_none(), "no onion address in a relay-only group");
     // Members cannot invite.
     assert_eq!(bob.p.join_group(&code, "bob").await.unwrap(), "book club");
     assert_eq!(bob.p.group_info().await.unwrap().unwrap().state, GroupState::Joining);
@@ -180,7 +189,7 @@ async fn admins_mute_suspend_approve_and_members_leave() {
     let mut bob = person(dirs[1].path(), &relay).await;
     let mut cat = person(dirs[2].path(), &relay).await;
     let mut dan = person(dirs[3].path(), &relay).await;
-    ann.p.create_group("club", "ann").await.unwrap();
+    ann.p.create_group("club", "ann", Transport::Relay).await.unwrap();
     let open = ann.p.group_invite(2, false).await.unwrap();
     bob.p.join_group(&open, "bob").await.unwrap();
     cat.p.join_group(&open, "cat").await.unwrap();

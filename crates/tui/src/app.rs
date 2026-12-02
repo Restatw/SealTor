@@ -1020,19 +1020,18 @@ mod tests {
         a.set_group(Some(GroupInfo {
             name: "club".into(),
             state: GroupState::Member,
+            transport: Default::default(),
             me: "ann".into(),
             version: 3,
             members: vec![member("ann", "🦊"), member("bob", "🐢")],
             requests: vec![],
         }));
         assert_eq!(a.chat.as_deref(), Some(GROUP_CHAT), "a group becomes the conversation");
-        let msg = |from: &str| {
-            Event::GroupMessage {
-                from: from.into(),
-                message_id: Uuid::new_v4(),
-                body: "hi".into(),
-                sent_at_ms: 0,
-            }
+        let msg = |from: &str| Event::GroupMessage {
+            from: from.into(),
+            message_id: Uuid::new_v4(),
+            body: "hi".into(),
+            sent_at_ms: 0,
         };
         a.event(msg("bob"));
         assert!(matches!(a.entries.last(), Some(Entry::Msg { peer, .. }) if peer == "bob 🐢"));

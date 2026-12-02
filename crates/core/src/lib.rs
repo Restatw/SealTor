@@ -24,6 +24,7 @@ mod persona;
 
 pub use fast::{FastOption, FastOverride, FastSession, FastSettings, FastState};
 pub use files::{CHUNK_SIZE, MAX_FILE_BYTES, clean_name};
+pub use group::Transport as GroupTransport;
 pub use group_ops::{GroupAction, GroupInfo, GroupState, MemberInfo};
 pub use invite::{INVITE_TTL_MS, Invite, InviteError, LINK_TTL_MS, LinkRequest};
 pub use persona::{MAX_LABEL_CHARS, PERSONA_DEVICE_NAME, PERSONAS_DIR, PersonaInfo, PersonaOpen};
@@ -403,6 +404,8 @@ pub(crate) struct Inner {
     pub relay_status: Mutex<std::collections::HashMap<String, bool>>,
     /// Fast path sessions and negotiation (`fast`).
     pub fast: fast::Fast,
+    /// A persona fetches often until then (ms; its group is on screen).
+    pub focus_until: std::sync::atomic::AtomicU64,
     /// Link codes other devices sent for our personas, until taken.
     pub persona_codes: Mutex<std::collections::HashMap<[u8; 16], Vec<String>>>,
 }
@@ -819,6 +822,7 @@ impl Core {
             mailbox_run: tokio::sync::Mutex::new(()),
             relay_status: Mutex::new(Default::default()),
             fast: fast::Fast::new(),
+            focus_until: Default::default(),
             persona_codes: Mutex::new(Default::default()),
         });
         Ok((

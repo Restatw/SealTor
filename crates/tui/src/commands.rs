@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use sealtor_api::{
-    Accounts, Api, FileData, FileInfo, FileStatus, GroupAction, GroupState, MessageInfo, MessageKind, MessageState,
-    PersonaInfo,
+    Accounts, Api, FileData, FileInfo, FileStatus, GroupAction, GroupState, GroupTransport, MessageInfo, MessageKind,
+    MessageState, PersonaInfo,
 };
 use sealtor_app::{clean, human_size};
 use std::collections::HashMap;
@@ -465,7 +465,7 @@ pub async fn persona(accounts: &dyn Accounts, current: Option<&str>, rest: &str)
             out.push(Out::Personas(all));
         }
         "new" if !arg.is_empty() => {
-            let p = accounts.create_persona(arg).await?;
+            let p = accounts.create_persona(arg, None).await?;
             let label = clean(&p.label);
             lines.push(ok(tr!(
                 "已建立虛擬身分「{label}」：新的金鑰、信箱和 Tor 線路。用 /persona use {label} 切換過去",
@@ -561,16 +561,70 @@ const GROUP_HELP_TEXT: [[&str; 2]; 12] = [
 ];
 
 /// A free persona label based on `name` (`name`, `name 2`, …).
-async fn persona_for(accounts: &dyn Accounts, name: &str) -> Result<PersonaInfo> {
+async fn persona_for(accounts: &dyn Accounts, name: &str, relays: Option<Vec<String>>) -> Result<PersonaInfo> {
     let base: String = name.chars().take(sealtor_core::MAX_LABEL_CHARS - 3).collect();
     let mut label = base.trim().to_owned();
     for n in 2..100 {
-        match accounts.create_persona(&label).await {
+        match accounts.create_persona(&label, relays.clone()).await {
             Err(e) if e.message.contains("already a persona") => label = format!("{} {n}", base.trim()),
             r => return Ok(r?),
         }
     }
     bail!(trs!("找不到可用的名稱", "no free persona name"))
+}
+
+/// Takes `--name value` out of `words`.
+fn take_flag(words: &mut Vec<String>, name: &str) -> Option<String> {
+    let i = words.iter().position(|w| w == name)?;
+    words.remove(i);
+    (i < words.len()).then(|| words.remove(i))
+}
+
+fn transport_name(t: GroupTransport) -> &'static str {
+    match t {
+        GroupTransport::Relay => trs!("只用 relay", "relay only"),
+        GroupTransport::Mixed => trs!(
+            "混合（在線時直連，否則經 relay）",
+            "mixed (direct when online, relays otherwise)"
+        ),
+        GroupTransport::Tor => trs!("只用 Tor 直連（不經 relay）", "Tor only (no relays)"),
+    }
+}
+
+/// Relays for a group persona: `--relay a,b`, else `fallback` (if any).
+/// Warns when they are the main account's (docs/GROUPS.md §8.2).
+async fn group_relays(
+    accounts: &dyn Accounts,
+    flag: Option<String>,
+    fallback: Vec<String>,
+    lines: &mut Vec<Line<'static>>,
+) -> Result<Option<Vec<String>>> {
+    let chosen: Option<Vec<String>> = match flag {
+        Some(list) => Some(
+            list.split(',')
+                .map(|r| r.trim().to_owned())
+                .filter(|r| !r.is_empty())
+                .collect(),
+        ),
+        None if !fallback.is_empty() => Some(fallback),
+        None => None,
+    };
+    let main = accounts.account(None)?.relays().await.unwrap_or_default();
+    let shared: Vec<String> = match &chosen {
+        Some(c) => c.iter().filter(|r| main.contains(r)).cloned().collect(),
+        None => main.clone(),
+    };
+    if !shared.is_empty() {
+        let list = shared.join(", ");
+        lines.push(Line::styled(
+            tr!(
+                "注意：這個群組的虛擬身分和你的主帳號用同一台 relay（{list}）。如果它很少人用，認識你主帳號的成員可能從這裡推測是你；可以用 --relay 指定其他台",
+                "note: this group's persona uses the same relay as your main account ({list}). If few people use it, members who know your main account could guess it is you; --relay picks others"
+            ),
+            Style::new().fg(Color::Yellow),
+        ));
+    }
+    Ok(chosen)
 }
 
 /// `/group …`. Runs on the shown account (`api`); `new` and `join` make a
@@ -612,6 +666,7 @@ pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result
                     tr!("群組「{name}」，{n} 位成員", "group \"{name}\", {n} members")
                 }
             }));
+            lines.push(kv(trs!("傳輸方式", "transport"), transport_name(g.transport), 10));
             for (rank, m) in g.members.iter().enumerate() {
                 let mut tags = Vec::new();
                 if m.admin {
@@ -653,16 +708,33 @@ pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result
             )));
         }
         "new" => {
-            let (me, name) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or(("", ""));
-            if me.is_empty() || name.is_empty() {
-                bail!(trs!(
-                    "用法：/group new <我的名字> <群組名稱>",
-                    "usage: /group new <my name> <group name>"
-                ));
-            }
-            let p = persona_for(accounts, name).await?;
+            let mut words: Vec<String> = arg.split_whitespace().map(str::to_owned).collect();
+            let relay_flag = take_flag(&mut words, "--relay");
+            let transport = match take_flag(&mut words, "--mode").as_deref() {
+                None | Some("relay") => GroupTransport::Relay,
+                Some("mixed") => GroupTransport::Mixed,
+                Some("tor") => GroupTransport::Tor,
+                Some(_) => bail!(trs!(
+                    "--mode 只能是 relay、mixed 或 tor",
+                    "--mode is relay, mixed or tor"
+                )),
+            };
+            let (me, name) = match words.split_first() {
+                Some((me, rest)) if !rest.is_empty() => (me.clone(), rest.join(" ")),
+                _ => bail!(trs!(
+                    "用法：/group new <我的名字> <群組名稱> [--mode relay|mixed|tor] [--relay 位址,…]",
+                    "usage: /group new <my name> <group name> [--mode relay|mixed|tor] [--relay addr,…]"
+                )),
+            };
+            let (me, name) = (me.as_str(), name.as_str());
+            let relays = if transport == GroupTransport::Tor {
+                Some(Vec::new())
+            } else {
+                group_relays(accounts, relay_flag, Vec::new(), &mut lines).await?
+            };
+            let p = persona_for(accounts, name, relays).await?;
             let a = accounts.account(Some(&p.id))?;
-            if let Err(e) = a.create_group(name, me).await {
+            if let Err(e) = a.create_group(name, me, transport).await {
                 let _ = accounts.delete_persona(&p.id).await;
                 return Err(e.into());
             }
@@ -671,21 +743,44 @@ pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result
                 "已建立群組「{name}」，用的是新的虛擬身分。/group invite 產生邀請碼",
                 "started the group \"{name}\" with a new persona. /group invite makes an invite"
             )));
+            let mode = transport_name(transport);
+            lines.push(dim(tr!(
+                "傳輸方式：{mode}（建立後只能由成員投票修改）。其他選項：--mode relay|mixed|tor",
+                "transport: {mode} (once created, only a vote of the members changes it). Options: --mode relay|mixed|tor"
+            )));
             out.push(Out::Switch(Some(p)));
             out.push(Out::Personas(accounts.personas().await?));
         }
         "join" => {
-            let (code, me) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
-            if code.is_empty() || me.is_empty() {
-                bail!(trs!(
-                    "用法：/group join <邀請碼> <我的名字>",
-                    "usage: /group join <code> <my name>"
-                ));
+            let mut words: Vec<String> = arg.split_whitespace().map(str::to_owned).collect();
+            let relay_flag = take_flag(&mut words, "--relay");
+            let confirmed = words.last().is_some_and(|w| w == "yes");
+            if confirmed {
+                words.pop();
             }
-            let code = squash(code);
+            let (code, me) = match words.split_first() {
+                Some((code, rest)) if !rest.is_empty() => (squash(code), rest.join(" ")),
+                _ => bail!(trs!(
+                    "用法：/group join <邀請碼> <我的名字> [--relay 位址,…]",
+                    "usage: /group join <code> <my name> [--relay addr,…]"
+                )),
+            };
+            let me = me.as_str();
             let invite = sealtor_core::group::GroupInvite::decode(&code, now_ms())
                 .map_err(|e| anyhow::anyhow!(tr!("邀請碼無效：{e}", "invalid invite: {e}")))?;
-            let p = persona_for(accounts, &invite.name).await?;
+            if invite.transport.direct() && !confirmed {
+                let mode = transport_name(invite.transport);
+                bail!(tr!(
+                    "這個群組的傳輸方式是「{mode}」：成員會直接連到你，看得到你的裝置何時在線。確定要加入的話，在指令最後加上 yes",
+                    "this group's transport is \"{mode}\": members connect to you directly and can see when your device is online. To join anyway, add yes at the end"
+                ));
+            }
+            let relays = if invite.transport == GroupTransport::Tor {
+                Some(Vec::new())
+            } else {
+                group_relays(accounts, relay_flag, invite.relays.clone(), &mut lines).await?
+            };
+            let p = persona_for(accounts, &invite.name, relays).await?;
             let a = accounts.account(Some(&p.id))?;
             if let Err(e) = a.join_group(&code, me).await {
                 let _ = accounts.delete_persona(&p.id).await;

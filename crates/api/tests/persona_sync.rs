@@ -73,7 +73,7 @@ async fn personas_follow_the_users_devices() {
     }
 
     // Made before the phone joins: the phone asks for it once linked.
-    let early = lprof.create_persona("early").await.unwrap();
+    let early = lprof.create_persona("early", None).await.unwrap();
 
     let mut prx = phone.events();
     let code = phone.core().link_code().await.unwrap();
@@ -88,7 +88,7 @@ async fn personas_follow_the_users_devices() {
     .expect("the phone joins the account");
 
     // Made afterwards: announced to the phone right away.
-    let late = lprof.create_persona("late").await.unwrap();
+    let late = lprof.create_persona("late", None).await.unwrap();
 
     for p in [&early, &late] {
         let id = p.id.clone();

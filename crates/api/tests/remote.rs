@@ -121,9 +121,9 @@ async fn personas_through_the_daemon() {
     let (remote, _rx) = RemoteClient::connect(d.path()).await.unwrap();
     assert!(remote.personas().await.unwrap().is_empty());
 
-    let club = remote.create_persona("club").await.unwrap();
+    let club = remote.create_persona("club", None).await.unwrap();
     assert_eq!(remote.personas().await.unwrap(), vec![club.clone()]);
-    assert!(remote.create_persona("club").await.is_err());
+    assert!(remote.create_persona("club", None).await.is_err());
 
     // By label or by id, on the same connection.
     let by_label = remote.account(Some("club")).unwrap();
@@ -138,6 +138,11 @@ async fn personas_through_the_daemon() {
     let persona_remote = RemoteClient::connect(d.path()).await.unwrap().0;
     let as_persona = persona_remote.account(Some("club")).unwrap();
     assert!(as_persona.contacts().await.unwrap().is_empty());
+
+    // A persona with relays of its own (here: none) does not take the main account's.
+    let own = remote.create_persona("own", Some(vec![])).await.unwrap();
+    assert!(remote.account(Some(&own.id)).unwrap().relays().await.unwrap().is_empty());
+    remote.delete_persona("own").await.unwrap();
 
     assert_eq!(remote.delete_persona("club").await.unwrap(), club);
     assert!(remote.personas().await.unwrap().is_empty());

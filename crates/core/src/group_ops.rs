@@ -9,8 +9,8 @@
 //! writes the group.
 
 use crate::group::{
-    self, Change, GroupError, GroupInvite, Leave, Member, Role, Roster, RosterBody, Suspension, check_genesis,
-    check_next, check_welcome, now_min,
+    self, Change, GroupError, GroupInvite, Leave, Member, Role, Roster, RosterBody, Suspension, Transport,
+    check_genesis, check_next, check_welcome, now_min,
 };
 use crate::payload::{Card, Content};
 use crate::{Core, CoreError, Event, Inner, Invite, MAX_TEXT_BYTES, Result, e2ee, invite, now_ms};
@@ -38,6 +38,8 @@ const ROSTERS_PER_REQUEST: u32 = 20;
 pub struct GroupInfo {
     pub name: String,
     pub state: GroupState,
+    /// How copies travel (docs/GROUPS.md §8.1).
+    pub transport: Transport,
     /// Our name in the group (the one asked for, while joining).
     pub me: String,
     pub version: u64,
@@ -746,7 +748,7 @@ impl Core {
     }
 
     /// Starts a group in this persona, with us as its only member and admin.
-    pub async fn create_group(&self, name: &str, my_name: &str) -> Result<GroupInfo> {
+    pub async fn create_group(&self, name: &str, my_name: &str, transport: Transport) -> Result<GroupInfo> {
         self.persona_only()?;
         let (name, my_name) = (name.trim().to_owned(), my_name.trim().to_owned());
         if !group::valid_name(&name, group::MAX_GROUP_NAME_CHARS) || !group::valid_name(&my_name, group::MAX_NAME_CHARS)
@@ -777,7 +779,10 @@ impl Core {
                             muted_until: None,
                             suspended: None,
                         }],
-                        policy: Default::default(),
+                        policy: group::Policy {
+                            transport,
+                            ..Default::default()
+                        },
                         departures: Vec::new(),
                     },
                     &key,
@@ -833,10 +838,17 @@ impl Core {
                 }
                 let mut routes = e2ee::current_routes(s)?;
                 routes.version = 0;
-                routes.address = None;
-                if routes.mailboxes.is_empty() {
+                let transport = r.body.policy.transport;
+                // An onion address only where the group allows direct connections.
+                if !transport.direct() {
+                    routes.address = None;
+                }
+                if routes.mailboxes.is_empty() && routes.address.is_none() {
                     return Err(CoreError::NoRoute);
                 }
+                let mut relays: Vec<String> = routes.mailboxes.iter().map(|(r, _)| r.clone()).collect();
+                relays.dedup();
+                relays.truncate(group::MAX_SUGGESTED_RELAYS);
                 let now = now_ms();
                 let expires = now + group::INVITE_MAX_MS;
                 let uses = max_uses.clamp(1, group::MAX_MEMBERS as u8);
@@ -853,6 +865,8 @@ impl Core {
                     max_uses: uses,
                     expires_at_ms: expires,
                     manual,
+                    transport,
+                    relays,
                     signature: [0; 64],
                 }
                 .sign(&key)
@@ -1121,6 +1135,7 @@ fn info(s: &Store, inner: &Inner) -> Result<GroupInfo> {
         .unwrap_or_else(|| g.my_name.clone());
     Ok(GroupInfo {
         name: r.as_ref().map(|r| r.body.name.clone()).unwrap_or_default(),
+        transport: r.as_ref().map(|r| r.body.policy.transport).unwrap_or_default(),
         state: match g.state {
             JOINING => GroupState::Joining,
             LEFT => GroupState::Left,

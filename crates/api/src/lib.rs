@@ -22,7 +22,8 @@ pub use profiles::Profiles;
 pub use remote::RemoteClient;
 pub use sealtor_core::{
     FastOption, FastOverride, FastSession, FastSettings, FastState, FileInfo, FileStatus, GroupAction, GroupInfo,
-    GroupState, MemberInfo, MessageKind, MessageState, Mode, OwnDevice, PersonaInfo, group::Change as GroupChange,
+    GroupState, GroupTransport, MemberInfo, MessageKind, MessageState, Mode, OwnDevice, PersonaInfo,
+    group::Change as GroupChange,
 };
 pub use server::serve;
 pub use types::{AppEvent, ContactDeviceInfo, ContactInfo, FileData, Info, MessageInfo, NetStatus, Tagged, TorState};
@@ -116,7 +117,10 @@ pub trait Api: Send + Sync {
 
     /// Groups (docs/GROUPS.md); a persona has at most one.
     async fn group_info(&self) -> Result<Option<GroupInfo>>;
-    async fn create_group(&self, name: &str, my_name: &str) -> Result<GroupInfo>;
+    async fn create_group(&self, name: &str, my_name: &str, transport: GroupTransport) -> Result<GroupInfo>;
+    /// A persona's group is on screen: fetch often for a few minutes. Call it
+    /// again every minute or two while it stays there.
+    async fn focus(&self) -> Result<()>;
     /// Admins: an invite for up to `max_uses` people, valid 7 days.
     async fn group_invite(&self, max_uses: u8, manual: bool) -> Result<String>;
     /// Returns the group's name; [`sealtor_core::Event::GroupJoined`] follows.
@@ -133,8 +137,9 @@ pub trait Api: Send + Sync {
 pub trait Accounts: Send + Sync {
     /// The main account's personas, oldest first.
     async fn personas(&self) -> Result<Vec<PersonaInfo>>;
-    /// Creates a persona and opens it (and starts it, if the network is up).
-    async fn create_persona(&self, label: &str) -> Result<PersonaInfo>;
+    /// Creates a persona and opens it (and starts it, if the network is up),
+    /// with mailboxes on `relays`, or on the main account's relays if `None`.
+    async fn create_persona(&self, label: &str, relays: Option<Vec<String>>) -> Result<PersonaInfo>;
     /// Closes a persona and deletes it with everything in it. `persona` is
     /// its id or label.
     async fn delete_persona(&self, persona: &str) -> Result<PersonaInfo>;

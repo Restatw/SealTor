@@ -53,6 +53,11 @@ pub(crate) const MAX_LINK_CODE: usize = 8 * 1024;
 /// A persona fetches its mailboxes every 1–3 minutes, on its own schedule.
 const FETCH_MIN: Duration = Duration::from_secs(60);
 const FETCH_MAX: Duration = Duration::from_secs(180);
+/// While its group is on screen: every 10–15 seconds.
+const FOCUS_FETCH_MIN: Duration = Duration::from_secs(10);
+const FOCUS_FETCH_MAX: Duration = Duration::from_secs(15);
+/// How long one [`Core::focus`] lasts; the front end renews it while it shows the group.
+pub const FOCUS_MS: u64 = 5 * 60 * 1000;
 
 /// A persona of this account, as the user sees it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -87,10 +92,16 @@ pub(crate) fn send_delay() -> u64 {
     random_below(SEND_JITTER_MS + 1)
 }
 
-/// How long a persona waits between mailbox fetches.
-pub(crate) fn fetch_interval() -> Duration {
-    let span = (FETCH_MAX - FETCH_MIN).as_millis() as u64;
-    FETCH_MIN + Duration::from_millis(random_below(span + 1))
+/// How long a persona waits between mailbox fetches: often while it is
+/// focused (see [`Core::focus`]), otherwise on its slow schedule.
+pub(crate) fn fetch_interval(focused: bool) -> Duration {
+    let (min, max) = if focused {
+        (FOCUS_FETCH_MIN, FOCUS_FETCH_MAX)
+    } else {
+        (FETCH_MIN, FETCH_MAX)
+    };
+    let span = (max - min).as_millis() as u64;
+    min + Duration::from_millis(random_below(span + 1))
 }
 
 /// Before its first fetch, a persona waits a random part of one interval, so
@@ -482,6 +493,18 @@ impl Core {
             .unwrap_or_default()
     }
 
+    /// The user is looking at this persona (its group is on screen): fetch
+    /// every 10–15 seconds for the next [`FOCUS_MS`], starting now. Only a
+    /// relay sees the difference, and it cannot tell whose mailbox it is.
+    pub fn focus(&self) {
+        if self.inner.persona {
+            self.inner
+                .focus_until
+                .store(now_ms() + FOCUS_MS, std::sync::atomic::Ordering::Relaxed);
+            self.inner.mailbox_wake.notify_one();
+        }
+    }
+
     /// **Tests only.** Sends a persona's copies without the random delay.
     /// Never call this in a front end: the delays are what keep a relay from
     /// grouping copies by time (docs/GROUPS.md §3).
@@ -532,8 +555,10 @@ mod tests {
     fn delays_stay_in_range() {
         for _ in 0..1000 {
             assert!(send_delay() <= SEND_JITTER_MS);
-            let f = fetch_interval();
+            let f = fetch_interval(false);
             assert!(f >= FETCH_MIN && f <= FETCH_MAX);
+            let f = fetch_interval(true);
+            assert!(f >= FOCUS_FETCH_MIN && f <= FOCUS_FETCH_MAX);
             assert!(first_fetch_delay() < FETCH_MIN);
         }
     }

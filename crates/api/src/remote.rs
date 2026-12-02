@@ -4,7 +4,8 @@ use crate::ipc::{self, BoxConn};
 use crate::wire::{self, ClientFrame, PROTOCOL_VERSION, Reply, Request, ServerFrame};
 use crate::{
     Accounts, Api, ApiError, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo,
-    GroupAction, GroupChange, GroupInfo, Info, MessageInfo, NetStatus, OwnDevice, PersonaInfo, Result, Tagged,
+    GroupAction, GroupChange, GroupInfo, GroupTransport, Info, MessageInfo, NetStatus, OwnDevice, PersonaInfo, Result,
+    Tagged,
 };
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -132,8 +133,13 @@ impl Accounts for RemoteClient {
         self.main().call(Request::Personas).await
     }
 
-    async fn create_persona(&self, label: &str) -> Result<PersonaInfo> {
-        self.main().call(Request::CreatePersona { label: label.into() }).await
+    async fn create_persona(&self, label: &str, relays: Option<Vec<String>>) -> Result<PersonaInfo> {
+        self.main()
+            .call(Request::CreatePersona {
+                label: label.into(),
+                relays,
+            })
+            .await
     }
 
     async fn delete_persona(&self, persona: &str) -> Result<PersonaInfo> {
@@ -339,12 +345,17 @@ impl Api for RemoteClient {
         self.call(Request::GroupInfo).await
     }
 
-    async fn create_group(&self, name: &str, my_name: &str) -> Result<GroupInfo> {
+    async fn create_group(&self, name: &str, my_name: &str, transport: GroupTransport) -> Result<GroupInfo> {
         self.call(Request::CreateGroup {
             name: name.into(),
             my_name: my_name.into(),
+            transport,
         })
         .await
+    }
+
+    async fn focus(&self) -> Result<()> {
+        self.call(Request::Focus).await
     }
 
     async fn group_invite(&self, max_uses: u8, manual: bool) -> Result<String> {

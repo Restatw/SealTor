@@ -24,6 +24,9 @@ pub const SUSPENSION_MIN: u64 = 7 * 24 * 60;
 pub const FUTURE_SLACK_MIN: u64 = 60;
 /// Longest validity of a group invite.
 pub const INVITE_MAX_MS: u64 = 7 * 24 * 3600 * 1000;
+/// Relays an invite may suggest, and the longest address.
+pub const MAX_SUGGESTED_RELAYS: usize = 8;
+const MAX_RELAY_ADDRESS: usize = 128;
 
 const ROSTER_TAG: &[u8] = b"sealtor-roster-v1";
 const LEAVE_TAG: &[u8] = b"sealtor-group-leave-v1";
@@ -81,11 +84,33 @@ impl Member {
     }
 }
 
+/// How copies travel between members (docs/GROUPS.md §8.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    /// Always through relays: members never see when others are online.
+    #[default]
+    Relay,
+    /// Directly (onion to onion) between members who are both online,
+    /// through relays otherwise.
+    Mixed,
+    /// Only directly: no relay needed, but both must be online.
+    Tor,
+}
+
+impl Transport {
+    /// Members may have onion addresses.
+    pub fn direct(self) -> bool {
+        self != Transport::Relay
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
     pub file_max_mib: u8,
     pub admin_removals_per_day: u8,
     pub vote_wait_hours: u16,
+    pub transport: Transport,
 }
 
 impl Default for Policy {
@@ -94,6 +119,7 @@ impl Default for Policy {
             file_max_mib: 2,
             admin_removals_per_day: 5,
             vote_wait_hours: 72,
+            transport: Transport::Relay,
         }
     }
 }
@@ -478,6 +504,10 @@ pub struct GroupInvite {
     pub max_uses: u8,
     pub expires_at_ms: u64,
     pub manual: bool,
+    /// The group's transport, shown before joining.
+    pub transport: Transport,
+    /// Relays the newcomer may use (docs/GROUPS.md §8.2).
+    pub relays: Vec<String>,
     #[serde(with = "sig_bytes")]
     pub signature: [u8; 64],
 }
@@ -492,6 +522,8 @@ impl GroupInvite {
             self.max_uses,
             self.expires_at_ms,
             self.manual,
+            self.transport,
+            &self.relays,
         );
         p.extend_from_slice(&postcard::to_stdvec(&unsigned).expect("serialization cannot fail"));
         p
@@ -516,7 +548,14 @@ impl GroupInvite {
         {
             return Err(InviteError::BadSignature);
         }
-        if gi.expires_at_ms <= now_ms || gi.max_uses == 0 || !valid_name(&gi.name, MAX_GROUP_NAME_CHARS) {
+        if gi.expires_at_ms <= now_ms
+            || gi.max_uses == 0
+            || !valid_name(&gi.name, MAX_GROUP_NAME_CHARS)
+            || gi.relays.len() > MAX_SUGGESTED_RELAYS
+            || gi.relays.iter().any(|r| {
+                r.is_empty() || r.len() > MAX_RELAY_ADDRESS || r.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+        {
             return Err(InviteError::Malformed);
         }
         Ok(gi)

@@ -26,6 +26,9 @@ struct Open {
     account: String,
     /// Created on this device.
     origin: bool,
+    /// Without relays, gets the main account's when started (personas made
+    /// with relays of their own, or for a Tor-only group, do not).
+    auto_relays: bool,
 }
 
 impl Open {
@@ -115,7 +118,7 @@ impl Profiles {
         };
         let open = self.open_persona(p)?;
         if self.started.load(Ordering::SeqCst) {
-            self.start_one(&open.local).await?;
+            self.start_one(&open).await?;
             self.ask_to_be_linked(&open).await?;
         }
         Ok(())
@@ -208,6 +211,7 @@ impl Profiles {
             local,
             account: p.account,
             origin: p.origin,
+            auto_relays: true,
         };
         self.personas.lock().unwrap().insert(open.info.id.clone(), open.clone());
         Ok(open)
@@ -220,7 +224,7 @@ impl Profiles {
         self.started.store(true, Ordering::SeqCst);
         let all: Vec<_> = self.personas.lock().unwrap().values().cloned().collect();
         for open in all {
-            let res = match self.start_one(&open.local).await {
+            let res = match self.start_one(&open).await {
                 Ok(()) => self.ask_to_be_linked(&open).await,
                 e => e,
             };
@@ -230,9 +234,14 @@ impl Profiles {
         }
     }
 
-    async fn start_one(&self, local: &Arc<Local>) -> Result<()> {
+    async fn start_one(&self, open: &Open) -> Result<()> {
+        let local = &open.local;
         let core = local.core();
-        if core.relays().is_empty() {
+        let tor_only = core
+            .group_info()
+            .await?
+            .is_some_and(|g| g.transport == sealtor_core::GroupTransport::Tor);
+        if core.relays().is_empty() && open.auto_relays && !tor_only {
             for r in self.main.core().relays() {
                 if core.add_relay(&r).await? {
                     local.emit(AppEvent::MailboxCreated { relay: r });
@@ -302,12 +311,19 @@ impl Accounts for Profiles {
         Ok(self.main.core().personas().await?)
     }
 
-    async fn create_persona(&self, label: &str) -> Result<PersonaInfo> {
+    async fn create_persona(&self, label: &str, relays: Option<Vec<String>>) -> Result<PersonaInfo> {
         let p = self.main.core().create_persona(label).await?;
         let info = p.info.clone();
-        let open = self.open_persona(p)?;
+        let mut open = self.open_persona(p)?;
+        if let Some(relays) = relays {
+            open.auto_relays = false;
+            self.personas.lock().unwrap().insert(info.id.clone(), open.clone());
+            for r in relays {
+                open.local.core().add_relay(&r).await?;
+            }
+        }
         if self.started.load(Ordering::SeqCst) {
-            self.start_one(&open.local).await?;
+            self.start_one(&open).await?;
         }
         Ok(info)
     }

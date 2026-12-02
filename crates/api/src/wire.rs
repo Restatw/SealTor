@@ -17,7 +17,7 @@
 //! Replies may come back in any order; match them by `id`. Bytes (file
 //! contents) are base64.
 
-use crate::{Accounts, Api, ApiError, FastOption, FastOverride, GroupAction, Tagged};
+use crate::{Accounts, Api, ApiError, FastOption, FastOverride, GroupAction, GroupTransport, Tagged};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
@@ -119,7 +119,10 @@ pub enum Request {
     CreateGroup {
         name: String,
         my_name: String,
+        #[serde(default)]
+        transport: GroupTransport,
     },
+    Focus,
     GroupInvite {
         max_uses: u8,
         manual: bool,
@@ -141,6 +144,9 @@ pub enum Request {
     Personas,
     CreatePersona {
         label: String,
+        /// Absent: the main account's relays.
+        #[serde(default)]
+        relays: Option<Vec<String>>,
     },
     DeletePersona {
         persona: String,
@@ -199,7 +205,7 @@ pub async fn dispatch_to(accounts: &dyn Accounts, persona: Option<String>, req: 
     match req {
         R::Personas | R::CreatePersona { .. } | R::DeletePersona { .. } if persona.is_some() => Err(main_only()),
         R::Personas => json(accounts.personas().await?),
-        R::CreatePersona { label } => json(accounts.create_persona(&label).await?),
+        R::CreatePersona { label, relays } => json(accounts.create_persona(&label, relays).await?),
         R::DeletePersona { persona } => json(accounts.delete_persona(&persona).await?),
         req => dispatch(accounts.account(persona.as_deref())?.as_ref(), req).await,
     }
@@ -243,7 +249,12 @@ pub async fn dispatch(api: &dyn Api, req: Request) -> Result<Value, ApiError> {
         R::FastConnect { contact } => json(api.fast_connect(&contact).await?),
         R::FastSessions => json(api.fast_sessions().await?),
         R::GroupInfo => json(api.group_info().await?),
-        R::CreateGroup { name, my_name } => json(api.create_group(&name, &my_name).await?),
+        R::CreateGroup {
+            name,
+            my_name,
+            transport,
+        } => json(api.create_group(&name, &my_name, transport).await?),
+        R::Focus => json(api.focus().await?),
         R::GroupInvite { max_uses, manual } => json(api.group_invite(max_uses, manual).await?),
         R::JoinGroup { code, my_name } => json(api.join_group(&code, &my_name).await?),
         R::GroupSend { text } => json(api.group_send(&text).await?),
