@@ -45,6 +45,8 @@ pub struct Limits {
     /// Deposits per mailbox: burst, then this many per second.
     pub put_burst: u32,
     pub put_per_sec: f64,
+    /// A private relay: new mailboxes only with this code.
+    pub access: Option<sealtor_proto::AccessCode>,
 }
 
 impl Limits {
@@ -73,6 +75,7 @@ impl Default for Limits {
             lease: Duration::from_secs(30 * 24 * 3600),
             put_burst: 300,
             put_per_sec: 2.0,
+            access: None,
         }
     }
 }
@@ -89,6 +92,8 @@ pub struct Counters {
     pub rate_limited: u64,
     /// Fetches refused because no mailbox slot was left.
     pub new_mailbox_refused: u64,
+    /// Wrong access codes, and new mailboxes asked for without one.
+    pub access_refused: u64,
 }
 
 /// Current use of the store.
@@ -328,6 +333,33 @@ impl MailboxStore {
         }
     }
 
+    /// Whether a mailbox is registered.
+    pub fn known(&self, id: &MailboxId) -> bool {
+        self.boxes.contains_key(id)
+    }
+
+    /// Checks an access code (any code passes on an open relay).
+    pub fn check_access(&mut self, code: &sealtor_proto::AccessCode) -> bool {
+        let ok = self
+            .limits
+            .access
+            .as_ref()
+            .is_none_or(|want| sealtor_proto::same_code(want, code));
+        if !ok {
+            self.counters.access_refused += 1;
+        }
+        ok
+    }
+
+    /// A new mailbox needs an access code here; counts a refusal.
+    pub fn refuse_without_access(&mut self, authorized: bool, id: &MailboxId) -> bool {
+        let refuse = self.limits.access.is_some() && !authorized && !self.boxes.contains_key(id);
+        if refuse {
+            self.counters.access_refused += 1;
+        }
+        refuse
+    }
+
     pub fn limits(&self) -> &Limits {
         &self.limits
     }
@@ -343,6 +375,26 @@ impl MailboxStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_relays_check_codes() {
+        let mut open = MailboxStore::new(Limits::default());
+        assert!(open.check_access(&[1; 16]), "an open relay takes any code");
+        assert!(!open.refuse_without_access(false, &[5; 16]));
+
+        let mut private = MailboxStore::new(Limits {
+            access: Some([7; 16]),
+            ..Limits::default()
+        });
+        assert!(!private.check_access(&[1; 16]));
+        assert!(private.check_access(&[7; 16]));
+        // A new mailbox needs the code; one already open does not.
+        assert!(private.refuse_without_access(false, &[5; 16]));
+        assert!(!private.refuse_without_access(true, &[5; 16]));
+        private.register([5; 16], Instant::now());
+        assert!(!private.refuse_without_access(false, &[5; 16]));
+        assert_eq!(private.snapshot().counters.access_refused, 2);
+    }
 
     impl MailboxStore {
         /// Recomputes the byte counters from the items.
@@ -464,6 +516,7 @@ mod tests {
             lease: Duration::from_secs(100),
             put_burst: 100,
             put_per_sec: 1.0,
+            access: None,
         }
     }
 

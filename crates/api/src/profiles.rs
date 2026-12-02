@@ -243,7 +243,9 @@ impl Profiles {
             .is_some_and(|g| g.transport == sealtor_core::GroupTransport::Tor);
         if core.relays().is_empty() && open.auto_relays && !tor_only {
             for r in self.main.core().relays() {
-                if core.add_relay(&r).await? {
+                // The main account's access code, for a private relay.
+                let code = self.main.core().relay_code(&r);
+                if core.add_relay_with_code(&r, code.as_deref()).await? {
                     local.emit(AppEvent::MailboxCreated { relay: r });
                 }
             }
@@ -311,7 +313,7 @@ impl Accounts for Profiles {
         Ok(self.main.core().personas().await?)
     }
 
-    async fn create_persona(&self, label: &str, relays: Option<Vec<String>>) -> Result<PersonaInfo> {
+    async fn create_persona(&self, label: &str, relays: Option<Vec<crate::RelayChoice>>) -> Result<PersonaInfo> {
         let p = self.main.core().create_persona(label).await?;
         let info = p.info.clone();
         let mut open = self.open_persona(p)?;
@@ -319,7 +321,12 @@ impl Accounts for Profiles {
             open.auto_relays = false;
             self.personas.lock().unwrap().insert(info.id.clone(), open.clone());
             for r in relays {
-                open.local.core().add_relay(&r).await?;
+                // No code given: the main account's, if it uses that relay.
+                let code = r.code.or_else(|| self.main.core().relay_code(&r.address));
+                open.local
+                    .core()
+                    .add_relay_with_code(&r.address, code.as_deref())
+                    .await?;
             }
         }
         if self.started.load(Ordering::SeqCst) {

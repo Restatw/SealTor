@@ -10,7 +10,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use sealtor_api::{
     Accounts, Api, FileData, FileInfo, FileStatus, GroupAction, GroupState, GroupTransport, MessageInfo, MessageKind,
-    MessageState, MotionRequest, MotionView, PersonaInfo,
+    MessageState, MotionRequest, MotionView, PersonaInfo, RelayChoice,
 };
 use sealtor_app::{clean, human_size};
 use std::collections::HashMap;
@@ -230,8 +230,11 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "/relay",
-        usage: ["/relay [add|rm <位址>]", "/relay [add|rm <addr>]"],
-        help: ["列出或管理 relay 信箱", "list or manage relay mailboxes"],
+        usage: ["/relay [add|code|rm <位址> …]", "/relay [add|code|rm <addr> …]"],
+        help: [
+            "列出或管理 relay 信箱；私人 relay：add <位址> <通行碼>、code <位址> <新通行碼>",
+            "list or manage relay mailboxes; private relays: add <addr> <code>, code <addr> <new code>",
+        ],
         arg: Arg::Other,
     },
     Command {
@@ -601,7 +604,7 @@ const GROUP_HELP_TEXT: [[&str; 2]; 17] = [
 ];
 
 /// A free persona label based on `name` (`name`, `name 2`, …).
-async fn persona_for(accounts: &dyn Accounts, name: &str, relays: Option<Vec<String>>) -> Result<PersonaInfo> {
+async fn persona_for(accounts: &dyn Accounts, name: &str, relays: Option<Vec<RelayChoice>>) -> Result<PersonaInfo> {
     let base: String = name.chars().take(sealtor_core::MAX_LABEL_CHARS - 3).collect();
     let mut label = base.trim().to_owned();
     for n in 2..100 {
@@ -669,19 +672,30 @@ fn transport_name(t: GroupTransport) -> &'static str {
     }
 }
 
-/// Relays for a group persona: `--relay a,b`, else `fallback` (if any).
-/// Warns when they are the main account's (docs/GROUPS.md §8.2).
+/// Relays for a group persona: `--relay a,b` (`address#code` for a private
+/// one), else `fallback` (if any). Warns when they are the main account's
+/// (docs/GROUPS.md §8.2).
 async fn group_relays(
     accounts: &dyn Accounts,
     flag: Option<String>,
-    fallback: Vec<String>,
+    fallback: Vec<RelayChoice>,
     lines: &mut Vec<Line<'static>>,
-) -> Result<Option<Vec<String>>> {
-    let chosen: Option<Vec<String>> = match flag {
+) -> Result<Option<Vec<RelayChoice>>> {
+    let chosen: Option<Vec<RelayChoice>> = match flag {
         Some(list) => Some(
             list.split(',')
-                .map(|r| r.trim().to_owned())
+                .map(str::trim)
                 .filter(|r| !r.is_empty())
+                .map(|r| match r.split_once('#') {
+                    Some((a, c)) => RelayChoice {
+                        address: a.to_owned(),
+                        code: Some(c.to_owned()),
+                    },
+                    None => RelayChoice {
+                        address: r.to_owned(),
+                        code: None,
+                    },
+                })
                 .collect(),
         ),
         None if !fallback.is_empty() => Some(fallback),
@@ -689,7 +703,11 @@ async fn group_relays(
     };
     let main = accounts.account(None)?.relays().await.unwrap_or_default();
     let shared: Vec<String> = match &chosen {
-        Some(c) => c.iter().filter(|r| main.contains(r)).cloned().collect(),
+        Some(c) => c
+            .iter()
+            .filter(|r| main.contains(&r.address))
+            .map(|r| r.address.clone())
+            .collect(),
         None => main.clone(),
     };
     if !shared.is_empty() {
@@ -900,7 +918,15 @@ pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result
             let relays = if invite.transport == GroupTransport::Tor {
                 Some(Vec::new())
             } else {
-                group_relays(accounts, relay_flag, invite.relays.clone(), &mut lines).await?
+                let hints = invite
+                    .relays
+                    .iter()
+                    .map(|h| RelayChoice {
+                        address: h.address.clone(),
+                        code: h.code.as_ref().map(sealtor_proto::access_code_text),
+                    })
+                    .collect();
+                group_relays(accounts, relay_flag, hints, &mut lines).await?
             };
             let p = persona_for(accounts, &invite.name, relays).await?;
             let a = accounts.account(Some(&p.id))?;
@@ -1638,24 +1664,53 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                             "(no relays: others can reach you only while you are online)"
                         )));
                     }
+                    let refused = api.refused_relays().await.unwrap_or_default();
                     for r in relays {
-                        lines.push(Line::raw(r));
+                        if refused.contains(&r) {
+                            let hint = tr!(
+                                "  ⛔ 通行碼被拒：/relay code {r} <新通行碼>",
+                                "  ⛔ access code refused: /relay code {r} <new code>"
+                            );
+                            lines.push(Line::from(vec![
+                                Span::raw(r.clone()),
+                                Span::styled(hint, Style::new().fg(Color::Red)),
+                            ]));
+                        } else {
+                            lines.push(Line::raw(r));
+                        }
                     }
                 }
-                (Some("add"), Some(addr)) => lines.push(if api.add_relay(addr).await? {
-                    ok(tr!(
-                        "已在 {addr} 建立信箱，聯絡人會收到加密通知",
-                        "created a mailbox on {addr}; contacts are told, encrypted"
-                    ))
-                } else {
-                    dim(tr!("已經在使用 {addr}", "already using {addr}"))
-                }),
+                (Some("add"), Some(addr)) => {
+                    let code = parts.next().map(str::to_owned);
+                    lines.push(if api.add_relay(addr, code).await? {
+                        ok(tr!(
+                            "已在 {addr} 建立信箱，聯絡人會收到加密通知",
+                            "created a mailbox on {addr}; contacts are told, encrypted"
+                        ))
+                    } else {
+                        dim(tr!("已經在使用 {addr}", "already using {addr}"))
+                    })
+                }
+                (Some("code"), Some(addr)) => {
+                    let code = parts.next().context(trs!(
+                        "用法：/relay code <位址> <通行碼>",
+                        "usage: /relay code <addr> <access code>"
+                    ))?;
+                    api.set_relay_code(addr, code).await?;
+                    lines.push(ok(tr!(
+                        "已更新 {addr} 的通行碼，正在重新登記",
+                        "updated the access code of {addr}; registering again"
+                    )));
+                }
                 (Some("rm"), Some(addr)) => lines.push(if api.remove_relay(addr).await? {
                     ok(tr!("已移除 {addr}", "removed {addr}"))
                 } else {
                     dim(tr!("沒有使用 {addr}", "not using {addr}"))
                 }),
-                _ => bail!(trs!("用法：/relay [add|rm <位址>]", "usage: /relay [add|rm <addr>]")),
+                _ => bail!(trs!(
+                    "用法：/relay、/relay add <位址> [通行碼]、/relay code <位址> <通行碼>、/relay rm <位址>",
+                    "usage: /relay, /relay add <addr> [access code], /relay code <addr> <code>, /relay rm <addr>"
+                )),
             }
         }
         "/rotate" => {

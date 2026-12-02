@@ -200,8 +200,16 @@ impl Api for Local {
         Ok(self.core.relays())
     }
 
-    async fn add_relay(&self, address: &str) -> Result<bool> {
-        Ok(self.core.add_relay(address).await?)
+    async fn add_relay(&self, address: &str, code: Option<String>) -> Result<bool> {
+        Ok(self.core.add_relay_with_code(address, code.as_deref()).await?)
+    }
+
+    async fn set_relay_code(&self, address: &str, code: &str) -> Result<()> {
+        Ok(self.core.set_relay_code(address, code).await?)
+    }
+
+    async fn refused_relays(&self) -> Result<Vec<String>> {
+        Ok(self.core.refused_relays())
     }
 
     async fn remove_relay(&self, address: &str) -> Result<bool> {

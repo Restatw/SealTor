@@ -92,7 +92,15 @@ pub enum Request {
     Relays,
     AddRelay {
         address: String,
+        /// A private relay's access code.
+        #[serde(default)]
+        code: Option<String>,
     },
+    SetRelayCode {
+        address: String,
+        code: String,
+    },
+    RefusedRelays,
     RemoveRelay {
         address: String,
     },
@@ -172,7 +180,7 @@ pub enum Request {
         label: String,
         /// Absent: the main account's relays.
         #[serde(default)]
-        relays: Option<Vec<String>>,
+        relays: Option<Vec<crate::RelayChoice>>,
     },
     DeletePersona {
         persona: String,
@@ -265,7 +273,9 @@ pub async fn dispatch(api: &dyn Api, req: Request) -> Result<Value, ApiError> {
         R::RecoveryPhrase => json(api.recovery_phrase().await?.as_str()),
         R::PromoteToPrimary { phrase } => json(api.promote_to_primary(&phrase).await?),
         R::Relays => json(api.relays().await?),
-        R::AddRelay { address } => json(api.add_relay(&address).await?),
+        R::AddRelay { address, code } => json(api.add_relay(&address, code).await?),
+        R::SetRelayCode { address, code } => json(api.set_relay_code(&address, &code).await?),
+        R::RefusedRelays => json(api.refused_relays().await?),
         R::RemoveRelay { address } => json(api.remove_relay(&address).await?),
         R::RotateRoutes => json(api.rotate_routes().await?),
         R::FetchOnce { timeout_secs } => json(api.fetch_once(Duration::from_secs(timeout_secs)).await?),

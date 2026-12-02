@@ -1043,8 +1043,18 @@ impl Core {
                 if routes.mailboxes.is_empty() && routes.address.is_none() {
                     return Err(CoreError::NoRoute);
                 }
-                let mut relays: Vec<String> = routes.mailboxes.iter().map(|(r, _)| r.clone()).collect();
-                relays.dedup();
+                let codes = s.relay_access()?;
+                let mut relays: Vec<group::RelayHint> = Vec::new();
+                for (address, _) in &routes.mailboxes {
+                    if relays.iter().any(|h| h.address == *address) {
+                        continue;
+                    }
+                    let code = codes.iter().find(|(a, ..)| a == address).and_then(|(_, c, _)| *c);
+                    relays.push(group::RelayHint {
+                        address: address.clone(),
+                        code,
+                    });
+                }
                 relays.truncate(group::MAX_SUGGESTED_RELAYS);
                 let now = now_ms();
                 let expires = now + group::INVITE_MAX_MS;

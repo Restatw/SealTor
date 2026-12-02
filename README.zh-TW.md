@@ -189,6 +189,16 @@ journalctl -u sealtor-relay -f
 不加子命令時照舊依參數執行（Docker 映像檔用的就是這種方式）。
 `status`、`monitor`、`reload` 透過狀態目錄裡的 `admin.sock` 和執行中的 relay 溝通：這是只有 relay 的使用者和 root 能開啟的 Unix socket，不會開放到網路上，回應也只有統計數字，不含任何信箱 ID。
 
+**私人 relay** 只讓拿到通行碼的人開信箱（任何人仍然可以投信到已存在的信箱，否則聯絡人就寄不到信給信箱主人）：
+
+```sh
+sudo sealtor-relay code        # 顯示通行碼（第一次會自動產生）；加 --rotate 換新的
+# 在 relay.toml 設定 access = "code"，然後
+sudo sealtor-relay reload
+```
+
+通行碼是 128 位元的隨機數，猜不到；猜錯會直接斷線，`status` 會統計被拒次數。所有人共用同一組通行碼，這是刻意的設計：如果每人一組，營運者就能看出哪些信箱（主帳號與虛擬身分）屬於同一個人。使用者用 `/relay add <位址> <通行碼>` 加入；營運者 `--rotate` 換碼後，已開好的信箱照常運作，需要開新信箱的人（例如 relay 重啟後）會被要求輸入新碼（`/relay code <位址> <通行碼>`）。群組邀請碼會帶上它建議的私人 relay 的通行碼。
+
 ## 運作方式
 
 ```

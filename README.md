@@ -190,6 +190,16 @@ Mailboxes live in memory only; nothing is written to disk. Settings are in `rela
 Without a subcommand the relay runs with the given options, as before (used by the Docker image).
 `status`, `monitor` and `reload` talk to the running relay through `admin.sock` in its state directory: a Unix socket only the relay's user and root can open, never reachable over the network, answering with aggregate numbers only (never a mailbox id).
 
+**A private relay** opens mailboxes only for people with its access code (anyone can still deposit into a mailbox that exists, or contacts could not write to its owner):
+
+```sh
+sudo sealtor-relay code        # shows the access code (made on first use); --rotate makes a new one
+# relay.toml: access = "code", then
+sudo sealtor-relay reload
+```
+
+The code is 128 random bits, so guessing it is hopeless; a wrong one closes the connection, and `status` counts the refusals. One code is shared by everyone you give it to, on purpose: with a code per person, the operator could tell which mailboxes (main account and personas) belong to the same person. Users add the relay with `/relay add <addr> <code>`; after `--rotate`, mailboxes already open keep working and people who need a new mailbox (for example after a restart) are asked for the new code (`/relay code <addr> <code>`). A group invite carries the codes of the private relays it suggests.
+
 ## How it works
 
 ```

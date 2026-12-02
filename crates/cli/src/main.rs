@@ -473,6 +473,9 @@ fn print_event(ev: Event) {
         Event::GroupOffer { from, group, .. } => {
             println!("* {} invites you to a new group: {}", clean(&from), clean(&group))
         }
+        Event::RelayAccessRefused { relay, .. } => {
+            println!("! relay {} refused the access code (or needs one)", clean(&relay))
+        }
         Event::GroupGap { from, missing } => println!("! {missing} group message(s) from {} are missing", clean(&from)),
         Event::FastPath { contact, state } => {
             let c = clean(&contact);

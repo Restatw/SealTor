@@ -250,7 +250,16 @@ async fn drain_all(inner: &Arc<Inner>) -> usize {
     let _exclusive = inner.mailbox_run.lock().await;
     let boxes = inner.my_mailboxes.lock().unwrap().clone();
     let mut total = 0;
-    for mb in boxes {
+    // A private relay that refused us waits for a new code (no guessing).
+    let refused_relays: HashSet<String> = inner
+        .relay_access
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, (_, r))| *r)
+        .map(|(a, _)| a.clone())
+        .collect();
+    for mb in boxes.into_iter().filter(|m| !refused_relays.contains(&m.relay_address)) {
         let mut result = drain_mailbox(inner, &mb).await;
         if result.is_ok()
             && mb
@@ -303,19 +312,97 @@ fn deposit_lane(mb: &ContactMailbox) -> Lane {
     Lane::new("deposit", &[mb.relay_address.as_bytes(), &mb.mailbox_id])
 }
 
-async fn drain_mailbox(inner: &Arc<Inner>, mb: &MyMailbox) -> NetResult<usize> {
+/// Why registering a mailbox failed.
+pub(crate) enum RegisterError {
+    /// The relay is private and refused our access code (or we have none).
+    Refused,
+    Other(String),
+}
+
+fn refused(e: &BoxError) -> bool {
+    e.to_string().contains(sealtor_proto::ACCESS_REFUSED)
+}
+
+/// Connects to one of our mailboxes' relay over the mailbox's own circuit,
+/// showing our access code first if we have one for that relay. A refusal
+/// is remembered (no more tries until a new code) and reported.
+async fn connect_fetch(inner: &Arc<Inner>, mb: &MyMailbox) -> NetResult<BoxStream> {
     let mut s = timeout(
         CONNECT_TIMEOUT,
         inner.transport.connect(&mb.relay_address, fetch_lane(mb)),
     )
     .await??;
+    let code = inner
+        .relay_access
+        .lock()
+        .unwrap()
+        .get(&mb.relay_address)
+        .and_then(|(c, _)| *c);
+    if let Some(code) = code {
+        match request(&mut s, &Frame::Access { code }).await {
+            Ok(Frame::AccessOk) => {}
+            Ok(_) => return Err("unexpected reply to access".into()),
+            Err(e) => {
+                if refused(&e) {
+                    note_refused(inner, &mb.relay_address, true).await;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(s)
+}
+
+async fn note_refused(inner: &Arc<Inner>, relay: &str, had_code: bool) {
+    let first = {
+        let mut map = inner.relay_access.lock().unwrap();
+        let entry = map.entry(relay.to_owned()).or_insert((None, false));
+        !std::mem::replace(&mut entry.1, true)
+    };
+    let r = relay.to_owned();
+    let _ = inner.db(move |s| s.set_relay_refused(&r, true)).await;
+    if first {
+        inner.emit(Event::RelayAccessRefused {
+            relay: relay.to_owned(),
+            had_code,
+        });
+    }
+}
+
+/// Registers a mailbox now and says whether the relay let us.
+pub(crate) async fn register_now(inner: &Arc<Inner>, mb: &MyMailbox) -> Result<(), RegisterError> {
+    let go = async {
+        let mut s = connect_fetch(inner, mb).await?;
+        let fetch = Frame::MailboxFetch {
+            secret: mb.fetch_secret,
+            max: 1,
+        };
+        request(&mut s, &fetch).await.map(|_| ())
+    };
+    match go.await {
+        Ok(()) => Ok(()),
+        Err(e) if refused(&e) => Err(RegisterError::Refused),
+        Err(e) => Err(RegisterError::Other(e.to_string())),
+    }
+}
+
+async fn drain_mailbox(inner: &Arc<Inner>, mb: &MyMailbox) -> NetResult<usize> {
+    let mut s = connect_fetch(inner, mb).await?;
     let mut new = 0;
     loop {
         let fetch = Frame::MailboxFetch {
             secret: mb.fetch_secret,
             max: MAX_FETCH_ITEMS,
         };
-        let Frame::MailboxItems { items } = request(&mut s, &fetch).await? else {
+        let reply = match request(&mut s, &fetch).await {
+            Err(e) if refused(&e) => {
+                // A private relay, and we showed no code.
+                note_refused(inner, &mb.relay_address, false).await;
+                return Err(e);
+            }
+            r => r?,
+        };
+        let Frame::MailboxItems { items } = reply else {
             return Err("unexpected reply to fetch".into());
         };
         let Some(last_seq) = items.last().map(|i| i.seq) else {
@@ -347,20 +434,12 @@ pub(crate) fn register_mailboxes(inner: &Arc<Inner>, boxes: Vec<MyMailbox>) {
     for mb in boxes {
         let inner = inner.clone();
         tokio::spawn(async move {
-            let register = async {
-                let mut s = timeout(
-                    CONNECT_TIMEOUT,
-                    inner.transport.connect(&mb.relay_address, fetch_lane(&mb)),
-                )
-                .await??;
-                let fetch = Frame::MailboxFetch {
-                    secret: mb.fetch_secret,
-                    max: 1,
-                };
-                request(&mut s, &fetch).await.map(|_| ())
-            };
-            if let Err(e) = register.await {
-                tracing::debug!("registering mailbox on {} failed: {e}", mb.relay_address);
+            match register_now(&inner, &mb).await {
+                Err(RegisterError::Refused) => note_refused(&inner, &mb.relay_address, false).await,
+                Err(RegisterError::Other(e)) => {
+                    tracing::debug!("registering mailbox on {} failed: {e}", mb.relay_address)
+                }
+                Ok(()) => {}
             }
         });
     }
@@ -368,11 +447,7 @@ pub(crate) fn register_mailboxes(inner: &Arc<Inner>, boxes: Vec<MyMailbox>) {
 
 /// Closes retired mailboxes whose grace period is over (after a final drain).
 async fn close_retired(inner: &Arc<Inner>, mb: &MyMailbox) -> NetResult<()> {
-    let mut s = timeout(
-        CONNECT_TIMEOUT,
-        inner.transport.connect(&mb.relay_address, fetch_lane(mb)),
-    )
-    .await??;
+    let mut s = connect_fetch(inner, mb).await?;
     let close = Frame::MailboxClose {
         secret: mb.fetch_secret,
     };

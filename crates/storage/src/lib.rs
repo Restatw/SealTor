@@ -302,6 +302,9 @@ pub struct GroupRow {
     pub direct: bool,
 }
 
+/// A private relay's access code (if we have one) and whether it refused us.
+pub type RelayAccess = (String, Option<[u8; 16]>, bool);
+
 /// A join request (`manual`: waiting for an admin).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupRequest {
@@ -1067,6 +1070,48 @@ impl Store {
             params![&group_id[..], before_ms as i64],
         )?;
         rows.into_iter().map(|(d, n)| Ok((id16(d)?, n as u64))).collect()
+    }
+
+    /// Sets (or clears) a relay's access code; a new code is not refused yet.
+    pub fn set_relay_code(&self, relay: &str, code: Option<&[u8; 16]>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO relay_access (relay_address, code, refused) VALUES (?1, ?2, 0)
+             ON CONFLICT(relay_address) DO UPDATE SET code = excluded.code, refused = 0",
+            params![relay, code.map(|c| c.to_vec())],
+        )?;
+        Ok(())
+    }
+
+    /// Notes that a relay refused us for a missing or wrong access code.
+    pub fn set_relay_refused(&self, relay: &str, refused: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO relay_access (relay_address, code, refused) VALUES (?1, NULL, ?2)
+             ON CONFLICT(relay_address) DO UPDATE SET refused = excluded.refused",
+            params![relay, refused as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Every relay with a code or a refusal: (address, code, refused).
+    pub fn relay_access(&self) -> Result<Vec<RelayAccess>> {
+        let mut q = self
+            .conn
+            .prepare("SELECT relay_address, code, refused FROM relay_access")?;
+        let rows = q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<Vec<u8>>>(1)?,
+                r.get::<_, i64>(2)? != 0,
+            ))
+        })?;
+        rows.map(|row| {
+            let (a, c, refused) = row?;
+            let code = c
+                .map(|c| <[u8; 16]>::try_from(c.as_slice()).map_err(|_| StorageError::Corrupt("access code length")))
+                .transpose()?;
+            Ok((a, code, refused))
+        })
+        .collect()
     }
 
     /// Blocks or unblocks an account locally.

@@ -252,6 +252,8 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
 
 ## 6. Relay 限制（預設值）
 
+**私人 relay**（`access = "code"`）：對 relay 還沒有的信箱送 `MailboxFetch` 時，該連線必須先送出 `Access { code }`，附上 relay 的 128 位元通行碼（以常數時間比對）；否則，或通行碼錯誤時，relay 回 `Error { "access code required or wrong" }` 並關閉連線。投信、讀取已存在的信箱、確認與關閉都不需要通行碼。客戶端讀取前會先送出它對該 relay 的通行碼；被拒後就不再使用那台 relay，直到使用者提供新的通行碼。通行碼的寫法是 `sealtor-relay-code1:` 加上 32 個十六進位數字。
+
 | 項目 | 值 |
 |---|---|
 | 同時連線 | 1024 |

@@ -606,6 +606,20 @@ impl App {
                     commands::code(code),
                 ]);
             }
+            Event::RelayAccessRefused { relay, had_code } => {
+                let relay = clean(&relay);
+                self.warn(if had_code {
+                    tr!(
+                        "relay {relay} 拒絕了你的通行碼（可能已更換）。向營運者要新的，再用 /relay code {relay} <通行碼> 更新；其他 relay 照常運作",
+                        "relay {relay} refused your access code (it may have changed). Ask its operator for the new one, then /relay code {relay} <code>; your other relays keep working"
+                    )
+                } else {
+                    tr!(
+                        "relay {relay} 是私人 relay，需要通行碼：/relay code {relay} <通行碼>",
+                        "relay {relay} is private and needs an access code: /relay code {relay} <code>"
+                    )
+                });
+            }
             Event::GroupGap { from, missing } => {
                 let from = clean(&from);
                 self.warn(tr!(

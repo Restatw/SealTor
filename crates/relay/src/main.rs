@@ -61,6 +61,72 @@ enum Cmd {
     Reload(Target),
     /// Print a new onion identity key (hex) on stdout and its address on stderr.
     Keygen,
+    /// Show the access code of a private relay (made on first use), or
+    /// replace it with --rotate. Mailboxes already open keep working.
+    Code(CodeArgs),
+}
+
+#[derive(Args, Debug)]
+struct CodeArgs {
+    /// Config file (to find the code file).
+    #[arg(long, short = 'c', env = "SEALTOR_RELAY_CONFIG")]
+    config: Option<PathBuf>,
+    /// Make a new code; the old one stops opening mailboxes after `reload`.
+    #[arg(long)]
+    rotate: bool,
+}
+
+/// `sealtor-relay code`.
+fn access_code(a: CodeArgs) -> anyhow::Result<()> {
+    use rand_core::RngCore;
+    let s = Settings::resolve(&RunArgs {
+        config: a.config,
+        ..Default::default()
+    })?;
+    let path = &s.access_code_file;
+    let existing = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| sealtor_proto::parse_access_code(&t));
+    let code = match existing {
+        Some(c) if !a.rotate => c,
+        _ => {
+            let mut c = [0u8; 16];
+            rand_core::OsRng.fill_bytes(&mut c);
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            write_private(path, &sealtor_proto::access_code_text(&c))?;
+            eprintln!("* wrote a new access code to {}", path.display());
+            c
+        }
+    };
+    println!("{}", sealtor_proto::access_code_text(&code));
+    if s.access == config::AccessMode::Open {
+        eprintln!("* the relay is open: set access = \"code\" in relay.toml, then `sealtor-relay reload`");
+    } else if a.rotate || existing.is_none() {
+        eprintln!("* run `sealtor-relay reload` to use it (mailboxes already open keep working)");
+    }
+    Ok(())
+}
+
+/// Writes a file only its owner can read.
+fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(text.as_bytes())?;
+        f.write_all(b"\n")?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, format!("{text}\n"))?;
+    Ok(())
 }
 
 /// Which running relay to talk to (through `<state dir>/admin.sock`).
@@ -178,6 +244,7 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     }
     let limits = s.limits()?;
     tracing::info!(
+        private = limits.access.is_some(),
         max_mailboxes = limits.max_mailboxes,
         floor_kib = s.mailbox_floor_kib,
         max_mailbox_mib = s.max_mailbox_mib,
@@ -240,6 +307,11 @@ fn reloader(args: RunArgs, current: Settings, store: sealtor_relay::Shared) -> a
                 changes.push(format!("{name} {a} → {b}"));
             }
         }
+        if old.access != new.access {
+            changes.push(format!("access {:?} → {:?}", old.access, new.access));
+        } else if old.access_code().ok().flatten() != limits.access {
+            changes.push("new access code".into());
+        }
         for (name, differs) in [
             ("transport", old.transport != new.transport),
             ("listen", old.listen != new.listen),
@@ -297,5 +369,6 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Some(Cmd::Keygen) => keygen(),
+        Some(Cmd::Code(a)) => access_code(a),
     }
 }

@@ -148,6 +148,10 @@ pub enum CoreError {
     GroupSuspended,
     #[error("this group uses Tor only: without your onion service nobody can reach you")]
     GroupNeedsDirect,
+    #[error("relay {0} refused the access code (or needs one): check it with its operator")]
+    AccessRefused(String),
+    #[error("not an access code (sealtor-relay-code1:…)")]
+    BadAccessCode,
     #[error("files in this group are limited to {0} MiB")]
     GroupFileTooLarge(u8),
     #[error("you have an open proposal already; wait until it is counted")]
@@ -323,6 +327,12 @@ pub enum Event {
         id: String,
         passed: bool,
     },
+    /// A private relay refused our access code (or we have none for it): its
+    /// mailboxes wait until [`Core::set_relay_code`] gives a new one.
+    RelayAccessRefused {
+        relay: String,
+        had_code: bool,
+    },
     /// A fast path to a contact opened, closed, was declined or failed.
     FastPath {
         contact: String,
@@ -467,6 +477,8 @@ pub(crate) struct Inner {
     pub group_clock_skew: std::sync::atomic::AtomicU64,
     /// Networking was started (and not paused).
     pub started: std::sync::atomic::AtomicBool,
+    /// Private relays: address → (our access code, refused us).
+    pub relay_access: Mutex<std::collections::HashMap<String, (Option<sealtor_proto::AccessCode>, bool)>>,
     /// Devices we could not reach directly lately (ms): sent through their
     /// relays meanwhile.
     pub unreachable: Mutex<std::collections::HashMap<[u8; 16], u64>>,
@@ -854,6 +866,7 @@ impl Core {
             store.set_send_delay(Some(persona::send_delay));
         }
         let persona_direct = persona && group_ops::wants_onion(store.group()?.as_ref());
+        let relay_access = store.relay_access()?.into_iter().map(|(a, c, r)| (a, (c, r))).collect();
         let hlc = Hlc::new(store.max_hlc()?);
         let my_mailboxes = store.my_mailboxes()?;
         let service_key = store.service_key(|| {
@@ -928,6 +941,7 @@ impl Core {
             started: Default::default(),
             group_clock_skew: Default::default(),
             unreachable: Mutex::new(Default::default()),
+            relay_access: Mutex::new(relay_access),
             persona_codes: Mutex::new(Default::default()),
         });
         Ok((
@@ -1404,6 +1418,81 @@ impl Core {
         self.inner.outbox_wake.notify_one();
         self.rotate_routes().await?;
         Ok(target.name.clone())
+    }
+
+    /// Like [`Core::add_relay`], for a private relay: its access code is
+    /// kept, and checked right away (a wrong code removes the relay again).
+    pub async fn add_relay_with_code(&self, relay_address: &str, code: Option<&str>) -> Result<bool> {
+        let Some(code) = code else {
+            return self.add_relay(relay_address).await;
+        };
+        let code = sealtor_proto::parse_access_code(code).ok_or(CoreError::BadAccessCode)?;
+        let addr = relay_address.trim().to_owned();
+        self.store_relay_code(&addr, Some(code)).await?;
+        let added = self.add_relay(&addr).await?;
+        let mb = self
+            .inner
+            .my_mailboxes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.relay_address == addr && m.retired_at_ms.is_none())
+            .cloned();
+        if let Some(mb) = mb {
+            match net::register_now(&self.inner, &mb).await {
+                Err(net::RegisterError::Refused) => {
+                    self.remove_relay(&addr).await?;
+                    self.store_relay_code(&addr, None).await?;
+                    return Err(CoreError::AccessRefused(addr));
+                }
+                Err(net::RegisterError::Other(e)) => self.inner.emit(Event::Warning(format!(
+                    "could not check the access code of {addr} yet ({e}); it is kept"
+                ))),
+                Ok(()) => {}
+            }
+        }
+        Ok(added)
+    }
+
+    /// Gives a private relay a new access code (after it refused the old one).
+    pub async fn set_relay_code(&self, relay_address: &str, code: &str) -> Result<()> {
+        let code = sealtor_proto::parse_access_code(code).ok_or(CoreError::BadAccessCode)?;
+        self.store_relay_code(relay_address.trim(), Some(code)).await?;
+        self.inner.mailbox_wake.notify_one();
+        Ok(())
+    }
+
+    /// Our access code for a relay, as people copy it.
+    pub fn relay_code(&self, relay_address: &str) -> Option<String> {
+        self.inner
+            .relay_access
+            .lock()
+            .unwrap()
+            .get(relay_address.trim())
+            .and_then(|(c, _)| c.as_ref().map(sealtor_proto::access_code_text))
+    }
+
+    /// Relays that refused our access code (or want one).
+    pub fn refused_relays(&self) -> Vec<String> {
+        self.inner
+            .relay_access
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, (_, r))| *r)
+            .map(|(a, _)| a.clone())
+            .collect()
+    }
+
+    async fn store_relay_code(&self, relay: &str, code: Option<sealtor_proto::AccessCode>) -> Result<()> {
+        let r = relay.to_owned();
+        self.inner.db(move |s| s.set_relay_code(&r, code.as_ref())).await?;
+        self.inner
+            .relay_access
+            .lock()
+            .unwrap()
+            .insert(relay.to_owned(), (code, false));
+        Ok(())
     }
 
     /// Creates a mailbox for this device on `relay_address` (idempotent).

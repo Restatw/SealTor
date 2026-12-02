@@ -19,7 +19,7 @@
 pub mod store;
 
 use sealtor_proto::limit::TokenBucket;
-use sealtor_proto::{Frame, MAX_FETCH_BYTES, MAX_FETCH_ITEMS, mailbox_id_for, read_frame, write_frame};
+use sealtor_proto::{ACCESS_REFUSED, Frame, MAX_FETCH_BYTES, MAX_FETCH_ITEMS, mailbox_id_for, read_frame, write_frame};
 use sealtor_transport::{BoxStream, Listener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -95,6 +95,8 @@ fn err(reason: &str) -> Frame {
 
 async fn serve_conn(mut s: BoxStream, store: Shared) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut rate = TokenBucket::new(CONN_BURST, CONN_PER_SEC, Instant::now());
+    // A private relay opens new mailboxes only on connections that showed its code.
+    let mut authorized = false;
     loop {
         let frame = match tokio::time::timeout(IDLE_TIMEOUT, read_frame(&mut s)).await {
             Err(_) => return Ok(()),
@@ -114,11 +116,26 @@ async fn serve_conn(mut s: BoxStream, store: Shared) -> Result<(), Box<dyn std::
                 Err(PutError::UnknownMailbox) => err("unknown mailbox"),
                 Err(PutError::RateLimited) => err("mailbox rate limited"),
             },
+            Frame::Access { code } => {
+                if store.lock().await.check_access(&code) {
+                    authorized = true;
+                    Frame::AccessOk
+                } else {
+                    // Wrong: say so and hang up, so every guess costs a new circuit.
+                    write_frame(&mut s, &err(ACCESS_REFUSED)).await?;
+                    return Ok(());
+                }
+            }
             Frame::MailboxFetch { secret, max } => {
                 let max = max.clamp(1, MAX_FETCH_ITEMS) as usize;
                 let id = mailbox_id_for(&secret);
                 let now = Instant::now();
                 let mut st = store.lock().await;
+                if st.refuse_without_access(authorized, &id) {
+                    drop(st);
+                    write_frame(&mut s, &err(ACCESS_REFUSED)).await?;
+                    return Ok(());
+                }
                 if st.register(id, now) {
                     Frame::MailboxItems {
                         items: st.fetch(&id, max, MAX_FETCH_BYTES, now),

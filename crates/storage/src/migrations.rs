@@ -306,6 +306,13 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (proposal, voter, veto)
     );
 
+    -- Access codes of private relays, and whether the relay refused ours.
+    CREATE TABLE relay_access (
+        relay_address   TEXT PRIMARY KEY,
+        code            BLOB,               -- 16 bytes; NULL: none given
+        refused         INTEGER NOT NULL DEFAULT 0
+    );
+
     -- Blocked locally: their messages and files are dropped unseen.
     CREATE TABLE blocked (
         account_id      BLOB PRIMARY KEY

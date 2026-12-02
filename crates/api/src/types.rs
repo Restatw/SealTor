@@ -125,6 +125,14 @@ pub enum AppEvent {
     NetFailed(String),
 }
 
+/// A relay to use, with the access code of a private one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayChoice {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
 /// An event and the account it belongs to: a persona's id, or `None` for
 /// the main account (and the network as a whole).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

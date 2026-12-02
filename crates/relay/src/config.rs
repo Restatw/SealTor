@@ -12,6 +12,19 @@ use std::time::Duration;
 
 pub const CONFIG_NAME: &str = "relay.toml";
 pub const KEY_NAME: &str = "relay_hs_key";
+/// Default file of a private relay's access code, next to the config file.
+pub const ACCESS_CODE_NAME: &str = "relay_access_code";
+
+/// Who may open mailboxes here (deposits into existing ones are always open).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessMode {
+    /// Anyone.
+    #[default]
+    Open,
+    /// Only with the access code (`sealtor-relay code`).
+    Code,
+}
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/sealtor-relay";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -56,6 +69,14 @@ pub struct RunArgs {
     /// Most one mailbox may hold, in MiB. Default 32.
     #[arg(long)]
     pub max_mailbox_mib: Option<usize>,
+    /// Who may open mailboxes: open (anyone) or code (only with the access
+    /// code from `sealtor-relay code`). Default open.
+    #[arg(long, value_enum)]
+    pub access: Option<AccessMode>,
+    /// File holding the access code. Default: relay_access_code next to the
+    /// config file.
+    #[arg(long)]
+    pub access_code_file: Option<PathBuf>,
     /// Space every mailbox keeps even when others fill the relay, in KiB.
     /// Half of the memory budget is reserved for these, which sets how many
     /// mailboxes the relay accepts. Default 32.
@@ -85,6 +106,10 @@ pub struct FileConfig {
     pub max_mailbox_mib: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mailbox_floor_kib: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccessMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_code_file: Option<PathBuf>,
 }
 
 impl FileConfig {
@@ -92,9 +117,14 @@ impl FileConfig {
         let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
         let mut c: Self = toml::from_str(&text).with_context(|| format!("{}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
-        for p in [&mut c.hs_key_file, &mut c.state_dir, &mut c.arti_config]
-            .into_iter()
-            .flatten()
+        for p in [
+            &mut c.hs_key_file,
+            &mut c.state_dir,
+            &mut c.arti_config,
+            &mut c.access_code_file,
+        ]
+        .into_iter()
+        .flatten()
         {
             if p.is_relative() {
                 *p = base.join(&*p);
@@ -164,6 +194,8 @@ pub struct Settings {
     pub max_total_mib: usize,
     pub max_mailbox_mib: usize,
     pub mailbox_floor_kib: usize,
+    pub access: AccessMode,
+    pub access_code_file: PathBuf,
 }
 
 impl Settings {
@@ -188,8 +220,34 @@ impl Settings {
             max_total_mib: a.max_total_mib.or(f.max_total_mib).unwrap_or(256),
             max_mailbox_mib: a.max_mailbox_mib.or(f.max_mailbox_mib).unwrap_or(32),
             mailbox_floor_kib: a.mailbox_floor_kib.or(f.mailbox_floor_kib).unwrap_or(32),
+            access: a.access.or(f.access).unwrap_or_default(),
+            access_code_file: a.access_code_file.clone().or(f.access_code_file).unwrap_or_else(|| {
+                config_file
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(default_dir)
+                    .join(ACCESS_CODE_NAME)
+            }),
             config_file,
         })
+    }
+
+    /// The access code of a private relay (`None`: open).
+    pub fn access_code(&self) -> anyhow::Result<Option<sealtor_proto::AccessCode>> {
+        if self.access == AccessMode::Open {
+            return Ok(None);
+        }
+        let path = &self.access_code_file;
+        let text = std::fs::read_to_string(path).with_context(|| {
+            format!(
+                "access = \"code\" but there is no access code in {} yet: run `sealtor-relay code`",
+                path.display()
+            )
+        })?;
+        sealtor_proto::parse_access_code(&text)
+            .map(Some)
+            .with_context(|| format!("{} does not hold an access code", path.display()))
     }
 
     /// Store limits: half the memory goes to mailbox floors.
@@ -204,6 +262,7 @@ impl Settings {
             bail!("mailbox_floor_kib is too large for max_total_mib");
         }
         Ok(Limits {
+            access: self.access_code()?,
             ttl: Duration::from_secs(self.ttl_secs),
             max_total_bytes: total,
             max_mailbox_bytes: self.max_mailbox_mib * 1024 * 1024,
@@ -277,6 +336,29 @@ mod tests {
     }
 
     #[test]
+    fn private_relays_read_their_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_NAME);
+        std::fs::write(&path, "access = \"code\"\n").unwrap();
+        let args = RunArgs {
+            config: Some(path),
+            ..Default::default()
+        };
+        let s = Settings::resolve(&args).unwrap();
+        assert_eq!(s.access, AccessMode::Code);
+        assert_eq!(
+            s.access_code_file,
+            dir.path().join(ACCESS_CODE_NAME),
+            "next to the config"
+        );
+        assert!(s.limits().is_err(), "no code yet");
+        std::fs::write(&s.access_code_file, sealtor_proto::access_code_text(&[3; 16])).unwrap();
+        assert_eq!(s.limits().unwrap().access, Some([3; 16]));
+        std::fs::write(&s.access_code_file, "garbage").unwrap();
+        assert!(s.limits().is_err());
+    }
+
+    #[test]
     fn limits_follow_the_memory_budget() {
         let s = |total, floor| Settings {
             config_file: None,
@@ -290,6 +372,8 @@ mod tests {
             max_total_mib: total,
             max_mailbox_mib: 32,
             mailbox_floor_kib: floor,
+            access: AccessMode::Open,
+            access_code_file: PathBuf::new(),
         };
         let l = s(256, 32).limits().unwrap();
         assert_eq!(l.max_mailboxes, 4096);

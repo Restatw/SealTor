@@ -26,7 +26,9 @@ pub use sealtor_core::{
     PersonaInfo, ProposalInfo, group::Change as GroupChange, group::Policy as GroupPolicy,
 };
 pub use server::serve;
-pub use types::{AppEvent, ContactDeviceInfo, ContactInfo, FileData, Info, MessageInfo, NetStatus, Tagged, TorState};
+pub use types::{
+    AppEvent, ContactDeviceInfo, ContactInfo, FileData, Info, MessageInfo, NetStatus, RelayChoice, Tagged, TorState,
+};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -98,8 +100,13 @@ pub trait Api: Send + Sync {
     async fn promote_to_primary(&self, phrase: &str) -> Result<()>;
 
     async fn relays(&self) -> Result<Vec<String>>;
-    /// `false` if the relay was already in use.
-    async fn add_relay(&self, address: &str) -> Result<bool>;
+    /// `false` if the relay was already in use. A private relay needs its
+    /// access code, which is checked right away.
+    async fn add_relay(&self, address: &str, code: Option<String>) -> Result<bool>;
+    /// A new access code for a private relay that refused ours.
+    async fn set_relay_code(&self, address: &str, code: &str) -> Result<()>;
+    /// Private relays that refused our access code (or want one).
+    async fn refused_relays(&self) -> Result<Vec<String>>;
     /// `false` if the relay was not in use.
     async fn remove_relay(&self, address: &str) -> Result<bool>;
     async fn rotate_routes(&self) -> Result<()>;
@@ -155,7 +162,7 @@ pub trait Accounts: Send + Sync {
     async fn personas(&self) -> Result<Vec<PersonaInfo>>;
     /// Creates a persona and opens it (and starts it, if the network is up),
     /// with mailboxes on `relays`, or on the main account's relays if `None`.
-    async fn create_persona(&self, label: &str, relays: Option<Vec<String>>) -> Result<PersonaInfo>;
+    async fn create_persona(&self, label: &str, relays: Option<Vec<RelayChoice>>) -> Result<PersonaInfo>;
     /// Closes a persona and deletes it with everything in it. `persona` is
     /// its id or label.
     async fn delete_persona(&self, persona: &str) -> Result<PersonaInfo>;

@@ -272,6 +272,15 @@ Content restrictions:
 
 ## 6. Relay limits (defaults)
 
+**Private relays** (`access = "code"`): `MailboxFetch` for a mailbox the relay
+does not hold yet needs a connection that first sent `Access { code }` with the
+relay's 128-bit code (compared in constant time); otherwise, or for a wrong
+code, the relay answers `Error { "access code required or wrong" }` and closes
+the connection. Deposits, fetches of existing mailboxes, acks and closes need
+no code. Clients send their code for a relay before fetching; after a refusal
+they stop using that relay until the user gives a new code. Codes are written
+`sealtor-relay-code1:` + 32 hex digits.
+
 | Item | Value |
 |---|---|
 | Concurrent connections | 1024 |

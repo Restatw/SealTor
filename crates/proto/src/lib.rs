@@ -110,6 +110,46 @@ pub enum Frame {
         secret: FetchSecret,
     },
     MailboxClosed,
+    /// The access code of a private relay, before opening a new mailbox on
+    /// it. A wrong code gets [`ACCESS_REFUSED`] and the connection closes; an
+    /// open relay accepts any.
+    Access {
+        code: AccessCode,
+    },
+    AccessOk,
+}
+
+/// A private relay's access code: 128 random bits, so it cannot be guessed.
+pub type AccessCode = [u8; 16];
+
+/// The reason a private relay gives for a missing or wrong access code.
+pub const ACCESS_REFUSED: &str = "access code required or wrong";
+
+const ACCESS_PREFIX: &str = "sealtor-relay-code1:";
+
+/// An access code as people copy it.
+pub fn access_code_text(code: &AccessCode) -> String {
+    let hex: String = code.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{ACCESS_PREFIX}{hex}")
+}
+
+/// Reads an access code (with or without its prefix, spaces ignored).
+pub fn parse_access_code(text: &str) -> Option<AccessCode> {
+    let t: String = text.split_whitespace().collect();
+    let hex = t.strip_prefix(ACCESS_PREFIX).unwrap_or(&t);
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut code = [0u8; 16];
+    for (i, b) in code.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(code)
+}
+
+/// Compares two access codes in constant time.
+pub fn same_code(a: &AccessCode, b: &AccessCode) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

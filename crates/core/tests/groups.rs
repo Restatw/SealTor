@@ -126,7 +126,11 @@ async fn invite_join_and_talk() {
     assert!(gi.is_some(), "expired far in the future");
     let gi = sealtor_core::group::GroupInvite::decode(&code, 0).unwrap();
     assert_eq!(gi.transport, Transport::Relay);
-    assert_eq!(gi.relays, vec![relay.clone()]);
+    assert_eq!(gi.relays.len(), 1);
+    assert_eq!(
+        (gi.relays[0].address.as_str(), gi.relays[0].code),
+        (relay.as_str(), None)
+    );
     assert!(
         gi.invite.routes.address.is_none(),
         "no onion address in a relay-only group"

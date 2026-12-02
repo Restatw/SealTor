@@ -5,7 +5,7 @@ use crate::wire::{self, ClientFrame, PROTOCOL_VERSION, Reply, Request, ServerFra
 use crate::{
     Accounts, Api, ApiError, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo,
     GroupAction, GroupChange, GroupInfo, GroupTransport, Info, MessageInfo, MotionRequest, NetStatus, OwnDevice,
-    PersonaInfo, ProposalInfo, Result, Tagged,
+    PersonaInfo, ProposalInfo, RelayChoice, Result, Tagged,
 };
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -133,7 +133,7 @@ impl Accounts for RemoteClient {
         self.main().call(Request::Personas).await
     }
 
-    async fn create_persona(&self, label: &str, relays: Option<Vec<String>>) -> Result<PersonaInfo> {
+    async fn create_persona(&self, label: &str, relays: Option<Vec<RelayChoice>>) -> Result<PersonaInfo> {
         self.main()
             .call(Request::CreatePersona {
                 label: label.into(),
@@ -289,11 +289,24 @@ impl Api for RemoteClient {
         self.call(Request::Relays).await
     }
 
-    async fn add_relay(&self, address: &str) -> Result<bool> {
+    async fn add_relay(&self, address: &str, code: Option<String>) -> Result<bool> {
         self.call(Request::AddRelay {
             address: address.into(),
+            code,
         })
         .await
+    }
+
+    async fn set_relay_code(&self, address: &str, code: &str) -> Result<()> {
+        self.call(Request::SetRelayCode {
+            address: address.into(),
+            code: code.into(),
+        })
+        .await
+    }
+
+    async fn refused_relays(&self) -> Result<Vec<String>> {
+        self.call(Request::RefusedRelays).await
     }
 
     async fn remove_relay(&self, address: &str) -> Result<bool> {

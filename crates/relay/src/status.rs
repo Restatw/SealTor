@@ -30,6 +30,12 @@ pub struct Status {
     pub refused_unknown_mailbox: u64,
     pub refused_too_large: u64,
     pub refused_new_mailbox: u64,
+    /// A private relay (new mailboxes need the access code).
+    #[serde(default)]
+    pub private: bool,
+    /// Wrong access codes, and new mailboxes asked for without one.
+    #[serde(default)]
+    pub refused_access: u64,
 }
 
 pub fn unix_now() -> u64 {
@@ -68,6 +74,8 @@ pub async fn current(store: &Shared, address: &str, started_unix: u64) -> Status
         refused_unknown_mailbox: c.unknown_mailbox,
         refused_too_large: c.too_large,
         refused_new_mailbox: c.new_mailbox_refused,
+        private: l.access.is_some(),
+        refused_access: c.access_refused,
     }
 }
 
@@ -99,7 +107,15 @@ fn bar(used: usize, max: usize) -> String {
 pub fn report(s: &Status) -> String {
     let up = span(s.updated_unix.saturating_sub(s.started_unix));
     let mut out = format!("sealtor-relay {} — running, up {up}\n", s.version);
-    out += &format!("address      {}\n", s.address);
+    out += &format!(
+        "address      {}  ({})\n",
+        s.address,
+        if s.private {
+            "private: new mailboxes need the access code"
+        } else {
+            "open"
+        }
+    );
     out += &format!(
         "mailboxes    {} {} / {}  (each keeps {} reserved)\n",
         bar(s.mailboxes, s.max_mailboxes),
@@ -129,6 +145,9 @@ pub fn report(s: &Status) -> String {
         s.refused_too_large,
         s.refused_new_mailbox
     );
+    if s.private {
+        out += &format!("access       {} refused (wrong or missing code)\n", s.refused_access);
+    }
     if s.refused_new_mailbox > 0 || s.refused_relay_full > 0 {
         out += "hint         the relay is full: raise max_total_mib if the machine has memory to spare\n";
     }

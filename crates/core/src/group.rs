@@ -580,6 +580,14 @@ fn check_admin(prev: &Roster, next: &Roster) -> Result<Vec<Change>, GroupError> 
     Ok(changes)
 }
 
+/// A relay an invite suggests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayHint {
+    pub address: String,
+    /// The access code of a private relay.
+    pub code: Option<sealtor_proto::AccessCode>,
+}
+
 /// A group invite (docs/GROUPS.md §7.1), signed by the admin's persona.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupInvite {
@@ -592,8 +600,9 @@ pub struct GroupInvite {
     pub manual: bool,
     /// The group's transport, shown before joining.
     pub transport: Transport,
-    /// Relays the newcomer may use (docs/GROUPS.md §8.2).
-    pub relays: Vec<String>,
+    /// Relays the newcomer may use (docs/GROUPS.md §8.2), with the access
+    /// code of private ones.
+    pub relays: Vec<RelayHint>,
     #[serde(with = "sig_bytes")]
     pub signature: [u8; 64],
 }
@@ -639,7 +648,8 @@ impl GroupInvite {
             || !valid_name(&gi.name, MAX_GROUP_NAME_CHARS)
             || gi.relays.len() > MAX_SUGGESTED_RELAYS
             || gi.relays.iter().any(|r| {
-                r.is_empty() || r.len() > MAX_RELAY_ADDRESS || r.chars().any(|c| c.is_control() || c.is_whitespace())
+                let a = &r.address;
+                a.is_empty() || a.len() > MAX_RELAY_ADDRESS || a.chars().any(|c| c.is_control() || c.is_whitespace())
             })
         {
             return Err(InviteError::Malformed);

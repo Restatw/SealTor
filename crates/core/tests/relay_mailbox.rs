@@ -296,3 +296,83 @@ async fn file_through_a_mailbox_and_back_directly() {
     wait_for(&mut arx, |e| matches!(e, Event::FileComplete { ok: true, .. })).await;
     assert_eq!(alice.file_data(back.message_id).await.unwrap().1, b"thanks");
 }
+
+/// A private relay: mailboxes only with its access code, deposits from anyone.
+#[tokio::test(flavor = "multi_thread")]
+async fn private_relays_want_their_access_code() {
+    use sealtor_core::CoreError;
+    let code = [7u8; 16];
+    let text = sealtor_proto::access_code_text(&code);
+    let addr = free_port().await;
+    let start = |access: [u8; 16]| {
+        let addr = addr.clone();
+        async move {
+            let listener = TcpTransport::new(&addr, None).listen(&[0; 32]).await.unwrap();
+            let store = sealtor_relay::new_store(sealtor_relay::Limits {
+                access: Some(access),
+                ..Default::default()
+            });
+            tokio::spawn(sealtor_relay::serve(listener, store)).abort_handle()
+        }
+    };
+    let relay = start(code).await;
+    let (da, dc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (alice, _arx) = make(da.path(), "alice", Mode::Full);
+    let (carol, mut crx) = make(dc.path(), "carol", Mode::Mobile);
+    alice.start().await.unwrap();
+
+    // Without a code: refused once, reported, then left alone.
+    carol.add_relay(&addr).await.unwrap();
+    let _ = carol.fetch_once(Duration::from_secs(10)).await;
+    let ev = wait_for(&mut crx, |e| matches!(e, Event::RelayAccessRefused { .. })).await;
+    assert!(matches!(ev, Event::RelayAccessRefused { had_code: false, .. }));
+    assert_eq!(carol.refused_relays(), vec![addr.clone()]);
+    carol.remove_relay(&addr).await.unwrap();
+
+    // A wrong code: the relay is not added.
+    let wrong = sealtor_proto::access_code_text(&[8; 16]);
+    assert!(matches!(
+        carol.add_relay_with_code(&addr, Some(&wrong)).await,
+        Err(CoreError::AccessRefused(_))
+    ));
+    assert!(carol.relays().is_empty());
+    assert!(matches!(
+        carol.add_relay_with_code(&addr, Some("not a code")).await,
+        Err(CoreError::BadAccessCode)
+    ));
+
+    // The right code: a mailbox, and alice (no code) deposits into it.
+    assert!(carol.add_relay_with_code(&addr, Some(&text)).await.unwrap());
+    assert!(carol.refused_relays().is_empty());
+    alice
+        .add_contact(&carol.invite().await.unwrap(), "carol")
+        .await
+        .unwrap();
+    alice.send("carol", "through a private relay").await.unwrap();
+    let mut got = 0;
+    for _ in 0..50 {
+        got += carol.fetch_once(Duration::from_secs(10)).await.unwrap();
+        if got > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(got, 1);
+
+    // The operator changes the code and the relay restarts: the old code is refused…
+    relay.abort();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let new = [9u8; 16];
+    let _relay = start(new).await;
+    let _ = carol.fetch_once(Duration::from_secs(10)).await;
+    let ev = wait_for(&mut crx, |e| matches!(e, Event::RelayAccessRefused { .. })).await;
+    assert!(matches!(ev, Event::RelayAccessRefused { had_code: true, .. }));
+    // …until the user gives the new one.
+    carol
+        .set_relay_code(&addr, &sealtor_proto::access_code_text(&new))
+        .await
+        .unwrap();
+    assert!(carol.refused_relays().is_empty());
+    carol.fetch_once(Duration::from_secs(10)).await.unwrap();
+    assert!(carol.refused_relays().is_empty());
+}
