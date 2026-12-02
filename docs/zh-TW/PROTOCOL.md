@@ -121,6 +121,10 @@ Content =
   FileChunk { file_id, index: u32, data }   寄件帳號某個檔案的第 [index × 48 KiB, …) 位元組
   FastOffer(FastOffer)                      ┐ 快速通道協商（FAST_PATH.md）；只限聯絡人之間，
   FastAnswer(FastAnswer)                    ┘ 自己的裝置之間不使用
+  PersonaAdd { persona_id, account, label } ┐
+  PersonaLinkCode { persona_id, code }      │ 虛擬身分（GROUPS.md §3）；只限主帳號自己的裝置之間，
+  PersonaRemoved { persona_id }             │ 虛擬身分帳號內一律不用
+  PersonaHello                              ┘
 FastOffer   { session: [u8;16], cert: QUIC 憑證的 SHA-256, candidates: [FastCandidate]（≤ 16）, expires_ms }
 FastAnswer  { session, cert: Option<…>（None = 拒絕）, candidates: [FastCandidate] }
 FastCandidate { path: lan|upnp|direct|relayed, addr: "ip:port"（≤ 64 位元組；`lan` 必須是私有或 loopback IPv4） }
@@ -197,7 +201,8 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
 - `File` / `SentFile`：`size` ≤ 16 MiB、`chunks` = ⌈size / 48 KiB⌉、`name` 已是乾淨的名稱（§2.4）；同一檔案不可已有描述；
 - `FileChunk`：不可為空、≤ 48 KiB、`index` < 342；已知描述時，`index` < `chunks` 且長度必須剛好等於該塊應有的長度；
 - `DeviceList` 的 account_pub 必須等於寄件帳號公鑰且簽章有效；
-- `Link` 走 §4.2，出現在這裡一律拒收。
+- `Link` 走 §4.2，出現在這裡一律拒收；
+- `PersonaAdd`、`PersonaLinkCode`、`PersonaRemoved`、`PersonaHello` 只能來自自己的裝置，而且本帳號不能是虛擬身分；`PersonaAdd.label` 為 1–32 個字元，不含控制字元、前後沒有空白；`PersonaLinkCode.code` 最多 8 KiB。
 
 ### 4.4 套用（同一交易內）
 1. 陌生帳號：建立聯絡人（名稱取自裝置名稱，只留英數與 `-_`、最長 32 字，重名加後綴）。
@@ -207,11 +212,16 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
    - `DeviceList`：`apply_device_list`，若自己帳號的新清單不含本裝置，發出「本裝置已被移除」事件；
    - `Contact`：合併——帳號公鑰前 16 位元組須等於 `account`，裝置須通過 bundle 簽章、屬於該帳號且在清單上；新認識的裝置會收到我們的自我介紹；
    - `ContactRemoved`：刪除該聯絡人，並輪換自己的路由（§5）；
+   - `PersonaAdd`：若尚未知道這個虛擬身分，就記錄下來（新的隨機資料庫金鑰、之後要連結進去的帳號、寄件裝置；名稱已被使用時加上 ` 2`、` 3`…）。負責開啟虛擬身分的程式接著建立它的資料庫、開啟它，並從它產生一組 `PersonaLinkCode` 寄給寄件裝置（7 天內有效，永不顯示）；
+   - `PersonaLinkCode`：只接受本機建立、且未刪除的虛擬身分；連結碼暫存在記憶體，由負責開啟虛擬身分的程式用一般的連結流程（§4.2）輸入該虛擬身分；
+   - `PersonaRemoved`：把虛擬身分標記為已刪除，關閉後清除（最晚在下次啟動時）；
+   - `PersonaHello`：對本機建立的每個虛擬身分，各寄一則 `PersonaAdd` 給寄件裝置；
    - `File` / `SentFile`：存描述（先前收到、超出 `chunks` 的區塊會刪除）；`FileChunk`：存區塊。
 4. 存 Olm session（與更新後的 Olm account），存訊息（`SentText` 與 `SentFile` 存成該對話中的「我送出的」訊息；`FileChunk` 只存訊息本身、不存資料，用來辨認重送）。
    若這則訊息讓某個檔案到齊，就檢查雜湊並回報完整或損壞。
 5. 若寄件裝置原本未知：回送我們的路由（同時確認 session）。
 6. 若聯絡人（非自己帳號）的裝置集合有變：把該聯絡人同步給自己的其他裝置。
+7. 剛被連結（§4.2）進主帳號的裝置，會寄 `PersonaHello` 給該帳號的其他裝置。
 
 ---
 

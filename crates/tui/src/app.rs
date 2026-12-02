@@ -425,6 +425,21 @@ impl App {
                 }
                 contacts_changed = true;
             }
+            Event::PersonaAdded { label, .. } => {
+                let label = clean(&label);
+                self.note(tr!(
+                    "你的其他裝置建立了虛擬身分「{label}」，已加到本機，正在連結",
+                    "your other device made the persona \"{label}\"; added here, linking"
+                ));
+            }
+            Event::PersonaRemoved { label, .. } => {
+                let label = clean(&label);
+                self.note(tr!(
+                    "虛擬身分「{label}」已在你的其他裝置上刪除，本機也一併刪除",
+                    "the persona \"{label}\" was deleted on your other device, and here too"
+                ));
+            }
+            Event::PersonaLinkRequested { .. } => {}
             Event::Linked { account } => {
                 self.note(tr!(
                     "本機已加入帳號 {account}，聯絡人與裝置同步中",

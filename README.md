@@ -150,7 +150,7 @@ It is the base of group chats ([docs/GROUPS.md](docs/GROUPS.md)), and works for 
 
 A persona uses relay mailboxes only and never the fast path. It has its own Tor circuits, fetches on its own random schedule, delays what it sends by a random few seconds and shows others only whole minutes, so a relay cannot tie personas together by timing as easily.
 The daemon and the TUI keep every persona online; messages for the account you are not looking at show up as a count in the header.
-Not yet: using a persona on your other devices.
+A persona made on one of your devices appears on the others by itself (they must run the daemon or the TUI), and deleting it on one deletes it everywhere.
 
 ### Run a relay
 

@@ -205,6 +205,23 @@ pub enum Event {
         account: String,
     },
     Warning(String),
+    /// Another of our devices made a persona, and it was added here. It still
+    /// has to be opened, and linked into the persona's account by its creator.
+    PersonaAdded {
+        id: String,
+        label: String,
+    },
+    /// A device that added one of our personas sent a link code for it; take
+    /// it with [`Core::take_persona_link_codes`].
+    PersonaLinkRequested {
+        id: String,
+    },
+    /// A persona was deleted on another device: close it, then call
+    /// [`Core::forget_persona`].
+    PersonaRemoved {
+        id: String,
+        label: String,
+    },
     /// A fast path to a contact opened, closed, was declined or failed.
     FastPath {
         contact: String,
@@ -340,6 +357,8 @@ pub(crate) struct Inner {
     pub relay_status: Mutex<std::collections::HashMap<String, bool>>,
     /// Fast path sessions and negotiation (`fast`).
     pub fast: fast::Fast,
+    /// Link codes other devices sent for our personas, until taken.
+    pub persona_codes: Mutex<std::collections::HashMap<[u8; 16], Vec<String>>>,
 }
 
 impl Inner {
@@ -606,7 +625,7 @@ impl Core {
     }
 
     pub fn init_with_kdf(data_dir: &Path, secret: &DbSecret, device_name: &str, kdf: KdfParams) -> Result<()> {
-        Self::create(data_dir, secret, device_name, kdf, AccountKey::generate(), None, false)
+        Self::create(data_dir, secret, device_name, kdf, AccountKey::generate(), None, false).map(|_| ())
     }
 
     /// Restores an account on a new device from its 24-word recovery phrase
@@ -623,7 +642,7 @@ impl Core {
     ) -> Result<()> {
         let account = AccountKey::from_phrase(phrase)?;
         // Earlier lists count up from 1; a wall-clock version beats all of them.
-        Self::create(data_dir, secret, device_name, kdf, account, Some(now_ms()), false)
+        Self::create(data_dir, secret, device_name, kdf, account, Some(now_ms()), false).map(|_| ())
     }
 
     fn create(
@@ -634,7 +653,7 @@ impl Core {
         account: AccountKey,
         list_version: Option<u64>,
         persona: bool,
-    ) -> Result<()> {
+    ) -> Result<[u8; 16]> {
         if Self::is_initialized(data_dir) {
             return Err(StorageError::AlreadyInitialized.into());
         }
@@ -671,7 +690,7 @@ impl Core {
             store.ensure_self(&account.id(), now)?;
             store.set_device_list(&account.id(), version, &list.to_bytes()?)?;
         }
-        Ok(())
+        Ok(account.id())
     }
 
     /// Opens an initialized database. Does not touch the network until [`Core::start`].
@@ -754,6 +773,7 @@ impl Core {
             mailbox_run: tokio::sync::Mutex::new(()),
             relay_status: Mutex::new(Default::default()),
             fast: fast::Fast::new(),
+            persona_codes: Mutex::new(Default::default()),
         });
         Ok((
             Self {
@@ -999,6 +1019,10 @@ impl Core {
     /// account this device should join (valid [`LINK_TTL_MS`]). Networking must
     /// be running so the primary's answer can arrive; [`Event::Linked`] follows.
     pub async fn link_code(&self) -> Result<String> {
+        self.link_code_valid_for(LINK_TTL_MS).await
+    }
+
+    pub(crate) async fn link_code_valid_for(&self, ttl_ms: u64) -> Result<String> {
         let mut token = [0u8; 16];
         rand_core::OsRng.fill_bytes(&mut token);
         let bundle = self.inner.me().bundle.clone();
@@ -1011,7 +1035,7 @@ impl Core {
                 if routes.address.is_none() && routes.mailboxes.is_empty() {
                     return Err(CoreError::NoRoute);
                 }
-                s.set_link_token(Some((&token, now_ms() + LINK_TTL_MS)))?;
+                s.set_link_token(Some((&token, now_ms() + ttl_ms)))?;
                 Ok(LinkRequest { bundle, token, routes }.encode())
             })
             .await

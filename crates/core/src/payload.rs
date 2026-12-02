@@ -102,6 +102,25 @@ pub(crate) enum Content {
     FastOffer(FastOffer),
     /// Reply to one offer: our certificate and addresses, or a decline.
     FastAnswer(FastAnswer),
+    // ---- personas (docs/GROUPS.md §3), between devices of a main account only ----
+    /// "Add this persona too": sent by the device that created it.
+    PersonaAdd {
+        persona_id: [u8; 16],
+        /// The persona's account, which the new copy will be linked into.
+        account: AccountId,
+        label: String,
+    },
+    /// The answer to `PersonaAdd`: a link code for the creator to enter.
+    PersonaLinkCode {
+        persona_id: [u8; 16],
+        code: String,
+    },
+    /// The persona was deleted: delete it here too.
+    PersonaRemoved {
+        persona_id: [u8; 16],
+    },
+    /// Sent by a newly linked device: "add your personas here too".
+    PersonaHello,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

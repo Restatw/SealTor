@@ -480,7 +480,10 @@ pub async fn persona(accounts: &dyn Accounts, current: Option<&str>, rest: &str)
                 ));
             }
             if current == Some(p.id.as_str()) {
-                out.push(Out::Switch(None));
+                bail!(trs!(
+                    "這是目前使用中的虛擬身分：先用 /persona use main 切換出去，再刪除",
+                    "this persona is in use: switch away first (/persona use main), then delete it"
+                ));
             }
             accounts.delete_persona(&p.id).await?;
             lines.push(ok(tr!("已刪除虛擬身分「{label}」", "deleted persona \"{label}\"")));

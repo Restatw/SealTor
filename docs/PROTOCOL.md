@@ -127,6 +127,10 @@ Content =
   FileChunk { file_id, index: u32, data }   bytes [index × 48 KiB, …) of a file of the sender's account
   FastOffer(FastOffer)                      ┐ fast path negotiation (FAST_PATH.md); contacts only,
   FastAnswer(FastAnswer)                    ┘ never between own devices
+  PersonaAdd { persona_id, account, label } ┐
+  PersonaLinkCode { persona_id, code }      │ personas (GROUPS.md §3); only between devices
+  PersonaRemoved { persona_id }             │ of a main account, never in a persona
+  PersonaHello                              ┘
 FastOffer   { session: [u8;16], cert: SHA-256 of the QUIC certificate, candidates: [FastCandidate] (≤ 16), expires_ms }
 FastAnswer  { session, cert: Option<…> (None = declined), candidates: [FastCandidate] }
 FastCandidate { path: lan|upnp|direct|relayed, addr: "ip:port" (≤ 64 bytes; `lan` must be a private or loopback IPv4) }
@@ -217,7 +221,8 @@ Content restrictions:
 - `File` / `SentFile`: `size` ≤ 16 MiB, `chunks` = ⌈size / 48 KiB⌉, `name` already clean (§2.4); no earlier description of the same file;
 - `FileChunk`: non-empty, ≤ 48 KiB, `index` < 342; once the description is known, `index` < `chunks` and the length is exactly that chunk's;
 - `DeviceList`: its account_pub must equal the sender account key and its signature must be valid;
-- `Link` is handled by §4.2 and always refused here.
+- `Link` is handled by §4.2 and always refused here;
+- `PersonaAdd`, `PersonaLinkCode`, `PersonaRemoved`, `PersonaHello` only from our own devices and only when this account is not a persona; `PersonaAdd.label` 1–32 characters without control characters or surrounding spaces; `PersonaLinkCode.code` at most 8 KiB.
 
 ### 4.4 Applying (in the same transaction)
 1. Unknown account: create the contact (name taken from the device name, keeping only alphanumerics and `-_`, at most 32 characters, with a suffix on collisions).
@@ -227,11 +232,16 @@ Content restrictions:
    - `DeviceList`: `apply_device_list`; if a new list of our own account no longer contains this device, emit a "this device was removed" event;
    - `Contact`: merge — the first 16 bytes of the account key must equal `account`; devices must pass the bundle signature check, belong to that account and be on its list; newly learned devices receive our introduction;
    - `ContactRemoved`: delete that contact and rotate our own routes (§5);
+   - `PersonaAdd`: unless the persona is known, record it (a new random database key, the account it will be linked into, the sending device; the label gets ` 2`, ` 3`, … if taken). Whoever opens the personas then creates its database, opens it and sends the sending device a `PersonaLinkCode` from it, valid 7 days and never shown;
+   - `PersonaLinkCode`: only for a persona created on this device and not deleted; the code is kept in memory for whoever opens the personas, which enters it into the persona with the ordinary link flow (§4.2);
+   - `PersonaRemoved`: mark the persona deleted; it is erased once closed (at the latest on the next start);
+   - `PersonaHello`: send the sending device a `PersonaAdd` for every persona created on this device;
    - `File` / `SentFile`: store the description (chunks stored earlier beyond `chunks` are dropped); `FileChunk`: store the chunk.
 4. Store the Olm session (and the updated Olm account) and the message (`SentText` and `SentFile` are stored as messages "sent by me" in that conversation; a `FileChunk` is stored without its data, only to recognize redeliveries).
    If this completed a file, check its hash and report it complete or corrupt.
 5. If the sender device was previously unknown: send back our routes (this also confirms the session).
 6. If the device set of a contact (not our own account) changed: sync that contact to our other devices.
+7. A device that has just been linked (§4.2) into a main account sends `PersonaHello` to the account's other devices.
 
 ---
 

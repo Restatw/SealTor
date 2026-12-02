@@ -214,7 +214,11 @@ pub const MIGRATIONS: &[&str] = &[
         persona_id      BLOB PRIMARY KEY,   -- 16 random bytes; its directory is the hex form
         label           TEXT NOT NULL UNIQUE,
         db_key          BLOB NOT NULL,      -- 32 bytes
-        created_at_ms   INTEGER NOT NULL
+        created_at_ms   INTEGER NOT NULL,
+        account_id      BLOB NOT NULL,      -- the persona's account (on other devices: once linked)
+        origin          INTEGER NOT NULL,   -- created on this device, which links the others
+        requested_by    BLOB,               -- own device that asked us to add it (sends it our link code)
+        removed         INTEGER NOT NULL DEFAULT 0  -- deleted on another device; erased when closed
     );
     "#,
 ];

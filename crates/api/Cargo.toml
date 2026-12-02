@@ -35,6 +35,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+sealtor-relay.workspace = true
 sealtor-transport.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

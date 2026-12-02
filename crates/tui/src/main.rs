@@ -24,8 +24,8 @@ use ratatui::crossterm::event::{
     KeyEventKind, MouseButton, MouseEventKind,
 };
 use ratatui::crossterm::execute;
-use sealtor_api::{Accounts, Api, Local, Profiles, RemoteClient, Tagged, ipc};
-use sealtor_core::{Core, CoreConfig, Mode};
+use sealtor_api::{Accounts, Api, AppEvent, Local, Profiles, RemoteClient, Tagged, ipc};
+use sealtor_core::{Core, CoreConfig, Event, Mode};
 use sealtor_transport::LazyTransport;
 use std::io::Write;
 use std::path::PathBuf;
@@ -93,6 +93,7 @@ enum Msg {
     /// A background command finished.
     Done(Result<Vec<Out>>),
     Contacts(Vec<String>),
+    Personas(Vec<sealtor_api::PersonaInfo>),
     /// The relays of the account now shown, and their reachability.
     Relays(std::collections::BTreeMap<String, bool>),
     /// The daemon we were attached to went away.
@@ -363,8 +364,23 @@ async fn ui_loop(
             },
             Msg::Term(_) => {}
             Msg::App(ev) => {
+                let persona_sync = match &ev.event {
+                    AppEvent::Core(Event::PersonaAdded { .. }) => Some(None),
+                    AppEvent::Core(Event::PersonaRemoved { id, .. }) => Some(Some(id.clone())),
+                    _ => None,
+                };
                 if app.tagged(ev) {
                     refresh_contacts(api, tx);
+                }
+                if let Some(removed) = persona_sync {
+                    // Deleted elsewhere while shown: back to the main account.
+                    if removed.is_some() && app.persona.as_ref().map(|p| &p.id) == removed.as_ref() {
+                        *api = accounts.account(None)?;
+                        app.switch(None);
+                        refresh_contacts(api, tx);
+                        refresh_relays(api, tx);
+                    }
+                    refresh_personas(accounts, tx);
                 }
             }
             Msg::Done(res) => {
@@ -391,6 +407,7 @@ async fn ui_loop(
             }
             Msg::Contacts(c) => app.apply(Out::Contacts(c)),
             Msg::Relays(r) => app.net.relays = r,
+            Msg::Personas(p) => app.personas = p,
             Msg::Disconnected => {
                 if app.daemon == Some(true) {
                     app.daemon = Some(false);
@@ -439,6 +456,15 @@ fn copy_to_clipboard(text: &str) {
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b]52;c;{b64}\x07");
     let _ = out.flush();
+}
+
+fn refresh_personas(accounts: &Arc<dyn Accounts>, tx: &mpsc::UnboundedSender<Msg>) {
+    let (accounts, tx) = (accounts.clone(), tx.clone());
+    tokio::spawn(async move {
+        if let Ok(p) = accounts.personas().await {
+            let _ = tx.send(Msg::Personas(p));
+        }
+    });
 }
 
 fn refresh_relays(api: &Arc<dyn Api>, tx: &mpsc::UnboundedSender<Msg>) {

@@ -4389,6 +4389,7 @@ dependencies = [
  "hex",
  "libc",
  "sealtor-core",
+ "sealtor-relay",
  "sealtor-transport",
  "serde",
  "serde_json",

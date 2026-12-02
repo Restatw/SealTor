@@ -295,6 +295,15 @@ pub struct PersonaRow {
     pub label: String,
     pub db_key: Zeroizing<[u8; 32]>,
     pub created_at_ms: u64,
+    /// The persona's account. On a device that did not create it, the copy
+    /// here is a separate account until the creator links it.
+    pub account_id: Id16,
+    /// Created on this device.
+    pub origin: bool,
+    /// The own device that asked this one to add the persona.
+    pub requested_by: Option<Id16>,
+    /// Deleted on another device; erased here once it is closed.
+    pub removed: bool,
 }
 
 fn id16(v: Vec<u8>) -> Result<Id16> {
@@ -586,31 +595,46 @@ impl Store {
         Ok(())
     }
 
-    /// Records a persona. Fails if the label is taken.
+    /// Records a persona. Fails if the id or the label is taken.
     pub fn add_persona(&self, p: &PersonaRow) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO personas (persona_id, label, db_key, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
-            params![&p.persona_id[..], p.label, &p.db_key[..], p.created_at_ms as i64],
+            "INSERT INTO personas (persona_id, label, db_key, created_at_ms, account_id, origin, requested_by, removed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &p.persona_id[..],
+                p.label,
+                &p.db_key[..],
+                p.created_at_ms as i64,
+                &p.account_id[..],
+                p.origin as i64,
+                p.requested_by.as_ref().map(|d| d.to_vec()),
+                p.removed as i64
+            ],
         )?;
         Ok(())
     }
 
-    /// All personas, oldest first.
+    /// All personas (removed ones included), oldest first.
     pub fn personas(&self) -> Result<Vec<PersonaRow>> {
-        let mut q = self
-            .conn
-            .prepare("SELECT persona_id, label, db_key, created_at_ms FROM personas ORDER BY created_at_ms, label")?;
+        let mut q = self.conn.prepare(
+            "SELECT persona_id, label, db_key, created_at_ms, account_id, origin, requested_by, removed
+             FROM personas ORDER BY created_at_ms, label",
+        )?;
         let rows = q.query_map([], |r| {
             Ok((
                 r.get::<_, Vec<u8>>(0)?,
                 r.get::<_, String>(1)?,
                 Zeroizing::new(r.get::<_, Vec<u8>>(2)?),
                 r.get::<_, i64>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<Vec<u8>>>(6)?,
+                r.get::<_, i64>(7)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, label, key, created) = row?;
+            let (id, label, key, created, account, origin, requested_by, removed) = row?;
             let key: [u8; 32] = key
                 .as_slice()
                 .try_into()
@@ -620,9 +644,21 @@ impl Store {
                 label,
                 db_key: Zeroizing::new(key),
                 created_at_ms: created as u64,
+                account_id: id16(account)?,
+                origin: origin != 0,
+                requested_by: requested_by.map(id16).transpose()?,
+                removed: removed != 0,
             });
         }
         Ok(out)
+    }
+
+    /// Marks a persona as deleted on another device. Returns whether it existed.
+    pub fn set_persona_removed(&self, persona_id: &Id16) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE personas SET removed = 1 WHERE persona_id = ?1",
+            [&persona_id[..]],
+        )? > 0)
     }
 
     /// Forgets a persona. Returns whether it existed.
@@ -1774,14 +1810,20 @@ mod tests {
             label: label.into(),
             db_key: Zeroizing::new([id; 32]),
             created_at_ms: t,
+            account_id: [id + 100; 16],
+            origin: id == 1,
+            requested_by: (id == 2).then_some([7; 16]),
+            removed: false,
         };
         s.add_persona(&row(1, "work", 5)).unwrap();
         s.add_persona(&row(2, "club", 9)).unwrap();
         assert!(s.add_persona(&row(3, "work", 10)).is_err(), "labels are unique");
         assert_eq!(s.personas().unwrap(), vec![row(1, "work", 5), row(2, "club", 9)]);
+        assert!(s.set_persona_removed(&[2; 16]).unwrap());
+        assert!(s.personas().unwrap()[1].removed);
         assert!(s.remove_persona(&[1; 16]).unwrap());
         assert!(!s.remove_persona(&[1; 16]).unwrap());
-        assert_eq!(s.personas().unwrap(), vec![row(2, "club", 9)]);
+        assert_eq!(s.personas().unwrap()[0].persona_id, [2; 16]);
     }
 
     #[test]

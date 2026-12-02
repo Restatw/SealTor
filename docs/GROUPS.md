@@ -257,7 +257,7 @@ Every member is already a contact of every other member. So any member can start
 
 | Phase | Scope |
 |---|---|
-| 1 | Personas: several profiles in one daemon, switching in the TUI, persona lanes, schedules, coarse clock and neutral device names, adding personas to the user's other devices, deletion. **Done except adding personas to the user's other devices.** |
+| 1 | Personas: several profiles in one daemon, switching in the TUI, persona lanes, schedules, coarse clock and neutral device names, adding personas to the user's other devices, deletion. **Done.** |
 | 2 | Groups with text: invites (`Auto`/`Manual`, `max_uses`), roster with admins and ranks, `Welcome` and automatic sessions, sending to everyone with random delays, muting, suspending and leaving, catching up on missed rosters, split detection, name fingerprints. Up to 50 members. |
 | 3 | Votes, vetoes and freezing, appeals of suspensions, files in groups, local block, gap detection, a new group with the same members. |
 | Later | Named personas shared by several groups; private messages between members; larger groups (Sender Keys or MLS). |

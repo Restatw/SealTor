@@ -637,6 +637,18 @@ fn accept(
         Content::FastOffer(_) | Content::FastAnswer(_) if is_self => refuse!("fast path between own devices"),
         Content::FastOffer(o) if !crate::fast::valid_offer(o) => refuse!("invalid fast path offer"),
         Content::FastAnswer(a) if !crate::fast::valid_answer(a) => refuse!("invalid fast path answer"),
+        Content::PersonaAdd { .. }
+        | Content::PersonaLinkCode { .. }
+        | Content::PersonaRemoved { .. }
+        | Content::PersonaHello
+            if !is_self || inner.persona =>
+        {
+            refuse!("persona sync outside the devices of a main account")
+        }
+        Content::PersonaAdd { label, .. } if !crate::persona::valid_label(label) => refuse!("invalid persona label"),
+        Content::PersonaLinkCode { code, .. } if code.len() > crate::persona::MAX_LINK_CODE => {
+            refuse!("persona link code too long")
+        }
         _ => {}
     }
 
@@ -700,6 +712,16 @@ fn accept(
             device: sender,
             answer: answer.clone(),
         }),
+        Content::PersonaAdd {
+            persona_id,
+            account: persona_account,
+            label,
+        } => crate::persona::on_add(s, *persona_id, *persona_account, label, sender, now, &mut events)?,
+        Content::PersonaLinkCode { persona_id, code } => {
+            crate::persona::on_link_code(s, inner, *persona_id, code, &mut events)?
+        }
+        Content::PersonaRemoved { persona_id } => crate::persona::on_removed(s, *persona_id, &mut events)?,
+        Content::PersonaHello => crate::persona::on_hello(s, inner, sender, now)?,
         Content::Text(_) | Content::SentText { .. } | Content::Link(_) => {}
     }
     s.save_olm_session(&sender, &d.session.session_id(), &d.session.to_pickle()?, now)?;
@@ -977,6 +999,10 @@ fn accept_link(
         primary: false,
     }));
     queue_routes(s, inner, &account, &devices, now)?;
+    if !inner.persona {
+        // A new device of a main account asks for the personas to add.
+        queue_control(s, inner, &account, &devices, &Content::PersonaHello, now)?;
+    }
     Ok(Ok(Opened::Accepted {
         events: vec![Event::Linked {
             account: hex::encode(account),

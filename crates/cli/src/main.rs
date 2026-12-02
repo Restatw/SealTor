@@ -444,6 +444,15 @@ fn print_event(ev: Event) {
             }
         }
         Event::Warning(w) => println!("! {w}"),
+        // Personas are opened by the daemon and the TUI, not by this REPL.
+        Event::PersonaAdded { label, .. } => println!(
+            "* persona \"{}\" was added on another device (open it in the TUI or the daemon)",
+            clean(&label)
+        ),
+        Event::PersonaRemoved { label, .. } => {
+            println!("* persona \"{}\" was deleted on another device", clean(&label))
+        }
+        Event::PersonaLinkRequested { .. } => {}
         Event::FastPath { contact, state } => {
             let c = clean(&contact);
             match state {

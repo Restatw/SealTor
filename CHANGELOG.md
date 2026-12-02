@@ -22,7 +22,7 @@ break compatibility).
 - Relay: a warning when the state directory is not on a RAM-backed filesystem; logs without colour codes when not on a terminal (journald).
 - Personas, the first phase of group chats ([docs/GROUPS.md](docs/GROUPS.md) §3): separate accounts on the same device, with their own keys, contacts, messages and relay mailboxes, which nobody can link to your main account by any identifier. `/persona new <label>`, `/persona use <label|main>` and `/persona delete <label>` in the TUI; the daemon and the TUI open them all, and messages for an account not shown are counted in the header.
   A persona uses relay mailboxes only (on your main account's relays), never the fast path, deposits over Tor circuits of its own, fetches every 1–3 minutes on its own random schedule, waits a random 0–30 s before each copy it sends, shows others only whole minutes and calls its device `device`. Its database key is kept in the main account's database (schema v12).
-  Not yet: using a persona on your other devices.
+  Personas follow your devices: one made (or deleted) on one device is added to (or deleted from) the others, which join its account through the ordinary link flow, without any code to type. A newly linked device gets the existing ones.
 
 ### Fixed
 
