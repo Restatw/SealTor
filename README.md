@@ -177,8 +177,8 @@ A group's transport is chosen when it is made: **relay** (members never see when
 
 ```sh
 sudo sealtor-relay init        # onion key, /etc/sealtor-relay/relay.toml, and a hardened systemd service
-sudo sealtor-relay status      # address, mailboxes, memory use, refusals
-sudo sealtor-relay monitor     # live dashboard (r: reload config, q: quit)
+sudo sealtor-relay status      # address, health, memory use, refusals, warnings
+sudo sealtor-relay monitor     # the management screen (below)
 sudo sealtor-relay reload      # apply edited limits in relay.toml without a restart (or: systemctl reload sealtor-relay)
 journalctl -u sealtor-relay -f
 ```
@@ -190,7 +190,19 @@ Without root it only writes the key and config to `~/.config/sealtor-relay`; sta
 Mailboxes live in memory only; nothing is written to disk. Settings are in `relay.toml` (the command line wins, see `sealtor-relay run --help`):
 `max_total_mib` (default 256) — half is reserved so that every mailbox can always hold `mailbox_floor_kib` (default 32), which also sets how many mailboxes the relay accepts; one mailbox holds at most `max_mailbox_mib` (default 32).
 Without a subcommand the relay runs with the given options, as before (used by the Docker image).
-`status`, `monitor` and `reload` talk to the running relay through `admin.sock` in its state directory: a Unix socket only the relay's user and root can open, never reachable over the network, answering with aggregate numbers only (never a mailbox id).
+`status`, `monitor` and `reload` talk to the running relay through `admin.sock` in its state directory: a Unix socket only the relay's user and root can open, never reachable over the network, answering with aggregate numbers only (never a mailbox id). To manage a relay on a server, run them there: `ssh -t server sudo sealtor-relay monitor`.
+
+`monitor` has five tabs (keys `1`–`5`):
+
+| Tab | Shows | Keys |
+|---|---|---|
+| Overview | health (onion service, reachable from outside, access), warnings (no tmpfs, swap, nearly full, refusals), use, the day's activity | `t` self-test, `a` copy the address |
+| Traffic | deposits, fetches, refusals and connections, five minutes at a time | `h` last hour / last day |
+| Settings | the limits, running and in `relay.toml`, and what needs a restart | `↑↓` `Enter`: change one in the file and reload |
+| Access | open or private, the access code, wrong codes | `p` private/open, `n` new code, `v` show, `c` copy (asks first) |
+| Log | recent warnings and notices | `↑↓` `PgUp` `PgDn` |
+
+The **self-test** goes out through Tor and back to the relay's own address on a fresh circuit, the way clients reach it, and asks something that changes nothing. The relay keeps the traffic history (24 hours, five-minute steps) and the last 200 log lines in memory only. Changes to `relay.toml` keep its comments, and are checked as the relay would read them before the file is replaced.
 
 **A private relay** opens mailboxes only for people with its access code (anyone can still deposit into a mailbox that exists, or contacts could not write to its owner):
 

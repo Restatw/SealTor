@@ -4520,6 +4520,8 @@ name = "sealtor-relay"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "base64",
  "clap",
  "hex",
  "libc",
@@ -4532,6 +4534,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "toml_edit 0.22.27",
  "tracing",
  "tracing-subscriber",
  "zeroize",

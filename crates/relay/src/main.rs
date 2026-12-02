@@ -10,7 +10,11 @@
 
 mod admin;
 mod config;
+mod edit;
+mod history;
+mod logring;
 mod monitor;
+mod probe;
 mod setup;
 mod status;
 
@@ -18,7 +22,7 @@ use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 use config::{RunArgs, Settings, TransportKind, on_ram_fs};
 use sealtor_relay::{housekeeping, new_store, serve};
-use sealtor_transport::{ServiceKey, TcpTransport, Transport};
+use sealtor_transport::{Address, BoxStream, Listener, ServiceHealth, ServiceKey, TcpTransport, Transport};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -78,39 +82,25 @@ struct CodeArgs {
 
 /// `sealtor-relay code`.
 fn access_code(a: CodeArgs) -> anyhow::Result<()> {
-    use rand_core::RngCore;
     let s = Settings::resolve(&RunArgs {
         config: a.config,
         ..Default::default()
     })?;
-    let path = &s.access_code_file;
-    let existing = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| sealtor_proto::parse_access_code(&t));
-    let code = match existing {
-        Some(c) if !a.rotate => c,
-        _ => {
-            let mut c = [0u8; 16];
-            rand_core::OsRng.fill_bytes(&mut c);
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            write_private(path, &sealtor_proto::access_code_text(&c))?;
-            eprintln!("* wrote a new access code to {}", path.display());
-            c
-        }
-    };
+    let (code, made) = edit::ensure_code(&s.access_code_file, a.rotate)?;
+    if made {
+        eprintln!("* wrote a new access code to {}", s.access_code_file.display());
+    }
     println!("{}", sealtor_proto::access_code_text(&code));
     if s.access == config::AccessMode::Open {
         eprintln!("* the relay is open: set access = \"code\" in relay.toml, then `sealtor-relay reload`");
-    } else if a.rotate || existing.is_none() {
+    } else if made {
         eprintln!("* run `sealtor-relay reload` to use it (mailboxes already open keep working)");
     }
     Ok(())
 }
 
 /// Writes a file only its owner can read.
-fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
+pub(crate) fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -229,10 +219,34 @@ async fn tor_transport(_s: &Settings) -> anyhow::Result<Arc<dyn Transport>> {
     bail!("built without Tor support; use --transport tcp")
 }
 
+/// The relay's listener, shared with the admin socket (for its health).
+struct SharedListener(Arc<dyn Listener>);
+
+#[async_trait::async_trait]
+impl Listener for SharedListener {
+    async fn accept(&self) -> std::io::Result<BoxStream> {
+        self.0.accept().await
+    }
+
+    fn public_address(&self) -> Address {
+        self.0.public_address()
+    }
+
+    fn health(&self) -> Option<ServiceHealth> {
+        self.0.health()
+    }
+}
+
 async fn run(args: RunArgs) -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with_ansi(std::io::stdout().is_terminal())
+    use tracing_subscriber::prelude::*;
+    let logs = logring::LogRing::default();
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(std::io::stdout().is_terminal())
+                .with_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())),
+        )
+        .with(logs.clone().with_filter(tracing_subscriber::filter::LevelFilter::INFO))
         .init();
     for step in sealtor_platform::harden_process() {
         tracing::warn!("hardening step failed: {step}");
@@ -271,21 +285,45 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
             (tor_transport(&s).await?, key)
         }
     };
-    let listener = transport.listen(&key).await?;
+    let listener: Arc<dyn Listener> = Arc::from(transport.listen(&key).await?);
     drop(key);
+    let transport_kind = match s.transport {
+        TransportKind::Tcp => "tcp",
+        TransportKind::Tor => "tor",
+    };
+    let config_file = s.config_file.as_ref().map(|p| p.display().to_string());
+    let on_ram = on_ram_fs(&s.state_dir);
     let reload = reloader(args, s, store.clone());
     let address = listener.public_address().to_string();
     tracing::info!("relay listening on {address}");
+    let health_of = listener.clone();
+    let admin = admin::Admin {
+        transport_kind,
+        config_file,
+        state_dir_on_ram: on_ram,
+        health: Some(Arc::new(move || health_of.health())),
+        transport: Some(transport.clone()),
+        logs,
+        ..admin::Admin::new(store.clone(), address, reload.clone())
+    };
+    // The traffic history: a reading every ten seconds.
+    let sampler = admin.clone();
+    tokio::spawn(async move {
+        loop {
+            sampler.sample().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
     #[cfg(unix)]
     {
         std::fs::create_dir_all(&state_dir)?;
-        let admin = admin::bind(&state_dir)?;
-        tokio::spawn(admin::serve(admin, store.clone(), address, reload.clone()));
+        let socket = admin::bind(&state_dir)?;
+        tokio::spawn(admin::serve(socket, admin));
         tokio::spawn(reload_on_sighup(reload));
     }
     #[cfg(not(unix))]
-    let _ = (reload, address, state_dir);
-    serve(listener, store).await?;
+    let _ = (reload, admin, state_dir);
+    serve(Box::new(SharedListener(listener)), store).await?;
     Ok(())
 }
 

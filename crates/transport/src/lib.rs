@@ -53,12 +53,28 @@ impl Lane {
     }
 }
 
+/// How a published service is doing, as its transport sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceHealth {
+    /// One word: `starting`, `running`, `degraded`, `unreachable`,
+    /// `recovering`, `broken` or `stopped`.
+    pub state: &'static str,
+    /// Others can probably reach it.
+    pub reachable: bool,
+    /// What is wrong, if the transport knows.
+    pub problem: Option<String>,
+}
+
 #[async_trait]
 pub trait Listener: Send + Sync {
     /// Waits for the next inbound connection.
     async fn accept(&self) -> io::Result<BoxStream>;
     /// Address other peers should use to reach this listener.
     fn public_address(&self) -> Address;
+    /// The service's state, where the transport can tell (onion services).
+    fn health(&self) -> Option<ServiceHealth> {
+        None
+    }
 }
 
 #[async_trait]

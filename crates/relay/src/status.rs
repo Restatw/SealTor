@@ -36,6 +36,35 @@ pub struct Status {
     /// Wrong access codes, and new mailboxes asked for without one.
     #[serde(default)]
     pub refused_access: u64,
+    /// How long mail is kept, and the most one mailbox may hold.
+    #[serde(default)]
+    pub ttl_secs: u64,
+    #[serde(default)]
+    pub max_mailbox_bytes: usize,
+    /// `tor` or `tcp`.
+    #[serde(default)]
+    pub transport: String,
+    /// The config file the relay read, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_file: Option<String>,
+    /// The onion service, as Arti sees it (`None` over TCP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onion_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onion_reachable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onion_problem: Option<String>,
+    /// Tor state on a RAM-backed filesystem; swap on (`None`: unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir_on_ram: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<bool>,
+    /// A self-test is under way.
+    #[serde(default)]
+    pub self_test_running: bool,
+    /// The last self-test (kept last: a TOML table).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_test: Option<crate::probe::SelfTest>,
 }
 
 pub fn unix_now() -> u64 {
@@ -76,6 +105,17 @@ pub async fn current(store: &Shared, address: &str, started_unix: u64) -> Status
         refused_new_mailbox: c.new_mailbox_refused,
         private: l.access.is_some(),
         refused_access: c.access_refused,
+        ttl_secs: l.ttl.as_secs(),
+        max_mailbox_bytes: l.max_mailbox_bytes,
+        transport: String::new(),
+        config_file: None,
+        onion_state: None,
+        onion_reachable: None,
+        onion_problem: None,
+        state_dir_on_ram: None,
+        swap: None,
+        self_test_running: false,
+        self_test: None,
     }
 }
 
@@ -148,13 +188,88 @@ pub fn report(s: &Status) -> String {
     if s.private {
         out += &format!("access       {} refused (wrong or missing code)\n", s.refused_access);
     }
-    if s.refused_new_mailbox > 0 || s.refused_relay_full > 0 {
-        out += "hint         the relay is full: raise max_total_mib if the machine has memory to spare\n";
+    if let Some(state) = &s.onion_state {
+        out += &format!("onion        {state}\n");
+    }
+    match &s.self_test {
+        Some(t) if t.ok => out += &format!("self-test    reachable ({:.1} s)\n", t.secs),
+        Some(_) => {}
+        None => out += "self-test    not run yet (sealtor-relay monitor, key t)\n",
+    }
+    for (sev, text) in s.warnings() {
+        let tag = match sev {
+            Severity::Problem => "problem",
+            Severity::Warning => "warning",
+            Severity::Note => "hint",
+        };
+        out += &format!("{tag:<13}{text}\n");
     }
     out
 }
 
+/// How serious a warning is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Note,
+    Warning,
+    Problem,
+}
+
 impl Status {
+    /// What the operator should know, worst first.
+    pub fn warnings(&self) -> Vec<(Severity, String)> {
+        use Severity::*;
+        let mut w = Vec::new();
+        if self.transport == "tcp" {
+            w.push((Warning, "plain TCP: not anonymous, for development only".to_string()));
+        }
+        if let Some(state) = &self.onion_state
+            && self.onion_reachable == Some(false)
+        {
+            let why = self
+                .onion_problem
+                .as_deref()
+                .map(|p| format!(": {p}"))
+                .unwrap_or_default();
+            w.push((Problem, format!("onion service {state}{why}")));
+        }
+        if let Some(t) = self.self_test.as_ref().filter(|t| !t.ok) {
+            let e = t.error.as_deref().unwrap_or("failed");
+            w.push((Problem, format!("self-test failed: {e}")));
+        }
+        if self.state_dir_on_ram == Some(false) {
+            w.push((
+                Warning,
+                "the state directory is not on a RAM-backed filesystem: Tor state reaches the disk".into(),
+            ));
+        }
+        if self.swap == Some(true) {
+            w.push((
+                Warning,
+                "swap is on for the relay: stored mail could be written to disk (the service from `sealtor-relay init` turns it off)"
+                    .into(),
+            ));
+        }
+        let pct = |used: usize, max: usize| (used * 100).checked_div(max).unwrap_or(0);
+        if pct(self.shared_bytes, self.shared_budget) >= 80 {
+            w.push((Warning, "shared space is almost full: raise max_total_mib?".into()));
+        }
+        if pct(self.mailboxes, self.max_mailboxes) >= 90 {
+            w.push((Warning, "almost no mailbox slots left: raise max_total_mib?".into()));
+        }
+        if pct(self.connections, self.max_connections) >= 90 {
+            w.push((Warning, "connections are near the limit".into()));
+        }
+        if self.refused_relay_full > 0 || self.refused_new_mailbox > 0 {
+            w.push((
+                Note,
+                "the relay was full at times since start: raise max_total_mib?".into(),
+            ));
+        }
+        w.sort_by_key(|x| std::cmp::Reverse(x.0));
+        w
+    }
+
     pub fn refused(&self) -> u64 {
         self.refused_relay_full
             + self.refused_mailbox_full

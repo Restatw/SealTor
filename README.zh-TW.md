@@ -176,8 +176,8 @@ daemon 和 TUI 會讓所有虛擬身分保持在線；目前沒在看的帳號�
 
 ```sh
 sudo sealtor-relay init        # onion 金鑰、/etc/sealtor-relay/relay.toml，以及強化過的 systemd 服務
-sudo sealtor-relay status      # 位址、信箱數、記憶體用量、拒絕次數
-sudo sealtor-relay monitor     # 即時儀表板（r：重新載入設定，q：離開）
+sudo sealtor-relay status      # 位址、健康狀態、記憶體用量、拒絕次數、警告
+sudo sealtor-relay monitor     # 管理畫面（見下方）
 sudo sealtor-relay reload      # 改完 relay.toml 的容量設定後免重啟套用（或 systemctl reload sealtor-relay）
 journalctl -u sealtor-relay -f
 ```
@@ -189,7 +189,19 @@ journalctl -u sealtor-relay -f
 信箱只存在記憶體，不寫入硬碟。設定在 `relay.toml`（命令列優先，見 `sealtor-relay run --help`）：
 `max_total_mib`（預設 256），其中一半保留給每個信箱一定有的保底空間 `mailbox_floor_kib`（預設 32），這也決定 relay 最多接受幾個信箱；單一信箱最多 `max_mailbox_mib`（預設 32）。
 不加子命令時照舊依參數執行（Docker 映像檔用的就是這種方式）。
-`status`、`monitor`、`reload` 透過狀態目錄裡的 `admin.sock` 和執行中的 relay 溝通：這是只有 relay 的使用者和 root 能開啟的 Unix socket，不會開放到網路上，回應也只有統計數字，不含任何信箱 ID。
+`status`、`monitor`、`reload` 透過狀態目錄裡的 `admin.sock` 和執行中的 relay 溝通：這是只有 relay 的使用者和 root 能開啟的 Unix socket，不會開放到網路上，回應也只有統計數字，不含任何信箱 ID。要管理伺服器上的 relay，就在伺服器上執行：`ssh -t 伺服器 sudo sealtor-relay monitor`。
+
+`monitor` 有五個分頁（按 `1`–`5` 切換）：
+
+| 分頁 | 內容 | 按鍵 |
+|---|---|---|
+| 總覽 | 健康狀態（onion 服務、外部能否連到、存取模式）、警告（沒用 tmpfs、swap、快滿了、被拒次數）、使用量、一天的活動量 | `t` 自我檢測、`a` 複製位址 |
+| 流量 | 投信、收信、被拒與連線數，每 5 分鐘一格 | `h` 切換最近 1 小時或 1 天 |
+| 設定 | 各項上限：執行中的值和 `relay.toml` 裡的值，以及哪些要重啟才生效 | `↑↓` `Enter`：修改並寫入設定檔，再自動 reload |
+| 通行碼 | 公開或私人、通行碼、打錯的次數 | `p` 切換私人／公開、`n` 換新碼、`v` 顯示、`c` 複製（都會先確認） |
+| 記錄 | 最近的警告和通知 | `↑↓` `PgUp` `PgDn` |
+
+**自我檢測**會用一條新的 Tor 線路，從外面連回 relay 自己的位址（和客戶端連進來的方式一樣），送一個不會改動任何東西的請求。流量歷史（24 小時、每 5 分鐘一格）和最近 200 行記錄都只存在 relay 的記憶體裡。修改 `relay.toml` 時會保留檔案裡的註解，而且會先用 relay 讀設定的方式檢查過，才取代原檔。
 
 **私人 relay** 只讓拿到通行碼的人開信箱（任何人仍然可以投信到已存在的信箱，否則聯絡人就寄不到信給信箱主人）：
 

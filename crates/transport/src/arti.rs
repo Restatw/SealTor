@@ -184,6 +184,26 @@ impl Listener for OnionListener {
     fn public_address(&self) -> Address {
         self.public.clone()
     }
+
+    fn health(&self) -> Option<crate::ServiceHealth> {
+        use tor_hsservice::status::State;
+        let status = self._service.status();
+        let (state, reachable) = match status.state() {
+            State::Shutdown => ("stopped", false),
+            State::Bootstrapping => ("starting", false),
+            State::DegradedReachable => ("degraded", true),
+            State::DegradedUnreachable => ("unreachable", false),
+            State::Running => ("running", true),
+            State::Recovering => ("recovering", false),
+            State::Broken => ("broken", false),
+            _ => ("unknown", false),
+        };
+        Some(crate::ServiceHealth {
+            state,
+            reachable,
+            problem: status.current_problem().map(|p| format!("{p:?}")),
+        })
+    }
 }
 
 async fn handle_stream(req: StreamRequest, port: u16, tx: mpsc::Sender<BoxStream>) {

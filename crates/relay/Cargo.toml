@@ -33,7 +33,10 @@ zeroize.workspace = true
 rand_core.workspace = true
 serde.workspace = true
 toml = "0.8"
+toml_edit = "0.22"
 ratatui = "0.29"
+async-trait.workspace = true
+base64.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
