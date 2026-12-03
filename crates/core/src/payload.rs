@@ -102,10 +102,76 @@ pub(crate) enum Content {
     FastOffer(FastOffer),
     /// Reply to one offer: our certificate and addresses, or a decline.
     FastAnswer(FastAnswer),
-    // Variants 14–29 were persona and group messages (0.3.x), since removed.
-    // Older clients may still send them; they no longer decode and are
-    // refused. A new variant must not take one of those indexes: add
-    // placeholders up to 29 first.
+    // Indexes 14–29 were the persona and group messages of 0.3.x. They are
+    // held by these placeholders, so that what an older client sends can
+    // never decode as a newer message; they are always refused.
+    Removed14,
+    Removed15,
+    Removed16,
+    Removed17,
+    Removed18,
+    Removed19,
+    Removed20,
+    Removed21,
+    Removed22,
+    Removed23,
+    Removed24,
+    Removed25,
+    Removed26,
+    Removed27,
+    Removed28,
+    Removed29,
+    // ---- sequence numbers (PROTOCOL.md §8) ----
+    /// What we received from the recipient device, and how far we sent.
+    SeqState(SeqState),
+}
+
+impl Content {
+    /// One of the placeholders for removed messages.
+    pub(crate) fn removed(&self) -> bool {
+        matches!(
+            self,
+            Self::Removed14
+                | Self::Removed15
+                | Self::Removed16
+                | Self::Removed17
+                | Self::Removed18
+                | Self::Removed19
+                | Self::Removed20
+                | Self::Removed21
+                | Self::Removed22
+                | Self::Removed23
+                | Self::Removed24
+                | Self::Removed25
+                | Self::Removed26
+                | Self::Removed27
+                | Self::Removed28
+                | Self::Removed29
+        )
+    }
+
+    /// Carries a sequence number (PROTOCOL.md §8.1).
+    pub(crate) fn sequenced(&self) -> bool {
+        matches!(
+            self,
+            Self::Text(_) | Self::SentText { .. } | Self::File(_) | Self::SentFile { .. } | Self::FileChunk { .. }
+        )
+    }
+}
+
+/// PROTOCOL.md §8.3. Ranges are inclusive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SeqState {
+    /// Every seq up to this one arrived (0: none).
+    pub received: u64,
+    /// The highest seq that arrived.
+    pub seen: u64,
+    /// Ranges above `received` known to be missing.
+    pub missing: Vec<(u64, u64)>,
+    /// The highest seq we sent the recipient.
+    pub sent: u64,
+    /// Ranges the recipient asked for that we can no longer send.
+    pub gone: Vec<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

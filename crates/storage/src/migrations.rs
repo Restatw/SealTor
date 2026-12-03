@@ -344,4 +344,42 @@ pub const MIGRATIONS: &[&str] = &[
     DELETE FROM group_rosters;
     DELETE FROM groups;
     "#,
+    // v15 — conversation sequence numbers and recovery (PROTOCOL.md §8).
+    // Per device pair: the next number we send (`seq_next`), whether the
+    // device takes part (`seq_capable`), what we sent and wait to have
+    // confirmed (`seq_sent`), and what we know of what it sent us
+    // (`seq_peer`). Ranges are stored as text, "a-b,c-d".
+    r#"
+    ALTER TABLE contact_devices ADD COLUMN seq_next INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE contact_devices ADD COLUMN seq_capable INTEGER NOT NULL DEFAULT 0;
+
+    ALTER TABLE outbox ADD COLUMN seq INTEGER;
+    ALTER TABLE outbox ADD COLUMN relay_only INTEGER NOT NULL DEFAULT 0;
+
+    CREATE TABLE seq_sent (
+        target_device   BLOB NOT NULL REFERENCES contact_devices(device_id) ON DELETE CASCADE,
+        seq             INTEGER NOT NULL,
+        message_id      BLOB NOT NULL REFERENCES messages(message_id) ON DELETE CASCADE,
+        sent_at_ms      INTEGER NOT NULL,
+        deposited_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (target_device, seq)
+    );
+    CREATE INDEX seq_sent_message ON seq_sent(message_id, target_device);
+
+    CREATE TABLE seq_peer (
+        device_id       BLOB PRIMARY KEY REFERENCES contact_devices(device_id) ON DELETE CASCADE,
+        received        INTEGER NOT NULL DEFAULT 0,
+        above           TEXT NOT NULL DEFAULT '',
+        head            INTEGER NOT NULL DEFAULT 0,
+        dirty           INTEGER NOT NULL DEFAULT 0,
+        report_due_ms   INTEGER,
+        gap_since_ms    INTEGER,
+        gone            TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE seq_settings (
+        name            TEXT PRIMARY KEY,
+        value           INTEGER NOT NULL
+    );
+    "#,
 ];

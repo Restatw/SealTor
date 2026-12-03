@@ -1,4 +1,4 @@
-# SealTor 協定規格（協定 v6、資料庫 schema v14）
+# SealTor 協定規格（協定 v6、資料庫 schema v15）
 
 [English](../PROTOCOL.md) | **繁體中文**
 
@@ -121,7 +121,8 @@ Content =
   FileChunk { file_id, index: u32, data }   寄件帳號某個檔案的第 [index × 48 KiB, …) 位元組
   FastOffer(FastOffer)                      ┐ 快速通道協商（FAST_PATH.md）；只限聯絡人之間，
   FastAnswer(FastAnswer)                    ┘ 自己的裝置之間不使用
-  （編號 14–29 原本是 0.3.x 的虛擬身分與群組訊息，已移除；現在無法解碼，一律拒收）
+  Removed14 … Removed29                     0.3.x 虛擬身分與群組訊息的佔位類型；一律拒收
+  SeqState(SeqState)                        序號狀態與送達確認（§8.3）；只接受已知裝置寄來的
 FastOffer   { session: [u8;16], cert: QUIC 憑證的 SHA-256, candidates: [FastCandidate]（≤ 16）, expires_ms }
 FastAnswer  { session, cert: Option<…>（None = 拒絕）, candidates: [FastCandidate] }
 FastCandidate { path: lan|upnp|direct|relayed, addr: "ip:port"（≤ 64 位元組；`lan` 必須是私有或 loopback IPv4） }
@@ -199,6 +200,8 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
 - `FileChunk`：不可為空、≤ 48 KiB、`index` < 342；已知描述時，`index` < `chunks` 且長度必須剛好等於該塊應有的長度；
 - `DeviceList` 的 account_pub 必須等於寄件帳號公鑰且簽章有效；
 - `Link` 走 §4.2，出現在這裡一律拒收；
+- `Removed14` … `Removed29` 一律拒收；
+- `SeqState` 只接受已知裝置寄來的，且格式正確（§8.3）；
 
 ### 4.4 套用（同一交易內）
 1. 陌生帳號：建立聯絡人（名稱取自裝置名稱，只留英數與 `-_`、最長 32 字，重名加後綴）。
@@ -209,9 +212,11 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
    - `Contact`：合併——帳號公鑰前 16 位元組須等於 `account`，裝置須通過 bundle 簽章、屬於該帳號且在清單上；新認識的裝置會收到我們的自我介紹；
    - `ContactRemoved`：刪除該聯絡人，並輪換自己的路由（§5）；
    - `File` / `SentFile`：存描述（先前收到、超出 `chunks` 的區塊會刪除）；`FileChunk`：存區塊。
+   - `SeqState`：§8.5（確認、補送、回覆 `gone`）與 §8.4（`sent`、`gone`）。
    - 來自在本機被封鎖的帳號（`blocked` 資料表）：`Text`、`File` 和 `FileChunk` 照常確認收到，但不儲存（只留去重用的空紀錄）也不顯示；其他內容照常處理。
 4. 存 Olm session（與更新後的 Olm account），存訊息（`SentText` 與 `SentFile` 存成該對話中的「我送出的」訊息；`FileChunk` 只存訊息本身、不存資料，用來辨認重送）。
    若這則訊息讓某個檔案到齊，就檢查雜湊並回報完整或損壞。
+   若 `counter` 的第 63 位元有設，寄件裝置就算支援 §8；有編號的訊息（`Text`、`SentText`、`File`、`SentFile`、`FileChunk`）會記下序號（§8.4），被封鎖帳號寄來的也一樣。
 5. 若寄件裝置原本未知：回送我們的路由（同時確認 session）。
 6. 若聯絡人（非自己帳號）的裝置集合有變：把該聯絡人同步給自己的其他裝置。
 
@@ -263,10 +268,7 @@ Client 端 onion listener：同時 32 條連線；每連線突發 200、每秒 2
 
 ---
 
-## 8. 對話序號與補送（設計，尚未實作）
-
-> **狀態：** 這是設計稿，本節內容都還沒有實作。實作之前，協定以 §1–§7
-> 為準，本節對程式碼沒有約束力。
+## 8. 對話序號與補送
 
 **問題。** 副本一旦存進 relay 信箱，寄件端就不再重試（`Relayed`，§5）。relay
 只把它放在記憶體裡，預設保存 7 天（§6），重啟就會遺失。收件端離線更久，或
@@ -302,13 +304,15 @@ relay 中途重啟，這則訊息就永遠到不了，而且雙方都不會知�
 ```
 SeqState {
   received: u64,                  你寄來的序號 ≤ received 都已收到（0 = 一則都沒有）
+  seen: u64,                      你寄來、已收到的最大序號
   missing: [(from, to)],          received 以上確定缺少的範圍；最多 32 段
   sent: u64,                      我寄給你的最大序號（讓你發現結尾遺失）
   gone: [(from, to)],             你要求補送、但我已經無法再寄的範圍；最多 32 段
 }
 ```
-檢查（§4.3）：只接受已知裝置寄來的；範圍非空、遞增、不重疊，`missing` 在
-`received` 之上，`gone` 不超過 `sent`。否則拒收。
+檢查（§4.3）：只接受已知裝置寄來的；範圍從 1 以上開始、非空、遞增，彼此不重疊
+也不相連；`seen` ≥ `received`，`missing` 在 `received` 之上，`gone` 不超過 `sent`。
+否則拒收。
 
 ### 8.4 收件端（R，針對寄件裝置 S）
 - 記錄 `received`（連續收到的最大序號），以及在它之上已經收到的序號。
@@ -333,15 +337,17 @@ SeqState {
 ### 8.5 寄件端（S，針對收件裝置 R）
 - 每份有編號的副本都記下 `(R, seq, message_id)`，直到確認為止。
 - 收到 `SeqState` 時：
-  - 所有 ≤ `received` 的序號，以及其上不在 `missing` 裡的序號，都算已確認：
+  - 所有 ≤ `received` 的序號，以及不超過 `seen`、又不在 `missing` 裡的序號，都算已確認：
     刪掉紀錄；聯絡人只要有一台裝置確認，訊息就改為 `Delivered`（使用者看到 ✓，
     經由 relay 也一樣），和現在直連時的 `Ack` 相同；
-  - `missing` 裡的序號，以及介於 `received` 和 `sent` 之間、S 確定寄過的序號，
-    重新排入寄送：建立新的 outbox 項目，重新以 Olm 加密（舊的密文可能用到 R
+  - `missing` 裡、S 仍保有的序號，重新排入寄送（還在 outbox 裡的就不動）：建立新的 outbox 項目，重新以 Olm 加密（舊的密文可能用到 R
     已經丟棄的訊息金鑰）。每則 `SeqState` 最多補 500 則，其餘等下一則。補送的
     副本只存進 R 的 relay 信箱、不走直連，避免直連時被看出這是補送；沒有信箱的
     裝置（只用 Tor）則直接送；
-  - 訊息或檔案資料已經不在（對話已刪除、聯絡人已移除）的序號，以 `gone` 回覆。
+  - `missing` 裡、S 已經不再保有的序號（先前已確認、超過保留時間，或對話已刪除），
+    以 `gone` 回覆；
+  - 如果 `seen` 小於 S 寄給 R 的最大序號，S 會很快（30 秒～5 分鐘）回一則
+    `SeqState`，讓 R 知道 `sent`，回報它缺少的結尾。
 - **一直沒收到 `SeqState` 時**：副本 3 天（*重存時間*）仍未確認，就比照
   `missing` 重新排入寄送（副本存進 relay 後，outbox 項目連同舊的密文就已刪除），
   趕在 relay 的 7 天保存期限之前。這可以涵蓋 relay 重啟，以及收件人始終不回訊息
@@ -362,12 +368,20 @@ SeqState {
   不會多存任何明文。
 
 ### 8.7 儲存（schema v15）
-- `seq_out (target_device, next)`：每台收件裝置的下一個序號。
-- `seq_sent (target_device, seq, message_id, sent_at_ms, redeposit_at_ms)`：
-  尚未確認的副本。
-- `seq_in (sender_device, received, above)`：`above` 是 `received` 之後已收到的
-  序號，以範圍表示。
-- `contact_devices.seq_capable`，自己的裝置也一樣。
+- `contact_devices.seq_next`（寄給該裝置的下一個序號）與
+  `contact_devices.seq_capable`；自己的其他裝置也存在 contact_devices 裡。
+- `outbox.seq`（這份副本的序號，若有編號）與 `outbox.relay_only`（補送的副本）。
+- `seq_sent (target_device, seq, message_id, sent_at_ms, deposited_at_ms)`：
+  尚未確認的副本。直連收到 `Ack` 時，和收到確認一樣刪除該列。
+- `seq_peer (device_id, received, above, head, dirty, report_due_ms,
+  gap_since_ms, gone)`：該裝置寄來的已收到哪些（`above` 是 `received` 之後已收到
+  的序號，以 `a-b,c-d` 表示）、它上次告知的 `sent`、是否有事要回報與何時回報，
+  以及要回報給它的 `gone` 範圍。
+- `seq_settings (name, value)`：`confirmations`、`redeposit_days`、`keep_days`。
+
+TUI 用 `/delivery` 調整這些設定（daemon 協定為 `delivery_settings`／
+`set_delivery`）。回報過某段缺號後，R 要過一小時才會再回報同一段，因為 S 可能
+不在線。
 
 ### 8.8 已定案
 - 聯絡人只要有一台裝置確認，訊息就算 `Delivered`（§8.5），和直連時的 `Ack` 相同。

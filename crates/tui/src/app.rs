@@ -340,6 +340,13 @@ impl App {
                 }
                 contacts_changed = true;
             }
+            Event::MessagesLost { from, count } => {
+                let from = clean(&from);
+                self.warn(tr!(
+                    "{from} 有 {count} 則訊息在傳送途中遺失，對方也已無法重送",
+                    "{count} message(s) from {from} were lost on the way and can no longer be sent again"
+                ));
+            }
             Event::RelayAccessRefused { relay, had_code } => {
                 let relay = clean(&relay);
                 self.warn(if had_code {

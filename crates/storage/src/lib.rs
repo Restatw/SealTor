@@ -237,6 +237,44 @@ pub struct OutboxItem {
     pub sealed: Option<Vec<u8>>,
     /// The target is one of our own devices (a sync copy, not the recipient).
     pub own_device: bool,
+    /// Its number in our sequence to that device (PROTOCOL.md §8), if sequenced.
+    pub seq: Option<u64>,
+    /// A resent copy: through the device's relay mailboxes only (if it has any).
+    pub relay_only: bool,
+}
+
+/// What we know of what one device sent us, and what we owe it (PROTOCOL.md §8).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeqPeer {
+    /// Every seq up to this one arrived.
+    pub received: u64,
+    /// Seqs past `received` that arrived, as ranges ("a-b,c-d").
+    pub above: String,
+    /// The highest seq the device says it sent us.
+    pub head: u64,
+    /// Something to report that we have not reported yet.
+    pub dirty: bool,
+    /// When a standalone `SeqState` is due.
+    pub report_due_ms: Option<u64>,
+    /// Since when a gap is known.
+    pub gap_since_ms: Option<u64>,
+    /// Seqs it asked for that we can no longer send, to report ("a-b,c-d").
+    pub gone: String,
+}
+
+/// One copy we sent and still wait to have confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeqSent {
+    pub target_device: Id16,
+    pub seq: u64,
+    pub message_id: Uuid,
+    pub sent_at_ms: u64,
+    pub deposited_at_ms: u64,
+}
+
+/// Message kinds that get a sequence number.
+fn sequenced(kind: MessageKind) -> bool {
+    matches!(kind, MessageKind::Text | MessageKind::File | MessageKind::FileChunk)
 }
 
 /// Whether all of a file's chunks are here and match its hash.
@@ -1354,10 +1392,28 @@ impl Store {
             ],
         )?;
         for t in targets {
+            let seq: Option<i64> = if sequenced(kind) {
+                tx.query_row(
+                    "UPDATE contact_devices SET seq_next = seq_next + 1 WHERE device_id = ?1 RETURNING seq_next - 1",
+                    [&t[..]],
+                    |r| r.get(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
             tx.execute(
-                "INSERT INTO outbox (message_id, target_device, attempts, next_attempt_ms) VALUES (?1, ?2, 0, ?3)",
-                params![&message_id.as_bytes()[..], &t[..], now_ms as i64],
+                "INSERT INTO outbox (message_id, target_device, attempts, next_attempt_ms, seq)
+                 VALUES (?1, ?2, 0, ?3, ?4)",
+                params![&message_id.as_bytes()[..], &t[..], now_ms as i64, seq],
             )?;
+            if let Some(seq) = seq {
+                tx.execute(
+                    "INSERT INTO seq_sent (target_device, seq, message_id, sent_at_ms, deposited_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?4)",
+                    params![&t[..], seq, &message_id.as_bytes()[..], now_ms as i64],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(StoredMessage {
@@ -1622,7 +1678,8 @@ impl Store {
     /// else of the account, or it refuses the rest for good).
     pub fn due_outbox(&self, now_ms: u64, limit: u32) -> Result<Vec<OutboxItem>> {
         let sql = format!(
-            "SELECT {}, o.target_device, d.address, o.attempts, o.sealed, c.is_self, o.olm_inner
+            "SELECT {}, o.target_device, d.address, o.attempts, o.sealed, c.is_self, o.olm_inner,
+                    o.seq, o.relay_only
              FROM outbox o
              JOIN messages m ON m.message_id = o.message_id
              JOIN contact_devices d ON d.device_id = o.target_device
@@ -1649,10 +1706,12 @@ impl Store {
                 r.get::<_, Option<Vec<u8>>>(15)?,
                 r.get::<_, bool>(16)?,
                 r.get::<_, Option<Vec<u8>>>(17)?,
+                r.get::<_, Option<i64>>(18)?,
+                r.get::<_, bool>(19)?,
             ))
         })?;
         rows.map(|row| {
-            let (raw, target, address, attempts, sealed, own_device, olm_inner) = row?;
+            let (raw, target, address, attempts, sealed, own_device, olm_inner, seq, relay_only) = row?;
             let target_device = id16(target)?;
             Ok(OutboxItem {
                 message: raw.into_message()?,
@@ -1663,6 +1722,8 @@ impl Store {
                 olm_inner,
                 sealed,
                 own_device,
+                seq: seq.map(|v| v as u64),
+                relay_only,
             })
         })
         .collect()
@@ -1674,12 +1735,236 @@ impl Store {
             "DELETE FROM outbox WHERE message_id = ?1 AND target_device = ?2",
             params![&message_id.as_bytes()[..], &target_device[..]],
         )?;
+        // A direct ack confirms the copy as well as a `SeqState` would.
+        tx.execute(
+            "DELETE FROM seq_sent WHERE message_id = ?1 AND target_device = ?2",
+            params![&message_id.as_bytes()[..], &target_device[..]],
+        )?;
         tx.execute(
             "UPDATE messages SET state = 1 WHERE message_id = ?1 AND state IN (0, 3)
                AND (EXISTS (SELECT 1 FROM contact_devices WHERE device_id = ?2 AND account_id = messages.peer_account))",
             params![&message_id.as_bytes()[..], &target_device[..]],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    // ---------------- sequence numbers (PROTOCOL.md §8) ----------------
+
+    /// The next seq we would send to `device` (so `seq_next - 1` were sent).
+    pub fn seq_next(&self, device: &Id16) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT seq_next FROM contact_devices WHERE device_id = ?1",
+                [&device[..]],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(1) as u64)
+    }
+
+    pub fn seq_capable(&self, device: &Id16) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT seq_capable FROM contact_devices WHERE device_id = ?1",
+                [&device[..]],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub fn set_seq_capable(&self, device: &Id16) -> Result<()> {
+        self.conn.execute(
+            "UPDATE contact_devices SET seq_capable = 1 WHERE device_id = ?1",
+            [&device[..]],
+        )?;
+        Ok(())
+    }
+
+    /// Copies sent to `device` that wait to be confirmed, lowest seq first.
+    pub fn seq_sent(&self, device: &Id16) -> Result<Vec<SeqSent>> {
+        let mut q = self.conn.prepare(
+            "SELECT seq, message_id, sent_at_ms, deposited_at_ms FROM seq_sent WHERE target_device = ?1 ORDER BY seq",
+        )?;
+        let rows = q.query_map([&device[..]], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (seq, id, sent, dep) = row?;
+            Ok(SeqSent {
+                target_device: *device,
+                seq: seq as u64,
+                message_id: uuid_of(id)?,
+                sent_at_ms: sent as u64,
+                deposited_at_ms: dep as u64,
+            })
+        })
+        .collect()
+    }
+
+    /// `device` confirmed `seq`: forget it, and mark the message delivered
+    /// if `device` belongs to the conversation's contact. Returns the
+    /// message id if the message just became delivered.
+    pub fn seq_confirm(&mut self, device: &Id16, seq: u64) -> Result<Option<Uuid>> {
+        let tx = self.conn.savepoint()?;
+        let id: Option<Vec<u8>> = tx
+            .query_row(
+                "DELETE FROM seq_sent WHERE target_device = ?1 AND seq = ?2 RETURNING message_id",
+                params![&device[..], seq as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut delivered = None;
+        if let Some(id) = id {
+            let n = tx.execute(
+                "UPDATE messages SET state = 1 WHERE message_id = ?1 AND state IN (0, 3)
+                   AND EXISTS (SELECT 1 FROM contact_devices WHERE device_id = ?2 AND account_id = messages.peer_account)",
+                params![&id[..], &device[..]],
+            )?;
+            if n == 1 {
+                delivered = Some(uuid_of(id)?);
+            }
+        }
+        tx.commit()?;
+        Ok(delivered)
+    }
+
+    /// Queues a sent copy again, through relays only. Nothing happens while
+    /// the first copy still waits in the outbox. Returns whether it was queued.
+    pub fn seq_requeue(&mut self, device: &Id16, seq: u64, now_ms: u64) -> Result<bool> {
+        let tx = self.conn.savepoint()?;
+        let id: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT message_id FROM seq_sent WHERE target_device = ?1 AND seq = ?2",
+                params![&device[..], seq as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(id) = id else {
+            return Ok(false);
+        };
+        let n = tx.execute(
+            "INSERT OR IGNORE INTO outbox (message_id, target_device, attempts, next_attempt_ms, seq, relay_only)
+             VALUES (?1, ?2, 0, ?3, ?4, 1)",
+            params![&id[..], &device[..], now_ms as i64, seq as i64],
+        )?;
+        tx.execute(
+            "UPDATE seq_sent SET deposited_at_ms = ?3 WHERE target_device = ?1 AND seq = ?2",
+            params![&device[..], seq as i64, now_ms as i64],
+        )?;
+        tx.commit()?;
+        Ok(n == 1)
+    }
+
+    /// Copies to capable devices that were last deposited at least
+    /// `redeposit_ms` ago and are not in the outbox any more; and drops every
+    /// copy sent more than `keep_ms` ago.
+    pub fn seq_redeposits_due(&mut self, now_ms: u64, redeposit_ms: u64, keep_ms: u64) -> Result<Vec<(Id16, u64)>> {
+        self.conn.execute(
+            "DELETE FROM seq_sent WHERE sent_at_ms + ?2 <= ?1",
+            params![now_ms as i64, keep_ms as i64],
+        )?;
+        let mut q = self.conn.prepare(
+            "SELECT s.target_device, s.seq FROM seq_sent s
+             JOIN contact_devices d ON d.device_id = s.target_device
+             WHERE d.seq_capable = 1 AND s.deposited_at_ms + ?2 <= ?1
+               AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.message_id = s.message_id
+                                                        AND o.target_device = s.target_device)
+             ORDER BY s.target_device, s.seq
+             LIMIT 500",
+        )?;
+        let rows = q.query_map(params![now_ms as i64, redeposit_ms as i64], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        rows.map(|row| {
+            let (d, seq) = row?;
+            Ok((id16(d)?, seq as u64))
+        })
+        .collect()
+    }
+
+    pub fn seq_peer(&self, device: &Id16) -> Result<SeqPeer> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT received, above, head, dirty, report_due_ms, gap_since_ms, gone
+                 FROM seq_peer WHERE device_id = ?1",
+                [&device[..]],
+                |r| {
+                    Ok(SeqPeer {
+                        received: r.get::<_, i64>(0)? as u64,
+                        above: r.get(1)?,
+                        head: r.get::<_, i64>(2)? as u64,
+                        dirty: r.get(3)?,
+                        report_due_ms: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                        gap_since_ms: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                        gone: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn set_seq_peer(&self, device: &Id16, p: &SeqPeer) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO seq_peer (device_id, received, above, head, dirty, report_due_ms, gap_since_ms, gone)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(device_id) DO UPDATE SET received = excluded.received, above = excluded.above,
+                head = excluded.head, dirty = excluded.dirty, report_due_ms = excluded.report_due_ms,
+                gap_since_ms = excluded.gap_since_ms, gone = excluded.gone",
+            params![
+                &device[..],
+                p.received as i64,
+                p.above,
+                p.head as i64,
+                p.dirty,
+                p.report_due_ms.map(|v| v as i64),
+                p.gap_since_ms.map(|v| v as i64),
+                p.gone
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Capable devices that should get a `SeqState` now: one is due, or we
+    /// have something to report and other messages to them leave now anyway.
+    pub fn seq_reports_due(&self, now_ms: u64) -> Result<Vec<Id16>> {
+        let mut q = self.conn.prepare(
+            "SELECT p.device_id FROM seq_peer p
+             JOIN contact_devices d ON d.device_id = p.device_id
+             WHERE d.seq_capable = 1
+               AND ((p.report_due_ms IS NOT NULL AND p.report_due_ms <= ?1)
+                    OR ((p.dirty = 1 OR p.gone != '')
+                        AND EXISTS (SELECT 1 FROM outbox o WHERE o.target_device = p.device_id
+                                                             AND o.next_attempt_ms <= ?1)))",
+        )?;
+        let rows = q.query_map([now_ms as i64], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|r| id16(r?)).collect()
+    }
+
+    /// A setting of §8 (`None`: the default applies).
+    pub fn seq_setting(&self, name: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM seq_settings WHERE name = ?1", [name], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_seq_setting(&self, name: &str, value: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO seq_settings (name, value) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            params![name, value],
+        )?;
         Ok(())
     }
 
@@ -1773,6 +2058,18 @@ impl RawMessage {
 mod tests {
     use super::*;
 
+    impl Store {
+        /// A mailbox for `dev`, so the outbox has a route to it.
+        fn add_contact_mailbox_for_test(&self, dev: &Id16) {
+            self.conn
+                .execute(
+                    "INSERT INTO contact_mailboxes (device_id, relay_address, mailbox_id) VALUES (?1, 'r:1', ?2)",
+                    params![&dev[..], &[7u8; 16][..]],
+                )
+                .unwrap();
+        }
+    }
+
     fn ident() -> LocalIdentity {
         LocalIdentity {
             account_id: [1; 16],
@@ -1809,10 +2106,15 @@ mod tests {
         let path = dir.path().join("db.sqlite");
         {
             let s = Store::open(&path, DbKey::Raw(&K1)).unwrap();
-            // Back to v13 as 0.3.0 left it: undo v14, then a group with a roster.
+            // Back to v13 as 0.3.0 left it: undo v15 and v14, then a group with a roster.
             s.conn
                 .execute_batch(
                     "PRAGMA foreign_keys = OFF;
+                     DROP TABLE seq_sent; DROP TABLE seq_peer; DROP TABLE seq_settings;
+                     ALTER TABLE contact_devices DROP COLUMN seq_next;
+                     ALTER TABLE contact_devices DROP COLUMN seq_capable;
+                     ALTER TABLE outbox DROP COLUMN seq;
+                     ALTER TABLE outbox DROP COLUMN relay_only;
                      CREATE TABLE group_sent (message_id BLOB PRIMARY KEY, seq INTEGER NOT NULL);
                      CREATE TABLE group_seen (group_id BLOB, device BLOB, last INTEGER);
                      CREATE TABLE group_missing (group_id BLOB, device BLOB, seq INTEGER, since_ms INTEGER);
@@ -1826,7 +2128,7 @@ mod tests {
                 .unwrap();
         }
         let s = Store::open(&path, DbKey::Raw(&K1)).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 14);
+        assert_eq!(s.schema_version().unwrap(), migrations::MIGRATIONS.len() as u32);
         let groups: i64 = s
             .conn
             .query_row("SELECT count(*) FROM groups", [], |r| r.get(0))
@@ -1860,6 +2162,86 @@ mod tests {
         assert!(Store::open(&path, DbKey::Raw(&K1)).is_err());
         let s = Store::open(&path, DbKey::Raw(&K2)).unwrap();
         assert!(s.local_identity().unwrap().is_some());
+    }
+
+    #[test]
+    fn sequence_numbers_per_device() {
+        let mut s = Store::open_in_memory(DbKey::Raw(&K1)).unwrap();
+        let me = ident();
+        s.init_identity(&me, 0).unwrap();
+        let (peer, dev) = ([5u8; 16], [6u8; 16]);
+        s.ensure_contact(&peer, "bob", 0).unwrap();
+        s.upsert_contact_device(
+            &peer,
+            &ContactDevice {
+                device_id: dev,
+                device_cert: vec![1],
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        s.add_contact_mailbox_for_test(&dev);
+        let send = |s: &mut Store, kind, t| {
+            let id = Uuid::new_v4();
+            s.insert_outgoing(kind, id, &peer, &me.account_id, &me.device_id, b"x", t, t << 16, &[dev])
+                .unwrap();
+            id
+        };
+        // Text, files and chunks are numbered; control messages are not.
+        let a = send(&mut s, MessageKind::Text, 1);
+        let c = send(&mut s, MessageKind::Control, 2);
+        let b = send(&mut s, MessageKind::FileChunk, 3);
+        let seqs: Vec<_> = s.due_outbox(10, 10).unwrap().iter().map(|o| o.seq).collect();
+        assert_eq!(seqs, vec![Some(1), None, Some(2)]);
+        assert_eq!(s.seq_next(&dev).unwrap(), 3);
+        assert_eq!(s.seq_sent(&dev).unwrap().len(), 2);
+
+        // Relayed: out of the outbox, still waiting for a confirmation.
+        for id in [a, b] {
+            s.mark_relayed(&id, &dev).unwrap();
+        }
+        assert!(s.seq_redeposits_due(100, 50, 1000).unwrap().is_empty(), "not capable");
+        s.set_seq_capable(&dev).unwrap();
+        assert_eq!(s.seq_redeposits_due(100, 50, 1000).unwrap(), vec![(dev, 1), (dev, 2)]);
+
+        // Queued again through relays only; nothing twice.
+        assert!(s.seq_requeue(&dev, 1, 100).unwrap());
+        assert!(!s.seq_requeue(&dev, 1, 100).unwrap(), "already queued");
+        assert!(!s.seq_requeue(&dev, 9, 100).unwrap(), "unknown");
+        let again = s.due_outbox(100, 10).unwrap();
+        let resent = again.iter().find(|o| o.message.message_id == a).unwrap();
+        assert!(resent.relay_only && resent.seq == Some(1));
+        assert_eq!(s.seq_redeposits_due(120, 50, 1000).unwrap(), vec![(dev, 2)]);
+
+        // Confirmed: delivered once, and forgotten.
+        assert_eq!(s.seq_confirm(&dev, 1).unwrap(), Some(a));
+        assert_eq!(s.message(&a).unwrap().unwrap().state, MessageState::Delivered);
+        assert_eq!(s.seq_confirm(&dev, 1).unwrap(), None);
+        // Past the keep time: dropped.
+        assert!(s.seq_redeposits_due(2000, 50, 1000).unwrap().is_empty());
+        assert!(s.seq_sent(&dev).unwrap().is_empty());
+
+        // What we know of the device, and settings.
+        let p = SeqPeer {
+            received: 4,
+            above: "6-7".into(),
+            head: 9,
+            dirty: true,
+            report_due_ms: Some(5),
+            gap_since_ms: None,
+            gone: String::new(),
+        };
+        s.set_seq_peer(&dev, &p).unwrap();
+        assert_eq!(s.seq_peer(&dev).unwrap(), p);
+        // Something else leaving for it now takes the report along.
+        assert_eq!(s.seq_reports_due(4).unwrap(), vec![dev], "the control message is due");
+        s.mark_delivered(&c, &dev).unwrap();
+        assert_eq!(s.seq_reports_due(4).unwrap(), Vec::<Id16>::new());
+        assert_eq!(s.seq_reports_due(5).unwrap(), vec![dev]);
+        assert_eq!(s.seq_setting("keep_days").unwrap(), None);
+        s.set_seq_setting("keep_days", 9).unwrap();
+        assert_eq!(s.seq_setting("keep_days").unwrap(), Some(9));
     }
 
     #[test]

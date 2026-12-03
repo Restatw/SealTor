@@ -431,6 +431,12 @@ fn print_event(ev: Event) {
             }
         }
         Event::Warning(w) => println!("! {w}"),
+        Event::MessagesLost { from, count } => {
+            println!(
+                "! {count} message(s) from {} were lost and could not be sent again",
+                clean(&from)
+            )
+        }
         Event::RelayAccessRefused { relay, .. } => {
             println!("! relay {} refused the access code (or needs one)", clean(&relay))
         }

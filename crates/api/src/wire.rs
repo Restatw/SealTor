@@ -11,7 +11,7 @@
 //! Replies may come back in any order; match them by `id`. Bytes (file
 //! contents) are base64.
 
-use crate::{Api, ApiError, AppEvent, FastOption, FastOverride};
+use crate::{Api, ApiError, AppEvent, DeliverySetting, FastOption, FastOverride};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
@@ -122,6 +122,10 @@ pub enum Request {
         contact: String,
     },
     FastSessions,
+    DeliverySettings,
+    SetDelivery {
+        setting: DeliverySetting,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -203,6 +207,8 @@ pub async fn dispatch(api: &dyn Api, req: Request) -> Result<Value, ApiError> {
         R::SetContactFast { contact, option, value } => json(api.set_contact_fast(&contact, option, value).await?),
         R::FastConnect { contact } => json(api.fast_connect(&contact).await?),
         R::FastSessions => json(api.fast_sessions().await?),
+        R::DeliverySettings => json(api.delivery_settings().await?),
+        R::SetDelivery { setting } => json(api.set_delivery(setting).await?),
     }
 }
 

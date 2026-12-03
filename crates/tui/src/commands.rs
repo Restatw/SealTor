@@ -250,6 +250,18 @@ pub const COMMANDS: &[Command] = &[
         arg: Arg::None,
     },
     Command {
+        name: "/delivery",
+        usage: [
+            "/delivery [confirm on|off | redeposit <天> | keep <天>]",
+            "/delivery [confirm on|off | redeposit <days> | keep <days>]",
+        ],
+        help: [
+            "遺失訊息的補送：單獨寄出的送達確認、幾天後重存、保留幾天",
+            "recovery of lost messages: standalone confirmations, redeposit and keep times",
+        ],
+        arg: Arg::Other,
+    },
+    Command {
         name: "/fast",
         usage: ["/fast [on|off|connect <名字>]", "/fast [on|off|connect <name>]"],
         help: [
@@ -942,6 +954,7 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
             )));
         }
         "/fast" => fast(api.as_ref(), rest, &mut lines).await?,
+        "/delivery" => delivery(api.as_ref(), rest, &mut lines).await?,
         "/fetch" => {
             let n = api.fetch_once(std::time::Duration::from_secs(60)).await?;
             lines.push(ok(tr!("從 relay 收到 {n} 則新訊息", "{n} new message(s) from relays")));
@@ -955,6 +968,47 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
         out.push(Out::Lines(lines));
     }
     Ok(out)
+}
+
+/// `/delivery`: PROTOCOL.md §8 settings.
+async fn delivery(api: &dyn Api, rest: &str, lines: &mut Vec<Line<'static>>) -> Result<()> {
+    use sealtor_api::DeliverySetting as D;
+    let usage = || {
+        anyhow::anyhow!(trs!(
+            "用法：/delivery、/delivery confirm on|off、/delivery redeposit <1–6 天>、/delivery keep <7–90 天>",
+            "usage: /delivery, /delivery confirm on|off, /delivery redeposit <1–6 days>, /delivery keep <7–90 days>"
+        ))
+    };
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let setting = match words.as_slice() {
+        [] => None,
+        ["confirm", "on"] => Some(D::Confirmations(true)),
+        ["confirm", "off"] => Some(D::Confirmations(false)),
+        ["redeposit", n] => Some(D::RedepositDays(n.parse().map_err(|_| usage())?)),
+        ["keep", n] => Some(D::KeepDays(n.parse().map_err(|_| usage())?)),
+        _ => return Err(usage()),
+    };
+    if let Some(setting) = setting {
+        api.set_delivery(setting).await?;
+    }
+    let d = api.delivery_settings().await?;
+    let (r, k) = (d.redeposit_days, d.keep_days);
+    lines.push(Line::raw(if d.confirmations {
+        trs!(
+            "送達確認：會單獨寄出（10–30 分鐘內；對方因此大致知道你何時上線）",
+            "confirmations: sent on their own (within 10–30 min; the contact roughly learns when you were online)"
+        )
+    } else {
+        trs!(
+            "送達確認：只跟著你的訊息一起寄出（缺號仍會回報）",
+            "confirmations: only along with your messages (gaps are still reported)"
+        )
+    }));
+    lines.push(Line::raw(tr!(
+        "未確認的訊息：{r} 天後重新存進對方的 relay，最多保留 {k} 天",
+        "unconfirmed messages: deposited again after {r} days, kept up to {k} days"
+    )));
+    Ok(())
 }
 
 async fn fast(api: &dyn Api, rest: &str, lines: &mut Vec<Line<'static>>) -> Result<()> {

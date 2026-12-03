@@ -1,4 +1,4 @@
-# SealTor Protocol Specification (protocol v6, database schema v14)
+# SealTor Protocol Specification (protocol v6, database schema v15)
 
 **English** | [繁體中文](zh-TW/PROTOCOL.md)
 
@@ -127,7 +127,8 @@ Content =
   FileChunk { file_id, index: u32, data }   bytes [index × 48 KiB, …) of a file of the sender's account
   FastOffer(FastOffer)                      ┐ fast path negotiation (FAST_PATH.md); contacts only,
   FastAnswer(FastAnswer)                    ┘ never between own devices
-  (variants 14–29 were the persona and group messages of 0.3.x; they were removed and no longer decode, so they are refused)
+  Removed14 … Removed29                     placeholders for the persona and group messages of 0.3.x; always refused
+  SeqState(SeqState)                        sequence state and confirmations (§8.3); only from a known device
 FastOffer   { session: [u8;16], cert: SHA-256 of the QUIC certificate, candidates: [FastCandidate] (≤ 16), expires_ms }
 FastAnswer  { session, cert: Option<…> (None = declined), candidates: [FastCandidate] }
 FastCandidate { path: lan|upnp|direct|relayed, addr: "ip:port" (≤ 64 bytes; `lan` must be a private or loopback IPv4) }
@@ -219,6 +220,8 @@ Content restrictions:
 - `FileChunk`: non-empty, ≤ 48 KiB, `index` < 342; once the description is known, `index` < `chunks` and the length is exactly that chunk's;
 - `DeviceList`: its account_pub must equal the sender account key and its signature must be valid;
 - `Link` is handled by §4.2 and always refused here;
+- `Removed14` … `Removed29` are refused;
+- `SeqState` only from a known device, and well formed (§8.3);
 
 ### 4.4 Applying (in the same transaction)
 1. Unknown account: create the contact (name taken from the device name, keeping only alphanumerics and `-_`, at most 32 characters, with a suffix on collisions).
@@ -229,9 +232,11 @@ Content restrictions:
    - `Contact`: merge — the first 16 bytes of the account key must equal `account`; devices must pass the bundle signature check, belong to that account and be on its list; newly learned devices receive our introduction;
    - `ContactRemoved`: delete that contact and rotate our own routes (§5);
    - `File` / `SentFile`: store the description (chunks stored earlier beyond `chunks` are dropped); `FileChunk`: store the chunk.
+   - `SeqState`: §8.5 (confirm, send again, answer `gone`) and §8.4 (`sent`, `gone`).
    - From an account blocked on this device (`blocked` table): `Text`, `File` and `FileChunk` are acknowledged but neither stored (beyond a bodiless record for de-duplication) nor shown; everything else is handled as usual.
 4. Store the Olm session (and the updated Olm account) and the message (`SentText` and `SentFile` are stored as messages "sent by me" in that conversation; a `FileChunk` is stored without its data, only to recognize redeliveries).
    If this completed a file, check its hash and report it complete or corrupt.
+   If bit 63 of `counter` is set, the sender device takes part in §8, and a sequenced message (`Text`, `SentText`, `File`, `SentFile`, `FileChunk`) records its number (§8.4), from blocked accounts too.
 5. If the sender device was previously unknown: send back our routes (this also confirms the session).
 6. If the device set of a contact (not our own account) changed: sync that contact to our other devices.
 
@@ -293,10 +298,7 @@ Client onion listener: 32 concurrent connections; per connection burst 200, 20 e
 
 ---
 
-## 8. Conversation sequence and recovery (design, not implemented)
-
-> **Status:** a design. Nothing in this section is implemented yet; until it
-> is, §1–§7 describe the protocol and this section does not bind the code.
+## 8. Conversation sequence and recovery
 
 **Problem.** Once a copy sits in a relay mailbox, the sender stops retrying it
 (`Relayed`, §5). The relay keeps it in memory only, for 7 days by default
@@ -338,14 +340,15 @@ A new `Content` variant, after placeholders for indexes 14–29 (§2.3):
 ```
 SeqState {
   received: u64,                  every seq ≤ received from you arrived (0 = none)
+  seen: u64,                      the highest seq from you that arrived
   missing: [(from, to)],          ranges above `received` known to be missing; ≤ 32 ranges
   sent: u64,                      the highest seq I sent you (lets you spot a lost tail)
   gone: [(from, to)],             ranges you asked for that I can no longer send; ≤ 32 ranges
 }
 ```
-Checks (§4.3): only from a known device; ranges non-empty, ascending, not
-overlapping, `missing` above `received`, `gone` at most `sent`. Otherwise
-refuse.
+Checks (§4.3): only from a known device; ranges start at 1 or above, are
+non-empty, ascending and neither overlap nor touch; `seen` ≥ `received`,
+`missing` above `received`, `gone` at most `sent`. Otherwise refuse.
 
 ### 8.4 Receiver (R, about sender device S)
 - Keeps `received` (highest contiguous seq) and the seqs above it that arrived.
@@ -374,18 +377,20 @@ refuse.
 ### 8.5 Sender (S, about recipient device R)
 - Keeps `(R, seq, message_id)` for every sequenced copy until it is confirmed.
 - On `SeqState`:
-  - every seq ≤ `received`, and every seq above it that is not `missing`, is
-    confirmed: the row is dropped, and the message becomes `Delivered` (✓ for
+  - every seq ≤ `received`, and every seq up to `seen` that is not
+    `missing`, is confirmed: the row is dropped, and the message becomes `Delivered` (✓ for
     the user, also through relays) as soon as one device of the contact
     confirmed it, as a direct `Ack` does today;
-  - every seq in `missing`, or between `received` and `sent` that S knows to
-    have sent, is queued again: a new outbox entry, Olm-encrypted afresh (the
+  - every seq in `missing` that S still holds is queued again (one still in
+    the outbox is left alone): a new outbox entry, Olm-encrypted afresh (the
     old ciphertext may use message keys R already dropped). At most 500 per
     `SeqState`; the rest wait for the next one. Resent copies go to R's relay
     mailboxes only, never directly, so a direct path does not show that a copy
     is a resend; a device without mailboxes (Tor-only) gets them directly;
-  - a seq whose message or file data is gone (conversation deleted, contact
-    removed) is answered in `gone`.
+  - a seq in `missing` that S no longer holds (confirmed earlier, past the
+    keep time, or its conversation deleted) is answered in `gone`;
+  - if `seen` is below the highest seq S sent R, S sends R a `SeqState` soon
+    (30 s – 5 min), so R learns `sent` and reports the tail it lacks.
 - **Without any `SeqState`**: a copy that stays unconfirmed for 3 days (the
   *redeposit* time) is
   queued again as for `missing` (the outbox entry, and with it the old
@@ -411,12 +416,21 @@ refuse.
   already in its database (§7), so nothing new is stored in clear.
 
 ### 8.7 Storage (schema v15)
-- `seq_out (target_device, next)`: the next seq per recipient device.
-- `seq_sent (target_device, seq, message_id, sent_at_ms, redeposit_at_ms)`:
-  unconfirmed copies.
-- `seq_in (sender_device, received, above)`: `above` = the seqs past
-  `received` that arrived, as ranges.
-- `contact_devices.seq_capable`, and the same for own devices.
+- `contact_devices.seq_next` (the next seq to that device) and
+  `contact_devices.seq_capable`; our own other devices are contact devices too.
+- `outbox.seq` (the copy's number, if sequenced) and `outbox.relay_only`
+  (a resent copy).
+- `seq_sent (target_device, seq, message_id, sent_at_ms, deposited_at_ms)`:
+  unconfirmed copies. A direct `Ack` drops the row as a confirmation would.
+- `seq_peer (device_id, received, above, head, dirty, report_due_ms,
+  gap_since_ms, gone)`: what arrived from that device (`above`: the seqs past
+  `received`, as ranges `a-b,c-d`), its last `sent`, whether something is to
+  report and when, and the `gone` ranges to report to it.
+- `seq_settings (name, value)`: `confirmations`, `redeposit_days`, `keep_days`.
+
+The settings are `/delivery` in the TUI (`delivery_settings` /
+`set_delivery` in the daemon protocol). After reporting a gap, R reports the
+same gap again only after an hour, since S may be offline.
 
 ### 8.8 Decisions
 - One device of the contact confirming a message is enough for `Delivered`

@@ -18,12 +18,14 @@ mod invite;
 mod keyfile;
 mod net;
 mod payload;
+mod seq;
 
 pub use fast::{FastOption, FastOverride, FastSession, FastSettings, FastState};
 pub use files::{CHUNK_SIZE, MAX_FILE_BYTES, clean_name};
 pub use invite::{INVITE_TTL_MS, Invite, InviteError, LINK_TTL_MS, LinkRequest};
 pub use sealtor_crypto::kdf::KdfParams;
 pub use sealtor_storage::{Contact, FileStatus, MessageKind, MessageState, MyMailbox, StoredMessage};
+pub use seq::{DeliverySetting, DeliverySettings, KEEP_DAYS, REDEPOSIT_DAYS};
 
 use hlc::Hlc;
 use keyfile::{KDF_FILE, KDF_FILE_NEW, KeyFile};
@@ -109,6 +111,8 @@ pub enum CoreError {
     AccessRefused(String),
     #[error("not an access code (sealtor-relay-code1:…)")]
     BadAccessCode,
+    #[error("redeposit takes 1–6 days, keep 7–90 days")]
+    BadDeliverySetting,
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -197,6 +201,12 @@ pub enum Event {
         account: String,
     },
     Warning(String),
+    /// Messages from a contact were lost for good: its device could no
+    /// longer send them again (PROTOCOL.md §8).
+    MessagesLost {
+        from: String,
+        count: u64,
+    },
     /// A private relay refused our access code (or we have none for it): its
     /// mailboxes wait until [`Core::set_relay_code`] gives a new one.
     RelayAccessRefused {
@@ -342,6 +352,8 @@ pub(crate) struct Inner {
     /// Devices we could not reach directly lately (ms): sent through their
     /// relays meanwhile.
     pub unreachable: Mutex<std::collections::HashMap<[u8; 16], u64>>,
+    /// Sequence timers shrunk to milliseconds (tests only).
+    pub seq_test: std::sync::atomic::AtomicBool,
 }
 
 impl Inner {
@@ -756,6 +768,7 @@ impl Core {
             started: Default::default(),
             unreachable: Mutex::new(Default::default()),
             relay_access: Mutex::new(relay_access),
+            seq_test: Default::default(),
         });
         Ok((
             Self {
@@ -1535,6 +1548,22 @@ impl Core {
 
 impl Core {
     // ------------------------------------------------------------ fast path
+
+    /// Settings of the recovery of lost messages (PROTOCOL.md §8).
+    pub async fn delivery_settings(&self) -> Result<DeliverySettings> {
+        self.inner.db_core(|s| seq::settings(s)).await
+    }
+
+    pub async fn set_delivery(&self, setting: DeliverySetting) -> Result<()> {
+        self.inner.db_core(move |s| seq::set_setting(s, setting)).await
+    }
+
+    /// Shrinks the timers of PROTOCOL.md §8 to milliseconds, and its "days"
+    /// to seconds. For tests only.
+    #[doc(hidden)]
+    pub fn test_fast_sequence(&self) {
+        self.inner.seq_test.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 
     /// The global fast path settings.
     pub async fn fast_settings(&self) -> Result<FastSettings> {

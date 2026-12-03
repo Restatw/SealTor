@@ -16,8 +16,8 @@ pub mod wire;
 pub use local::Local;
 pub use remote::RemoteClient;
 pub use sealtor_core::{
-    FastOption, FastOverride, FastSession, FastSettings, FastState, FileInfo, FileStatus, MessageKind, MessageState,
-    Mode, OwnDevice,
+    DeliverySetting, DeliverySettings, FastOption, FastOverride, FastSession, FastSettings, FastState, FileInfo,
+    FileStatus, MessageKind, MessageState, Mode, OwnDevice,
 };
 pub use server::serve;
 pub use types::{AppEvent, ContactDeviceInfo, ContactInfo, FileData, Info, MessageInfo, NetStatus, TorState};
@@ -115,6 +115,11 @@ pub trait Api: Send + Sync {
     /// Offers a fast path; the outcome arrives as an event.
     async fn fast_connect(&self, contact: &str) -> Result<()>;
     async fn fast_sessions(&self) -> Result<Vec<FastSession>>;
+
+    /// Recovery of lost messages (PROTOCOL.md §8): confirmations, redeposit
+    /// and keep times.
+    async fn delivery_settings(&self) -> Result<DeliverySettings>;
+    async fn set_delivery(&self, setting: DeliverySetting) -> Result<()>;
 }
 
 /// Bytes as standard base64 in JSON.

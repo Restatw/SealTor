@@ -3,8 +3,8 @@
 use crate::ipc::{self, BoxConn};
 use crate::wire::{self, ClientFrame, PROTOCOL_VERSION, Reply, Request, ServerFrame};
 use crate::{
-    Api, ApiError, AppEvent, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo,
-    Info, MessageInfo, NetStatus, OwnDevice, Result,
+    Api, ApiError, AppEvent, ContactInfo, DeliverySetting, DeliverySettings, FastOption, FastOverride, FastSession,
+    FastSettings, FileData, FileInfo, Info, MessageInfo, NetStatus, OwnDevice, Result,
 };
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -314,5 +314,13 @@ impl Api for RemoteClient {
 
     async fn fast_sessions(&self) -> Result<Vec<FastSession>> {
         self.call(Request::FastSessions).await
+    }
+
+    async fn delivery_settings(&self) -> Result<DeliverySettings> {
+        self.call(Request::DeliverySettings).await
+    }
+
+    async fn set_delivery(&self, setting: DeliverySetting) -> Result<()> {
+        self.call(Request::SetDelivery { setting }).await
     }
 }

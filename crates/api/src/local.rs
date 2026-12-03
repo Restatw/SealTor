@@ -1,8 +1,8 @@
 //! [`Api`] on a core that lives in this process.
 
 use crate::{
-    Api, AppEvent, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo, Info,
-    MessageInfo, NetStatus, OwnDevice, Result,
+    Api, AppEvent, ContactInfo, DeliverySetting, DeliverySettings, FastOption, FastOverride, FastSession, FastSettings,
+    FileData, FileInfo, Info, MessageInfo, NetStatus, OwnDevice, Result,
 };
 use async_trait::async_trait;
 use sealtor_core::{Core, Event};
@@ -245,5 +245,13 @@ impl Api for Local {
 
     async fn fast_sessions(&self) -> Result<Vec<FastSession>> {
         Ok(self.core.fast_sessions().await?)
+    }
+
+    async fn delivery_settings(&self) -> Result<DeliverySettings> {
+        Ok(self.core.delivery_settings().await?)
+    }
+
+    async fn set_delivery(&self, setting: DeliverySetting) -> Result<()> {
+        Ok(self.core.set_delivery(setting).await?)
     }
 }

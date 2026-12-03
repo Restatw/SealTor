@@ -66,6 +66,7 @@ sealtor-tui --relay <relay.onion:7100>   # first run asks for a device name and 
 4. `/chat bob`, then just type. Press `/` for the command menu.
 5. Files: `/file <path>` (or drop a file onto the window) sends one to the open chat; `/files` lists the conversation's files and `/save <n> [dest]` saves one (to `~/Downloads` by default, never overwriting).
 6. `/block bob` drops bob's messages and files on this device (he cannot tell); `/unblock bob` undoes it.
+7. A message a relay lost is noticed and sent again by itself; `/delivery` shows and sets how (docs/PROTOCOL.md §8).
 
 Delivery marks: `◌ sending`, `✓ delivered`, `✉ in relay` (recipient offline), `✗ refused`.
 Underlined text (invites, link codes, safety numbers, ids) is copied with a click; the mouse wheel scrolls, and selecting text needs Shift in most terminals.

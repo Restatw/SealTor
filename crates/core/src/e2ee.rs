@@ -328,7 +328,8 @@ pub(crate) fn seal(s: &mut Store, inner: &Inner, item: &OutboxItem, now: u64) ->
     let payload = Payload {
         message_id: m.message_id,
         sender_account: me.account_id,
-        counter: m.counter,
+        // A sequenced copy carries its number to this device (PROTOCOL.md §8.1).
+        counter: item.seq.map_or(m.counter, |q| crate::seq::SEQ_BIT | q),
         sent_at_ms: m.sent_at_ms,
         hlc: m.hlc,
         intro,
@@ -630,6 +631,9 @@ fn accept(
         Content::Link(_) => refuse!("unexpected link message"),
         Content::FastOffer(_) | Content::FastAnswer(_) if is_self => refuse!("fast path between own devices"),
         Content::FastOffer(o) if !crate::fast::valid_offer(o) => refuse!("invalid fast path offer"),
+        c if c.removed() => refuse!("removed message type"),
+        Content::SeqState(_) if known.is_none() => refuse!("sequence state from an unknown device"),
+        Content::SeqState(st) if !crate::seq::valid_state(st) => refuse!("invalid sequence state"),
         Content::FastAnswer(a) if !crate::fast::valid_answer(a) => refuse!("invalid fast path answer"),
         _ => {}
     }
@@ -700,7 +704,10 @@ fn accept(
             device: sender,
             answer: answer.clone(),
         }),
+        Content::SeqState(st) => crate::seq::on_state(s, inner, &sender, &account, st, now, &mut events)?,
         Content::Text(_) | Content::SentText { .. } | Content::Link(_) => {}
+        // The placeholders for removed messages, refused above.
+        _ => {}
     }
     s.save_olm_session(&sender, &d.session.session_id(), &d.session.to_pickle()?, now)?;
     if let Some(a) = &d.account {
@@ -782,6 +789,14 @@ fn accept(
         },
         now,
     )?;
+    // A sequenced message: the sender takes part in PROTOCOL.md §8, and we
+    // note its number (also from a blocked sender, so blocking stays invisible).
+    if payload.counter & crate::seq::SEQ_BIT != 0 {
+        s.set_seq_capable(&sender)?;
+        if payload.content.sequenced() {
+            crate::seq::on_received(s, inner, &sender, payload.counter & !crate::seq::SEQ_BIT, now)?;
+        }
+    }
     // The last piece of a file (description or chunk) completes it.
     let file = match &payload.content {
         Content::File(f) | Content::SentFile { file: f, .. } => Some(f.file_id),

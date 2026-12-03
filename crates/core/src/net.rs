@@ -455,6 +455,14 @@ pub(crate) async fn outbox_loop(inner: Arc<Inner>) {
 
 pub(crate) async fn run_outbox_once(inner: &Arc<Inner>) -> NetResult<()> {
     let _exclusive = inner.outbox_run.lock().await;
+    // Redeposits and sequence reports due (PROTOCOL.md §8) join this round.
+    let i = inner.clone();
+    if let Err(e) = inner
+        .db_core(move |s| s.atomic(|s| crate::seq::run(s, &i, now_ms())))
+        .await
+    {
+        inner.emit(Event::Warning(format!("sequence: {e}")));
+    }
     let due = inner.db(|db| db.due_outbox(now_ms(), OUTBOX_BATCH)).await?;
     if due.is_empty() {
         return Ok(());
@@ -478,6 +486,8 @@ struct Outgoing {
     message_id: Uuid,
     kind: MessageKind,
     attempts: u32,
+    /// A resent copy: through relays only (PROTOCOL.md §8.5).
+    relay_only: bool,
     /// Wrapped in a new sealed-sender envelope for every send.
     ready: e2ee::Ready,
 }
@@ -496,6 +506,7 @@ async fn seal_batch(inner: &Arc<Inner>, items: Vec<OutboxItem>) -> Result<Vec<Ou
                         message_id: item.message.message_id,
                         kind: item.message.kind,
                         attempts: item.attempts,
+                        relay_only: item.relay_only,
                         ready,
                     })
                 })
@@ -528,12 +539,19 @@ async fn deliver_batch(inner: &Arc<Inner>, device: [u8; 16], items: Vec<OutboxIt
     let kinds: HashMap<Uuid, MessageKind> = batch.iter().map(|o| (o.message_id, o.kind)).collect();
     let visible = |id: &Uuid| !own_device && matches!(kinds.get(id), Some(MessageKind::Text | MessageKind::File));
     let mut done: HashSet<Uuid> = HashSet::new();
+    // Resent copies go through relays only, unless there are none.
+    let direct: Vec<&Outgoing> = batch
+        .iter()
+        .filter(|o| !(o.relay_only && !mailboxes.is_empty()))
+        .collect();
 
     // Fast path first (a live QUIC session, see `fast`), then onion direct.
     let mut answered = None;
-    if let Some(conn) = inner.fast.connection(&device) {
+    if direct.is_empty() {
+        // Nothing may go directly.
+    } else if let Some(conn) = inner.fast.connection(&device) {
         match conn.open_stream().await {
-            Ok(s) => match exchange(s, &batch).await {
+            Ok(s) => match exchange(s, &direct).await {
                 Ok(outcome) => answered = Some(outcome),
                 Err(e) => tracing::debug!("fast path to {} failed: {e}", short_hex(&device)),
             },
@@ -551,9 +569,10 @@ async fn deliver_batch(inner: &Arc<Inner>, device: [u8; 16], items: Vec<OutboxIt
             .is_some_and(|t| now_ms().saturating_sub(*t) < UNREACHABLE_MS);
     if answered.is_none()
         && !skip_direct
+        && !direct.is_empty()
         && let Some(address) = &address
     {
-        match try_direct(inner, address, &batch).await {
+        match try_direct(inner, address, &direct).await {
             Ok(outcome) => {
                 inner.unreachable.lock().unwrap().remove(&device);
                 answered = Some(outcome)
@@ -630,7 +649,7 @@ async fn backoff(inner: &Arc<Inner>, device: [u8; 16], id: Uuid, attempts: u32) 
 
 /// Sends a batch on one direct connection. Returns, per answered message,
 /// `None` if acked or `Some(reason)` if the peer refused it for good.
-async fn try_direct(inner: &Arc<Inner>, address: &str, batch: &[Outgoing]) -> NetResult<Vec<(Uuid, Option<String>)>> {
+async fn try_direct(inner: &Arc<Inner>, address: &str, batch: &[&Outgoing]) -> NetResult<Vec<(Uuid, Option<String>)>> {
     let s = timeout(
         CONNECT_TIMEOUT,
         inner
@@ -642,7 +661,7 @@ async fn try_direct(inner: &Arc<Inner>, address: &str, batch: &[Outgoing]) -> Ne
 }
 
 /// The sending side of the frame protocol on an open stream (onion or fast path).
-async fn exchange(mut s: BoxStream, batch: &[Outgoing]) -> NetResult<Vec<(Uuid, Option<String>)>> {
+async fn exchange(mut s: BoxStream, batch: &[&Outgoing]) -> NetResult<Vec<(Uuid, Option<String>)>> {
     write_frame(
         &mut s,
         &Frame::Hello {
