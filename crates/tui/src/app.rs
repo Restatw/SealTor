@@ -308,6 +308,33 @@ impl App {
                 ));
                 contacts_changed = true;
             }
+            Event::ContactDevicesChanged {
+                name,
+                added,
+                recovered,
+                was_verified,
+            } => {
+                let name = clean(&name);
+                let ids = added.iter().map(|a| clean(a)).collect::<Vec<_>>().join(", ");
+                self.warn(if recovered {
+                    tr!(
+                        "{name} 的帳號用救援詞救回了，之前的裝置都不在了。如果不是他本人做的，就是有人拿到了他的救援詞：請用其他管道確認後再 /verify {name}",
+                        "{name}'s account was restored from its recovery phrase and its earlier devices are gone. If it was not them, someone has their phrase: check with them another way, then /verify {name}"
+                    )
+                } else {
+                    tr!(
+                        "{name} 的帳號多了裝置（{ids}）。如果不是他本人加的，就是有人拿到了他的帳號金鑰：請用其他管道確認後再 /verify {name}",
+                        "{name}'s account has a new device ({ids}). If they did not add it, someone has their account key: check with them another way, then /verify {name}"
+                    )
+                });
+                if was_verified {
+                    self.warn(tr!(
+                        "{name} 已不再標示為已驗證，直到你們重新比對安全碼",
+                        "{name} is no longer marked verified until you compare safety numbers again"
+                    ));
+                }
+                contacts_changed = true;
+            }
             Event::SentFromOtherDevice {
                 to,
                 message_id,

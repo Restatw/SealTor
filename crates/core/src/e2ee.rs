@@ -175,23 +175,52 @@ pub(crate) fn sync_contact(
     queue_control(s, inner, &me, &targets, &sync, now)
 }
 
+/// Device list versions from this value on come from a wall clock: an
+/// account restored with its recovery phrase (`Core::init_recovered`).
+/// Ordinary lists count up from 1 and never get near it.
+pub(crate) const RECOVERED_VERSION: u64 = 1_000_000_000_000;
+
+/// What a newer device list changed.
+pub(crate) struct ListChange {
+    /// Devices of ours that are gone (already forgotten).
+    pub gone: Vec<DeviceId>,
+    /// Devices on the new list that the list before did not have. Empty for
+    /// the first list we learn of an account: nothing was added then.
+    pub added: Vec<[u8; 32]>,
+    /// The account was restored from its recovery phrase: a wall-clock
+    /// version, and none of the devices before is on the new list.
+    pub recovered: bool,
+}
+
 /// Stores `list` as `account`'s device list if it is valid and newer, and
-/// forgets that account's devices that are not on it. Returns the removed
-/// devices, or `None` if the list was not applied.
+/// forgets that account's devices that are not on it. Returns what changed,
+/// or `None` if the list was not applied.
 pub(crate) fn apply_device_list(
     s: &mut Store,
     account: &AccountId,
     account_pub: &[u8; 32],
     list: &DeviceList,
-) -> Result<Option<Vec<DeviceId>>> {
+) -> Result<Option<ListChange>> {
     if list.account_pub != *account_pub || list.verify().is_err() {
         return Ok(None);
     }
+    let before = s.contact_by_account(account)?.as_ref().and_then(stored_list);
     if !s.set_device_list(account, list.version, &list.to_bytes()?)? {
         return Ok(None);
     }
+    let (added, recovered) = match &before {
+        None => (vec![], false),
+        Some(b) => (
+            list.devices.iter().filter(|d| !b.contains(d)).copied().collect(),
+            list.version >= RECOVERED_VERSION && !b.devices.iter().any(|d| list.contains(d)),
+        ),
+    };
     let Some(c) = s.contact_by_account(account)? else {
-        return Ok(Some(vec![]));
+        return Ok(Some(ListChange {
+            gone: vec![],
+            added,
+            recovered,
+        }));
     };
     let gone: Vec<DeviceId> = c
         .devices
@@ -200,7 +229,38 @@ pub(crate) fn apply_device_list(
         .map(|d| d.device_id)
         .collect();
     s.remove_contact_devices(&gone)?;
-    Ok(Some(gone))
+    Ok(Some(ListChange { gone, added, recovered }))
+}
+
+/// A contact's account got a device we did not know of, or was restored
+/// from its recovery phrase: that is also what someone holding its account
+/// key would do. The user is told, and a verified contact is no longer
+/// verified until the safety number is compared again. Not for our own account.
+pub(crate) fn note_list_change(
+    s: &mut Store,
+    account: &AccountId,
+    change: &ListChange,
+    events: &mut Vec<Event>,
+) -> Result<()> {
+    if change.added.is_empty() && !change.recovered {
+        return Ok(());
+    }
+    let Some(c) = s.contact_by_account(account)? else {
+        return Ok(());
+    };
+    if c.is_self {
+        return Ok(());
+    }
+    if c.verified {
+        s.set_verified(account, false)?;
+    }
+    events.push(Event::ContactDevicesChanged {
+        name: c.name,
+        added: change.added.iter().map(|d| hex::encode(&d[..4])).collect(),
+        recovered: change.recovered,
+        was_verified: c.verified,
+    });
+    Ok(())
 }
 
 /// One outbox item, encrypted for its device and ready to go out.
@@ -650,8 +710,11 @@ fn accept(
         events.push(Event::ContactAutoAdded { name });
     }
     let mut apply_list = |s: &mut Store, list: &DeviceList, events: &mut Vec<Event>| -> Result<()> {
-        if let Some(gone) = apply_device_list(s, &account, &account_pub, list)? {
-            devices_changed |= !gone.is_empty();
+        if let Some(change) = apply_device_list(s, &account, &account_pub, list)? {
+            devices_changed |= !change.gone.is_empty() || !change.added.is_empty();
+            if !is_self {
+                note_list_change(s, &account, &change, events)?;
+            }
             if is_self && !list.contains(&me.cert.device_pub) {
                 events.push(Event::Warning(
                     "this device was removed from your account by your primary device".into(),
@@ -858,8 +921,10 @@ fn apply_contact_sync(
     }
     let name = s.ensure_contact(&cs.account, &cs.name, now)?;
     s.set_verified(&cs.account, cs.verified)?;
-    if let Some(l) = &cs.list {
-        apply_device_list(s, &cs.account, &pubkey, l)?;
+    if let Some(l) = &cs.list
+        && let Some(change) = apply_device_list(s, &cs.account, &pubkey, l)?
+    {
+        note_list_change(s, &cs.account, &change, events)?;
     }
     let list = s.contact_by_account(&cs.account)?.and_then(|c| stored_list(&c));
     let mut new = Vec::new();

@@ -379,6 +379,25 @@ fn print_event(ev: Event) {
                 clean(&name)
             )
         }
+        Event::ContactDevicesChanged {
+            name,
+            added,
+            recovered,
+            was_verified,
+        } => {
+            let name = clean(&name);
+            if recovered {
+                println!("! {name}'s account was restored from its recovery phrase; its earlier devices are gone")
+            } else {
+                println!("! {name}'s account has a new device ({})", clean(&added.join(", ")))
+            }
+            println!(
+                "! if they did not do it, someone has their keys: check with them another way, then /verify {name}"
+            );
+            if was_verified {
+                println!("! {name} is no longer marked verified")
+            }
+        }
         Event::SentFromOtherDevice {
             to, body, sent_at_ms, ..
         } => {

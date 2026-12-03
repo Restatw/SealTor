@@ -158,6 +158,17 @@ pub enum Event {
     ContactAutoAdded {
         name: String,
     },
+    /// A contact's account has a device it did not have before, or was
+    /// restored from its recovery phrase. Either is also what someone who
+    /// stole its account key would do, so a verified contact is no longer
+    /// verified (`was_verified`) until the safety number is compared again.
+    ContactDevicesChanged {
+        name: String,
+        /// Short ids (hex) of the new devices.
+        added: Vec<String>,
+        recovered: bool,
+        was_verified: bool,
+    },
     /// One of our other devices sent a message (its copy reached us).
     SentFromOtherDevice {
         to: String,
@@ -917,22 +928,32 @@ impl Core {
         let dev = invite::contact_device(&inv.bundle, &inv.routes, Some(inv.token))?;
         let name = name.to_owned();
         let inner = self.inner.clone();
-        let stored = self
+        let (stored, events) = self
             .inner
             .db_core(move |s| {
                 s.atomic(|s| {
                     let now = now_ms();
+                    let mut events = Vec::new();
                     let stored = s.ensure_contact(&account_id, &name, now)?;
-                    e2ee::apply_device_list(s, &account_id, &inv.bundle.cert.account_pub, &inv.list)?;
+                    // An invite from a known contact may carry a list with new
+                    // devices, or the list of an account restored from its phrase.
+                    if let Some(change) =
+                        e2ee::apply_device_list(s, &account_id, &inv.bundle.cert.account_pub, &inv.list)?
+                    {
+                        e2ee::note_list_change(s, &account_id, &change, &mut events)?;
+                    }
                     if !s.upsert_contact_device(&account_id, &dev, now)? {
                         return Err(CoreError::Internal("device belongs to another contact".into()));
                     }
                     e2ee::queue_routes(s, &inner, &account_id, &[dev.device_id], now)?;
                     e2ee::sync_contact(s, &inner, &account_id, None, now)?;
-                    Ok(stored)
+                    Ok((stored, events))
                 })
             })
             .await?;
+        for e in events {
+            self.inner.emit(e);
+        }
         self.inner.outbox_wake.notify_one();
         Ok(stored)
     }

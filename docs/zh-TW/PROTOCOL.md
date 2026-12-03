@@ -42,6 +42,7 @@ DeviceList { account_pub, version, devices, signature = Ed25519(AccountKey, 簽�
 ```
 - 版本只能前進；接收端只存 `version` **嚴格大於**已存版本的清單（`set_device_list`）。
 - 套用新清單時，刪除該帳號所有 `device_pub` 不在清單上的裝置（session、路由、outbox 一併刪除）。
+- **聯絡人**的新清單（來自 intro、`DeviceList`、`Contact` 同步或邀請碼）如果多了前一份清單沒有的裝置，或來自用救援詞救回的帳號（`version` ≥ 10^12，這是時鐘值，從 1 往上數的一般清單永遠到不了，而且清單上沒有任何先前的裝置），就會通知使用者（`ContactDevicesChanged`），並取消這位聯絡人的「已驗證」。拿到對方帳號金鑰或救援詞的人也會做出一樣的事，所以必須重新比對安全碼。第一次得知某個帳號的清單不算變動。
 - `list_covers(list, bundle)` = 清單簽章有效 ∧ `list.account_pub == bundle.cert.account_pub` ∧ 清單含 `bundle.cert.device_pub`。
 
 ### 1.4 安全碼

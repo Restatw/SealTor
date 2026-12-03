@@ -46,6 +46,7 @@ DeviceList { account_pub, version, devices, signature = Ed25519(AccountKey, sign
 ```
 - Versions only move forward: a receiver stores a list only if its `version` is **strictly greater** than the stored one (`set_device_list`).
 - Applying a new list deletes every device of that account whose `device_pub` is not on it (sessions, routes and outbox entries included).
+- A newer list of a **contact** (from an intro, a `DeviceList`, a `Contact` sync or an invite) that adds a device the list before did not have, or that comes from an account restored with its recovery phrase (`version` ≥ 10^12, a wall-clock value that ordinary lists counting up from 1 never reach, and none of the earlier devices on it), is shown to the user (`ContactDevicesChanged`), and the contact is no longer verified. Someone holding the contact's account key or phrase would do the same, so the safety number has to be compared again. The first list learned of an account is not a change.
 - `list_covers(list, bundle)` = list signature valid ∧ `list.account_pub == bundle.cert.account_pub` ∧ the list contains `bundle.cert.device_pub`.
 
 ### 1.4 Safety number
