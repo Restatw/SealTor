@@ -291,3 +291,139 @@ Client onion listener: 32 concurrent connections; per connection burst 200, 20 e
   Removing a contact deletes the files of that conversation.
 - Databases from 0.3.x may still hold the persona and group tables (`personas`, `groups`, `group_*`) and the column `local_account.persona`. They are kept, so that a persona's data stays readable with an older release, but nothing reads them any more.
 
+---
+
+## 8. Conversation sequence and recovery (design, not implemented)
+
+> **Status:** a design. Nothing in this section is implemented yet; until it
+> is, §1–§7 describe the protocol and this section does not bind the code.
+
+**Problem.** Once a copy sits in a relay mailbox, the sender stops retrying it
+(`Relayed`, §5). The relay keeps it in memory only, for 7 days by default
+(§6), and loses it on a restart. A recipient offline for longer, or behind a
+restarted relay, never gets it, and neither side learns that it is missing.
+`Payload.counter` cannot tell: it counts every message of the sending device,
+to everyone, so a receiver always sees gaps.
+
+**Goal.** A relay becomes a buffer, not the only copy. The sender keeps what
+it sent until the recipient device confirms it, the receiver notices what is
+missing, and either side can start recovery. Neither needs the other to be
+online at the same time: everything below also travels through mailboxes.
+
+### 8.1 Sequence numbers
+- Each **pair of devices** (sender device S, recipient device R) has its own
+  sequence, starting at 1. It matches the Olm session and the outbox, both per
+  device pair. A device linked later starts new pairs at 1, so it never asks
+  for what was sent before it existed.
+- Sequenced: every message stored with kind `Text`, `File` or `FileChunk`,
+  including `SentText` / `SentFile` to our own devices. Not sequenced: control
+  messages (`Routes`, `DeviceList`, `Contact`, fast path, …), which carry state
+  where the latest wins.
+- The number is assigned when the outbox entry for R is created and never
+  changes; a resent copy carries the same `message_id` and the same number.
+- **On the wire** it reuses `Payload.counter`, so `Payload` keeps its shape and
+  protocol version 6 stays: `counter = 2^63 | seq` for a sequenced message.
+  Unsequenced messages keep the device-wide counter, whose bit 63 is never set.
+  Clients without this design only store `counter`, so they are not affected.
+
+### 8.2 Who takes part
+- A device is **capable** once any of its messages had bit 63 set in `counter`,
+  or it sent `SeqState`. Stored per contact device (and per own device).
+- `SeqState` goes only to capable devices: an older client cannot decode it.
+- A sender expects confirmations only from capable devices. Toward the others,
+  §5 applies unchanged.
+
+### 8.3 `SeqState`
+A new `Content` variant, after placeholders for indexes 14–29 (§2.3):
+```
+SeqState {
+  received: u64,                  every seq ≤ received from you arrived (0 = none)
+  missing: [(from, to)],          ranges above `received` known to be missing; ≤ 32 ranges
+  sent: u64,                      the highest seq I sent you (lets you spot a lost tail)
+  gone: [(from, to)],             ranges you asked for that I can no longer send; ≤ 32 ranges
+}
+```
+Checks (§4.3): only from a known device; ranges non-empty, ascending, not
+overlapping, `missing` above `received`, `gone` at most `sent`. Otherwise
+refuse.
+
+### 8.4 Receiver (R, about sender device S)
+- Keeps `received` (highest contiguous seq) and the seqs above it that arrived.
+- A gap is a seq above `received` that has not arrived while a higher one has,
+  or while `sent` from S's last `SeqState` is higher. Copies to one device leave
+  in order (§5), but a direct copy can overtake a relayed one, so a gap counts
+  only once it has lasted a whole fetch round and 2 minutes.
+- **Sends `SeqState`** to S:
+  - right before any other message it sends to S, whenever something is
+    unconfirmed: it then takes no deposit of its own;
+  - when a gap exists, after a random 30 s – 5 min, so two devices that are
+    online catch up within minutes;
+  - when only confirmations are due and nothing else goes to S, after a random
+    10–30 min, at most one per pair in that time. The user can turn these
+    standalone confirmations off (§8.6); gaps are reported either way.
+
+  The random delay keeps "R fetched, then S's mailbox got a deposit" from
+  being an exact pattern a relay could match. It protects little (an ordinary
+  reply looks the same, and mailboxes on different relays show nothing to
+  compare), so it is kept short.
+- On `gone`: those seqs count as received, and the user sees "n messages from
+  S could not be recovered".
+- Blocked senders (§4.4) are confirmed like any other, so blocking stays
+  invisible.
+
+### 8.5 Sender (S, about recipient device R)
+- Keeps `(R, seq, message_id)` for every sequenced copy until it is confirmed.
+- On `SeqState`:
+  - every seq ≤ `received`, and every seq above it that is not `missing`, is
+    confirmed: the row is dropped, and the message becomes `Delivered` (✓ for
+    the user, also through relays) as soon as one device of the contact
+    confirmed it, as a direct `Ack` does today;
+  - every seq in `missing`, or between `received` and `sent` that S knows to
+    have sent, is queued again: a new outbox entry, Olm-encrypted afresh (the
+    old ciphertext may use message keys R already dropped). At most 500 per
+    `SeqState`; the rest wait for the next one. Resent copies go to R's relay
+    mailboxes only, never directly, so a direct path does not show that a copy
+    is a resend; a device without mailboxes (Tor-only) gets them directly;
+  - a seq whose message or file data is gone (conversation deleted, contact
+    removed) is answered in `gone`.
+- **Without any `SeqState`**: a copy that stays unconfirmed for 3 days (the
+  *redeposit* time) is
+  queued again as for `missing` (the outbox entry, and with it the old
+  ciphertext, is gone once a relay took the copy), before the relay's 7-day
+  lifetime ends. This covers a relay that restarted and a recipient that never
+  writes back. It stops after 30 days (the *keep* time): the message stays
+  `Relayed`, and the sender's next `SeqState` lists it in `gone` if R asks.
+- The user may change both times: redeposit 1–6 days (it must stay below a
+  relay's default item lifetime), keep 7–90 days.
+- Removing a contact, revoking a device or a device list without R drops the
+  state for R.
+
+### 8.6 What it costs
+- Relays see more deposits: resent copies, and `SeqState` when nothing else
+  goes out (for a gap within minutes, for confirmations at most one per pair
+  every 10–30 min). Its envelope looks like any other.
+- The contact learns roughly when you were online, within minutes, as with a
+  direct `Ack` today. Turning standalone confirmations off (§8.4) hides that
+  unless you write back; your messages then show ✓ only once you reply, and
+  copies the sender cannot see confirmed are redeposited after the redeposit
+  time.
+- The sender keeps unconfirmed messages and file data up to 30 days; they are
+  already in its database (§7), so nothing new is stored in clear.
+
+### 8.7 Storage (schema v15)
+- `seq_out (target_device, next)`: the next seq per recipient device.
+- `seq_sent (target_device, seq, message_id, sent_at_ms, redeposit_at_ms)`:
+  unconfirmed copies.
+- `seq_in (sender_device, received, above)`: `above` = the seqs past
+  `received` that arrived, as ranges.
+- `contact_devices.seq_capable`, and the same for own devices.
+
+### 8.8 Decisions
+- One device of the contact confirming a message is enough for `Delivered`
+  (§8.5), as for a direct `Ack`.
+- Resent copies go through relays only (§8.5).
+- The redeposit (3 days) and keep (30 days) times are defaults the user may
+  change (§8.5).
+- `SeqState` waits only seconds to minutes (§8.4): the contacts are people the
+  user chose, the delay hides little from relays, and a long one would defeat
+  catching up while both are online.
