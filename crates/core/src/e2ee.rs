@@ -264,7 +264,6 @@ pub(crate) fn seal(s: &mut Store, inner: &Inner, item: &OutboxItem, now: u64) ->
     };
     let m = &item.message;
     let content = match m.kind {
-        MessageKind::Text if let Some(c) = crate::group_ops::outgoing_text(s, inner, m, &dev_account)? => c,
         MessageKind::Text => {
             let text = String::from_utf8_lossy(&m.body).into_owned();
             if dev_account == me.account_id {
@@ -277,7 +276,6 @@ pub(crate) fn seal(s: &mut Store, inner: &Inner, item: &OutboxItem, now: u64) ->
             }
         }
         MessageKind::Control => postcard::from_bytes(&m.body)?,
-        MessageKind::File if let Some(c) = crate::group_ops::outgoing_file(s, inner, m, &dev_account)? => c,
         MessageKind::File => {
             let file_id = file_id_of(&m.body)?;
             let meta = s
@@ -327,18 +325,12 @@ pub(crate) fn seal(s: &mut Store, inner: &Inner, item: &OutboxItem, now: u64) ->
     if dev.send_intro {
         s.set_send_intro(&dev_id, false)?;
     }
-    // Personas show others only whole minutes (docs/GROUPS.md §3).
-    let (sent_at_ms, hlc) = if inner.persona {
-        crate::persona::coarse_time(m.sent_at_ms, m.counter)
-    } else {
-        (m.sent_at_ms, m.hlc)
-    };
     let payload = Payload {
         message_id: m.message_id,
         sender_account: me.account_id,
         counter: m.counter,
-        sent_at_ms,
-        hlc,
+        sent_at_ms: m.sent_at_ms,
+        hlc: m.hlc,
         intro,
         content,
     };
@@ -541,8 +533,6 @@ fn accept(
 
     // 3. Authorization. No writes above this point; only writes below.
     let mut new_contact = false;
-    // A group member's name in the roster, when that is what let it in.
-    let mut member_name = None;
     let mut devices_changed = false;
     let account_pub = match (&known, &payload.intro) {
         (Some((known_account, dev)), intro) => {
@@ -600,21 +590,11 @@ fn accept(
                     if is_self {
                         refuse!("own account without a device list");
                     }
-                    // An invite of ours, or (personas) a group invite or the
-                    // group's roster (docs/GROUPS.md §7.1).
-                    let invited = match intro.token {
-                        Some(t) => {
-                            s.redeem_invite_token(&t, &account, now)?
-                                || (inner.persona && s.redeem_group_invite(&t, &account, now)?.is_some())
-                        }
-                        None => false,
-                    };
-                    if !invited {
-                        match crate::group_ops::admits(s, inner, &cert.account_pub)? {
-                            Some(name) => member_name = Some(name),
-                            None if intro.token.is_some() => refuse!("invite unknown, already used or expired"),
-                            None => refuse!("contact request without an invite"),
-                        }
+                    // Only with an invite of ours.
+                    match intro.token {
+                        Some(t) if s.redeem_invite_token(&t, &account, now)? => {}
+                        Some(_) => refuse!("invite unknown, already used or expired"),
+                        None => refuse!("contact request without an invite"),
                     }
                     new_contact = true;
                 }
@@ -632,12 +612,10 @@ fn accept(
         {
             refuse!("sync message from another account")
         }
-        Content::File(f) | Content::SentFile { file: f, .. } | Content::GroupFile { file: f, .. }
-            if !files::valid_offer(f) =>
-        {
+        Content::File(f) | Content::SentFile { file: f, .. } if !files::valid_offer(f) => {
             refuse!("invalid file description")
         }
-        Content::File(f) | Content::SentFile { file: f, .. } | Content::GroupFile { file: f, .. }
+        Content::File(f) | Content::SentFile { file: f, .. }
             if s.file(&account, &f.file_id)?.is_some_and(|x| x.meta.is_some()) =>
         {
             refuse!("file id already used")
@@ -653,33 +631,17 @@ fn accept(
         Content::FastOffer(_) | Content::FastAnswer(_) if is_self => refuse!("fast path between own devices"),
         Content::FastOffer(o) if !crate::fast::valid_offer(o) => refuse!("invalid fast path offer"),
         Content::FastAnswer(a) if !crate::fast::valid_answer(a) => refuse!("invalid fast path answer"),
-        Content::PersonaAdd { .. }
-        | Content::PersonaLinkCode { .. }
-        | Content::PersonaRemoved { .. }
-        | Content::PersonaHello
-            if !is_self || inner.persona =>
-        {
-            refuse!("persona sync outside the devices of a main account")
-        }
-        Content::PersonaAdd { label, .. } if !crate::persona::valid_label(label) => refuse!("invalid persona label"),
-        Content::PersonaLinkCode { code, .. } if code.len() > crate::persona::MAX_LINK_CODE => {
-            refuse!("persona link code too long")
-        }
         _ => {}
-    }
-    if let Some(why) = crate::group_ops::refusal(s, inner, &payload.content, &account, &account_pub, is_self)? {
-        refuse!("{why}");
     }
 
     // 4. Persist: keys/routes, ratchet state, message — all in the caller's transaction.
     let mut events = Vec::new();
     // Blocked locally: messages and files are acknowledged (the sender cannot
-    // tell) but dropped; everything else, group rosters included,
-    // is handled as usual.
+    // tell) but dropped; everything else is handled as usual.
     let blocked = !is_self && s.is_blocked(&account)?;
     let mut rotate = false;
     if new_contact {
-        let wanted = member_name.unwrap_or_else(|| contact_name_from(&payload_device_name(payload)));
+        let wanted = contact_name_from(&payload_device_name(payload));
         let name = s.ensure_contact(&account, &wanted, now)?;
         events.push(Event::ContactAutoAdded { name });
     }
@@ -722,8 +684,8 @@ fn accept(
             }
         }
         // From a blocked account: acknowledged, never kept (below).
-        Content::File(_) | Content::FileChunk { .. } | Content::GroupFile { .. } if blocked => {}
-        Content::File(f) | Content::SentFile { file: f, .. } | Content::GroupFile { file: f, .. } => {
+        Content::File(_) | Content::FileChunk { .. } if blocked => {}
+        Content::File(f) | Content::SentFile { file: f, .. } => {
             s.set_file_meta(&account, &f.file_id, &files::meta_of(f), now)?;
         }
         Content::FileChunk { file_id, index, data } => s.put_file_chunk(&account, file_id, *index, data, now)?,
@@ -738,25 +700,6 @@ fn accept(
             device: sender,
             answer: answer.clone(),
         }),
-        Content::PersonaAdd {
-            persona_id,
-            account: persona_account,
-            label,
-        } => crate::persona::on_add(s, *persona_id, *persona_account, label, sender, now, &mut events)?,
-        Content::PersonaLinkCode { persona_id, code } => {
-            crate::persona::on_link_code(s, inner, *persona_id, code, &mut events)?
-        }
-        Content::PersonaRemoved { persona_id } => crate::persona::on_removed(s, *persona_id, &mut events)?,
-        Content::PersonaHello => crate::persona::on_hello(s, inner, sender, now)?,
-        Content::GroupText { .. } => {}
-        c @ (Content::GroupRoster(_)
-        | Content::GroupRosterRequest { .. }
-        | Content::GroupJoin { .. }
-        | Content::GroupWelcome { .. }
-        | Content::GroupCards { .. }
-        | Content::GroupHello { .. }
-        | Content::GroupOffer { .. }
-        | Content::GroupLeave(_)) => crate::group_ops::apply(s, inner, sender, &account, c, now, &mut events)?,
         Content::Text(_) | Content::SentText { .. } | Content::Link(_) => {}
     }
     s.save_olm_session(&sender, &d.session.session_id(), &d.session.to_pickle()?, now)?;
@@ -767,13 +710,7 @@ fn accept(
     let from = s.contact_by_account(&account)?.map(|c| c.name).unwrap_or_default();
     let (peer, outgoing, kind, body) = match &payload.content {
         // Kept only to recognize redeliveries; nothing is shown.
-        Content::Text(_)
-        | Content::File(_)
-        | Content::FileChunk { .. }
-        | Content::GroupText { .. }
-        | Content::GroupFile { .. }
-            if blocked =>
-        {
+        Content::Text(_) | Content::File(_) | Content::FileChunk { .. } if blocked => {
             (account, false, MessageKind::Control, Vec::new())
         }
         Content::Text(t) => {
@@ -824,27 +761,6 @@ fn accept(
         }
         // Kept only to recognize redeliveries; the data is in the file.
         Content::FileChunk { .. } => (account, false, MessageKind::FileChunk, Vec::new()),
-        Content::GroupFile { group_id, roster, file } => {
-            let name = crate::group_ops::text(s, inner, sender, &account_pub, roster, &mut events)?;
-            events.push(Event::GroupFileReceived {
-                from: name,
-                message_id: payload.message_id,
-                name: file.name.clone(),
-                size: file.size,
-                sent_at_ms: payload.sent_at_ms,
-            });
-            (*group_id, false, MessageKind::File, file.file_id.to_vec())
-        }
-        Content::GroupText { group_id, roster, text } => {
-            let name = crate::group_ops::text(s, inner, sender, &account_pub, roster, &mut events)?;
-            events.push(Event::GroupMessage {
-                from: name,
-                message_id: payload.message_id,
-                body: text.clone(),
-                sent_at_ms: payload.sent_at_ms,
-            });
-            (*group_id, false, MessageKind::Text, text.as_bytes().to_vec())
-        }
         c => (account, false, MessageKind::Control, postcard::to_stdvec(c)?),
     };
     let new_text = matches!(kind, MessageKind::Text | MessageKind::File);
@@ -868,7 +784,7 @@ fn accept(
     )?;
     // The last piece of a file (description or chunk) completes it.
     let file = match &payload.content {
-        Content::File(f) | Content::SentFile { file: f, .. } | Content::GroupFile { file: f, .. } => Some(f.file_id),
+        Content::File(f) | Content::SentFile { file: f, .. } => Some(f.file_id),
         Content::FileChunk { file_id, .. } => Some(*file_id),
         _ => None,
     };
@@ -1065,10 +981,6 @@ fn accept_link(
         primary: false,
     }));
     queue_routes(s, inner, &account, &devices, now)?;
-    if !inner.persona {
-        // A new device of a main account asks for the personas to add.
-        queue_control(s, inner, &account, &devices, &Content::PersonaHello, now)?;
-    }
     Ok(Ok(Opened::Accepted {
         events: vec![Event::Linked {
             account: hex::encode(account),

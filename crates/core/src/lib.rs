@@ -13,21 +13,15 @@ mod fast;
 mod files;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
-pub mod group;
-mod group_ops;
 mod hlc;
 mod invite;
 mod keyfile;
 mod net;
 mod payload;
-mod persona;
 
 pub use fast::{FastOption, FastOverride, FastSession, FastSettings, FastState};
 pub use files::{CHUNK_SIZE, MAX_FILE_BYTES, clean_name};
-pub use group::Transport as GroupTransport;
-pub use group_ops::{GroupAction, GroupInfo, GroupState, MemberInfo};
 pub use invite::{INVITE_TTL_MS, Invite, InviteError, LINK_TTL_MS, LinkRequest};
-pub use persona::{MAX_LABEL_CHARS, PERSONA_DEVICE_NAME, PERSONAS_DIR, PersonaInfo, PersonaOpen};
 pub use sealtor_crypto::kdf::KdfParams;
 pub use sealtor_storage::{Contact, FileStatus, MessageKind, MessageState, MyMailbox, StoredMessage};
 
@@ -111,48 +105,10 @@ pub enum CoreError {
     FastNoAddress,
     #[error("that recovery phrase belongs to another account")]
     WrongAccount,
-    #[error("a persona name has 1–{MAX_LABEL_CHARS} characters and no control characters")]
-    BadLabel,
-    #[error("there is already a persona called {0}")]
-    LabelTaken(String),
-    #[error("no such persona: {0}")]
-    UnknownPersona(String),
-    #[error("only the main account has personas")]
-    PersonaNotMain,
-    #[error("personas never use the fast path: it would show your network address to the other side")]
-    PersonaNoFast,
-    #[error("groups live in personas: make one first (/persona new)")]
-    GroupNeedsPersona,
-    #[error("this persona has no group")]
-    NoGroup,
-    #[error("this persona already has a group (one group per persona)")]
-    GroupExists,
-    #[error("still waiting for an admin to let you in")]
-    GroupJoining,
-    #[error("you left this group")]
-    GroupLeft,
-    #[error("only admins can do that")]
-    NotGroupAdmin,
-    #[error("only the device this persona was made on can sign for the group (invites, admin actions, leaving)")]
-    GroupNotPrimary,
-    #[error("no member called {0}")]
-    UnknownMember(String),
-    #[error("a name has 1–32 characters (a group name 1–64), no control characters and no surrounding spaces")]
-    BadGroupName,
-    #[error("an admin muted you for now")]
-    GroupMuted,
-    #[error("this group uses Tor only: without your onion service nobody can reach you")]
-    GroupNeedsDirect,
     #[error("relay {0} refused the access code (or needs one): check it with its operator")]
     AccessRefused(String),
     #[error("not an access code (sealtor-relay-code1:…)")]
     BadAccessCode,
-    #[error("files in this group are limited to {0} MiB")]
-    GroupFileTooLarge(u8),
-    #[error("you cannot take over yet: the group must stay unchanged for {0} more days")]
-    NotSuccessorYet(u64),
-    #[error(transparent)]
-    Group(#[from] group::GroupError),
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -241,57 +197,6 @@ pub enum Event {
         account: String,
     },
     Warning(String),
-    /// Another of our devices made a persona, and it was added here. It still
-    /// has to be opened, and linked into the persona's account by its creator.
-    PersonaAdded {
-        id: String,
-        label: String,
-    },
-    /// A device that added one of our personas sent a link code for it; take
-    /// it with [`Core::take_persona_link_codes`].
-    PersonaLinkRequested {
-        id: String,
-    },
-    /// A persona was deleted on another device: close it, then call
-    /// [`Core::forget_persona`].
-    PersonaRemoved {
-        id: String,
-        label: String,
-    },
-    /// A message to our group (personas only).
-    GroupMessage {
-        from: String,
-        message_id: Uuid,
-        body: String,
-        sent_at_ms: u64,
-    },
-    /// The group's roster changed.
-    GroupUpdated {
-        changes: Vec<group::Change>,
-    },
-    /// Someone used a manual invite and waits for an admin.
-    GroupJoinRequest {
-        name: String,
-    },
-    /// An admin let us into the group.
-    GroupJoined {
-        group: String,
-    },
-    /// A member sent the group a file (its data may still be arriving).
-    GroupFileReceived {
-        from: String,
-        message_id: Uuid,
-        name: String,
-        size: u64,
-        sent_at_ms: u64,
-    },
-    /// A member started a new group and invites us; join it with
-    /// [`Core::join_group`] (from a new persona).
-    GroupOffer {
-        from: String,
-        group: String,
-        code: String,
-    },
     /// A private relay refused our access code (or we have none for it): its
     /// mailboxes wait until [`Core::set_relay_code`] gives a new one.
     RelayAccessRefused {
@@ -409,9 +314,6 @@ pub(crate) struct Inner {
     pub hlc: Mutex<Hlc>,
     pub transport: Arc<dyn Transport>,
     pub mode: Mode,
-    /// A persona (docs/GROUPS.md §3): relay mailboxes only, no fast path,
-    /// its own circuits and schedule, coarse time.
-    pub persona: bool,
     me: RwLock<Arc<Identity>>,
     /// This device's signing key; also opens sealed-sender envelopes.
     pub device_key: DeviceKey,
@@ -433,11 +335,6 @@ pub(crate) struct Inner {
     pub relay_status: Mutex<std::collections::HashMap<String, bool>>,
     /// Fast path sessions and negotiation (`fast`).
     pub fast: fast::Fast,
-    /// A persona runs an onion service for its group (Mixed or Tor transport,
-    /// docs/GROUPS.md §8.1); see [`Inner::listens`].
-    pub persona_direct: std::sync::atomic::AtomicBool,
-    /// Minutes added to the group clock (tests only).
-    pub group_clock_skew: std::sync::atomic::AtomicU64,
     /// Networking was started (and not paused).
     pub started: std::sync::atomic::AtomicBool,
     /// Private relays: address → (our access code, refused us).
@@ -445,45 +342,12 @@ pub(crate) struct Inner {
     /// Devices we could not reach directly lately (ms): sent through their
     /// relays meanwhile.
     pub unreachable: Mutex<std::collections::HashMap<[u8; 16], u64>>,
-    /// Link codes other devices sent for our personas, until taken.
-    pub persona_codes: Mutex<std::collections::HashMap<[u8; 16], Vec<String>>>,
 }
 
 impl Inner {
-    /// Whether this account runs an inbound onion service: full mode, or a
-    /// persona whose group allows direct connections and wants them.
+    /// Whether this account runs an inbound onion service (full mode).
     pub fn listens(&self) -> bool {
-        self.mode == Mode::Full || self.persona_direct.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Starts or stops a persona's onion service to match its group's
-    /// transport and our own switch (docs/GROUPS.md §8.1). Only while running.
-    pub fn apply_group_transport(self: &Arc<Self>) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>> {
-        // Boxed: starting the listener leads back to receiving, which calls this.
-        let this = self.clone();
-        Box::pin(async move {
-            if !this.persona {
-                return Ok(());
-            }
-            let want = this.db(|s| Ok(group_ops::wants_onion(s.group()?.as_ref()))).await?;
-            this.persona_direct.store(want, std::sync::atomic::Ordering::Relaxed);
-            if !this.started.load(std::sync::atomic::Ordering::Relaxed) {
-                return Ok(());
-            }
-            let running = this.listener.lock().unwrap().is_some();
-            match (want, running) {
-                (true, false) => {
-                    this.start_listener().await?;
-                }
-                (false, true) => {
-                    this.stop_listener();
-                    *this.address.lock().unwrap() = None;
-                    this.publish_routes(Some(None)).await?;
-                }
-                _ => {}
-            }
-            Ok(())
-        })
+        self.mode == Mode::Full
     }
 
     pub fn me(&self) -> Arc<Identity> {
@@ -749,7 +613,7 @@ impl Core {
     }
 
     pub fn init_with_kdf(data_dir: &Path, secret: &DbSecret, device_name: &str, kdf: KdfParams) -> Result<()> {
-        Self::create(data_dir, secret, device_name, kdf, AccountKey::generate(), None, false).map(|_| ())
+        Self::create(data_dir, secret, device_name, kdf, AccountKey::generate(), None)
     }
 
     /// Restores an account on a new device from its 24-word recovery phrase
@@ -766,7 +630,7 @@ impl Core {
     ) -> Result<()> {
         let account = AccountKey::from_phrase(phrase)?;
         // Earlier lists count up from 1; a wall-clock version beats all of them.
-        Self::create(data_dir, secret, device_name, kdf, account, Some(now_ms()), false).map(|_| ())
+        Self::create(data_dir, secret, device_name, kdf, account, Some(now_ms()))
     }
 
     fn create(
@@ -776,8 +640,7 @@ impl Core {
         kdf: KdfParams,
         account: AccountKey,
         list_version: Option<u64>,
-        persona: bool,
-    ) -> Result<[u8; 16]> {
+    ) -> Result<()> {
         if Self::is_initialized(data_dir) {
             return Err(StorageError::AlreadyInitialized.into());
         }
@@ -806,15 +669,12 @@ impl Core {
             },
             now,
         )?;
-        if persona {
-            store.mark_persona()?;
-        }
         if let Some(version) = list_version {
             let list = DeviceList::issue(&account, version, vec![device.public()]);
             store.ensure_self(&account.id(), now)?;
             store.set_device_list(&account.id(), version, &list.to_bytes()?)?;
         }
-        Ok(account.id())
+        Ok(())
     }
 
     /// Opens an initialized database. Does not touch the network until [`Core::start`].
@@ -824,8 +684,6 @@ impl Core {
         }
         let lock = lock_data_dir(&cfg.data_dir)?;
         let mut store = unlock(&cfg.data_dir, &cfg.secret)?;
-        let persona = store.is_persona()?;
-        let persona_direct = persona && group_ops::wants_onion(store.group()?.as_ref());
         let relay_access = store.relay_access()?.into_iter().map(|(a, c, r)| (a, (c, r))).collect();
         let hlc = Hlc::new(store.max_hlc()?);
         let my_mailboxes = store.my_mailboxes()?;
@@ -881,8 +739,7 @@ impl Core {
             db: Arc::new(Mutex::new(store)),
             hlc: Mutex::new(hlc),
             transport: cfg.transport,
-            mode: if persona { Mode::Mobile } else { cfg.mode },
-            persona,
+            mode: cfg.mode,
             me: RwLock::new(Arc::new(me)),
             device_key: DeviceKey::from_bytes(&li.device_secret)?,
             service_key: Mutex::new(service_key),
@@ -896,12 +753,9 @@ impl Core {
             mailbox_run: tokio::sync::Mutex::new(()),
             relay_status: Mutex::new(Default::default()),
             fast: fast::Fast::new(),
-            persona_direct: std::sync::atomic::AtomicBool::new(persona_direct),
             started: Default::default(),
-            group_clock_skew: Default::default(),
             unreachable: Mutex::new(Default::default()),
             relay_access: Mutex::new(relay_access),
-            persona_codes: Mutex::new(Default::default()),
         });
         Ok((
             Self {
@@ -964,9 +818,7 @@ impl Core {
         }
         handles.push(tokio::spawn(net::outbox_loop(self.inner.clone())));
         handles.push(tokio::spawn(net::mailbox_loop(self.inner.clone())));
-        if !self.inner.persona {
-            handles.push(tokio::spawn(fast::worker(self.inner.clone())));
-        }
+        handles.push(tokio::spawn(fast::worker(self.inner.clone())));
         *self.tasks.lock().unwrap() = handles;
         Ok(())
     }
@@ -1095,10 +947,8 @@ impl Core {
         ))
     }
 
-    /// Marks a contact as verified (after comparing safety numbers) or not.
-    /// Blocks a contact (or a group member) on this device: its messages and
-    /// files are acknowledged but dropped unseen. Group rosters from it
-    /// still count. Returns the contact's name.
+    /// Blocks a contact on this device: its messages and files are
+    /// acknowledged but dropped unseen. Returns the contact's name.
     pub async fn set_blocked(&self, name: &str, blocked: bool) -> Result<String> {
         let c = self.contact(name).await?;
         let (account, shown) = (c.account_id, c.name.clone());
@@ -1111,6 +961,7 @@ impl Core {
         self.inner.db(|s| s.blocked_accounts()).await
     }
 
+    /// Marks a contact as verified (after comparing safety numbers) or not.
     pub async fn set_verified(&self, name: &str, verified: bool) -> Result<()> {
         let c = self.contact(name).await?;
         let inner = self.inner.clone();
@@ -1591,14 +1442,8 @@ impl Core {
     }
 
     /// Queues a file for `targets` in the conversation `peer` (a contact's
-    /// account, or a group): its chunks, then its description.
-    pub(crate) async fn queue_file(
-        &self,
-        peer: [u8; 16],
-        targets: Vec<[u8; 16]>,
-        name: &str,
-        data: Vec<u8>,
-    ) -> Result<FileInfo> {
+    /// account): its chunks, then its description.
+    async fn queue_file(&self, peer: [u8; 16], targets: Vec<[u8; 16]>, name: &str, data: Vec<u8>) -> Result<FileInfo> {
         let mut file_id = [0u8; 16];
         rand_core::OsRng.fill_bytes(&mut file_id);
         let meta = FileMeta {
@@ -1699,9 +1544,6 @@ impl Core {
     /// Turns the master switch (`option: None`) or one option on or off.
     /// Turning anything off closes the sessions it no longer allows.
     pub async fn set_fast(&self, option: Option<FastOption>, on: bool) -> Result<()> {
-        if self.inner.persona && on {
-            return Err(CoreError::PersonaNoFast);
-        }
         let name = option.map_or("enabled", FastOption::name);
         self.inner.db(move |s| s.set_fast_setting(name, on)).await?;
         fast::enforce(&self.inner).await
@@ -1737,9 +1579,6 @@ impl Core {
     /// Offers a fast path to every device of `contact`, over the normal
     /// (Tor) channel. The outcome arrives as [`Event::FastPath`].
     pub async fn fast_connect(&self, contact: &str) -> Result<()> {
-        if self.inner.persona {
-            return Err(CoreError::PersonaNoFast);
-        }
         let name = contact.to_owned();
         let c = self
             .inner

@@ -65,6 +65,7 @@ sealtor-tui --relay <relay.onion:7100>   # first run asks for a device name and 
 3. Both: `/verify bob` (or `alice`) and compare the safety numbers in person or by call; if equal, `/verify bob ok`.
 4. `/chat bob`, then just type. Press `/` for the command menu.
 5. Files: `/file <path>` (or drop a file onto the window) sends one to the open chat; `/files` lists the conversation's files and `/save <n> [dest]` saves one (to `~/Downloads` by default, never overwriting).
+6. `/block bob` drops bob's messages and files on this device (he cannot tell); `/unblock bob` undoes it.
 
 Delivery marks: `◌ sending`, `✓ delivered`, `✉ in relay` (recipient offline), `✗ refused`.
 Underlined text (invites, link codes, safety numbers, ids) is copied with a click; the mouse wheel scrolls, and selecting text needs Shift in most terminals.
@@ -137,42 +138,6 @@ It is off by default, needs both sides to allow it, and shows your address to th
 
 Only the `lan` path exists so far; hole punching and relay forwarding are planned. See [docs/FAST_PATH.md](docs/FAST_PATH.md).
 
-### Personas
-
-A persona is a second account on the same device, kept apart from your main one: its own keys, contacts, messages and relay mailboxes, so the people you talk to through it cannot link it to you.
-It is the base of group chats ([docs/GROUPS.md](docs/GROUPS.md)), and works for one-to-one chats already.
-
-```sh
-/persona new club        # a new persona, with mailboxes on your relays
-/persona use club        # switch: invites, contacts and chats are now the persona's
-/persona use main        # back to your main account
-/persona delete club     # erases it for good (asks you to confirm)
-```
-
-A persona uses relay mailboxes only and never the fast path. It has its own Tor circuits, fetches on its own random schedule (every 10–15 s, never together with your other accounts) and shows others only whole minutes, so a relay cannot tie personas together by timing as easily.
-The daemon and the TUI keep every persona online; messages for the account you are not looking at show up as a count in the header.
-A persona made on one of your devices appears on the others by itself (they must run the daemon or the TUI), and deleting it on one deletes it everywhere.
-
-### Groups
-
-Every group gets its own persona, so the members never learn your real account, and relays see only one-to-one messages ([docs/GROUPS.md](docs/GROUPS.md)). Up to 50 members; text and files.
-
-```sh
-/group new ann Book club          # start a group as "ann" (a new persona; you are its admin)
-                                  #   --mode relay|mixed|tor (default relay), --relay <addr>,… (your persona's relays)
-/group invite 5                   # an invite for 5 people (add "manual" to approve each)
-/group join <code> bob            # join as "bob" (a new persona; an admin lets you in)
-/group                            # members, admins, mutes; symbols next to names are key fingerprints
-/group mute bob 60 · /group remove bob · /group approve dee · /group leave    # see /group help
-/group admin bob · /group demote bob   # admins act only on members who joined after them
-/group takeover                   # every admin gone: the most senior member takes over after 30 quiet days
-/group fork ann New club          # a new group; its invite goes privately to this group's members
-/block bob                        # drop bob's messages on this device (he cannot tell)
-```
-
-A group is a conversation like a contact: `/chat #club` (the persona's label) opens it from any account, and what you type there goes to every member as that persona. The input box shows the name you write as, in magenta; `/file`, `/files` and `/save` there work on the group's files. Unread group messages are counted in the header as `#club(n)`. Each copy is sent on its own, so a relay sees the same as for one-to-one messages.
-A group's transport is chosen when it is made: **relay** (members never see when you are online), **mixed** (directly between members who are both online, through relays otherwise; `/group direct off` keeps your onion off) or **tor** (no relay at all, but only members online at the same time can talk). Joining a group with direct connections asks you to confirm.
-
 ### Run a relay
 
 ```sh
@@ -212,7 +177,7 @@ sudo sealtor-relay code        # shows the access code (made on first use); --ro
 sudo sealtor-relay reload
 ```
 
-The code is 128 random bits, so guessing it is hopeless; a wrong one closes the connection, and `status` counts the refusals. One code is shared by everyone you give it to, on purpose: with a code per person, the operator could tell which mailboxes (main account and personas) belong to the same person. Users add the relay with `/relay add <addr> <code>`; after `--rotate`, mailboxes already open keep working and people who need a new mailbox (for example after a restart) are asked for the new code (`/relay code <addr> <code>`). A group invite carries the codes of the private relays it suggests.
+The code is 128 random bits, so guessing it is hopeless; a wrong one closes the connection, and `status` counts the refusals. One code is shared by everyone you give it to, on purpose: with a code per person, the operator could tell which mailboxes belong to the same person. Users add the relay with `/relay add <addr> <code>`; after `--rotate`, mailboxes already open keep working and people who need a new mailbox (for example after a restart) are asked for the new code (`/relay code <addr> <code>`).
 
 ## How it works
 
@@ -323,7 +288,6 @@ The first Tor bootstrap takes 30–60 s; a new onion service needs another 30–
 | `sealtor-tui.log` | TUI log |
 | `sealtor.lock` | locked while a process has the account open |
 | `sealtor.sock` | `sealtor daemon`'s local socket (Unix), while it runs |
-| `personas/<id>/` | one data directory per persona (its own `sealtor.db`; the key is in the main database) |
 
 ## Status and roadmap
 
@@ -338,7 +302,7 @@ Next:
 - Android and iOS app shells (UniFFI bindings, platform key stores, background fetch);
 - onion client authorization once it is stable in Arti;
 - reproducible builds for more platforms;
-- group chats where every group gets its own disposable identity and relays see only one-to-one traffic (design: [docs/GROUPS.md](docs/GROUPS.md)).
+- group chats (0.3.0 had a first version built on per-group personas; it was removed, see the history of `docs/GROUPS.md`).
 
 ## Contributing and security
 

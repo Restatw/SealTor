@@ -4588,7 +4588,6 @@ dependencies = [
  "sealtor-app",
  "sealtor-core",
  "sealtor-platform",
- "sealtor-proto",
  "sealtor-transport",
  "tempfile",
  "tokio",

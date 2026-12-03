@@ -5,30 +5,22 @@
 //! [`sealtor_core::Core`] in this process, and by [`RemoteClient`], which
 //! talks to `sealtor daemon` through its local endpoint ([`ipc`], protocol in
 //! [`wire`]). A front end written against [`Api`] works the same either way.
-//!
-//! An [`Accounts`] holds the main account and its personas (docs/GROUPS.md
-//! §3): [`Profiles`] in this process, [`RemoteClient`] through the daemon.
 
 pub mod ipc;
 mod local;
-mod profiles;
 mod remote;
 mod server;
 mod types;
 pub mod wire;
 
 pub use local::Local;
-pub use profiles::Profiles;
 pub use remote::RemoteClient;
 pub use sealtor_core::{
-    FastOption, FastOverride, FastSession, FastSettings, FastState, FileInfo, FileStatus, GroupAction, GroupInfo,
-    GroupState, GroupTransport, MemberInfo, MessageKind, MessageState, Mode, OwnDevice, PersonaInfo,
-    group::Change as GroupChange, group::Policy as GroupPolicy,
+    FastOption, FastOverride, FastSession, FastSettings, FastState, FileInfo, FileStatus, MessageKind, MessageState,
+    Mode, OwnDevice,
 };
 pub use server::serve;
-pub use types::{
-    AppEvent, ContactDeviceInfo, ContactInfo, FileData, Info, MessageInfo, NetStatus, RelayChoice, Tagged, TorState,
-};
+pub use types::{AppEvent, ContactDeviceInfo, ContactInfo, FileData, Info, MessageInfo, NetStatus, TorState};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -86,7 +78,7 @@ pub trait Api: Send + Sync {
     async fn add_contact(&self, invite: &str, name: &str) -> Result<String>;
     async fn safety_number(&self, contact: &str) -> Result<String>;
     async fn set_verified(&self, contact: &str, verified: bool) -> Result<()>;
-    /// Blocks (or unblocks) a contact or group member on this device. Returns its name.
+    /// Blocks (or unblocks) a contact on this device. Returns its name.
     async fn set_blocked(&self, contact: &str, blocked: bool) -> Result<String>;
     async fn remove_contact(&self, contact: &str) -> Result<()>;
 
@@ -123,42 +115,6 @@ pub trait Api: Send + Sync {
     /// Offers a fast path; the outcome arrives as an event.
     async fn fast_connect(&self, contact: &str) -> Result<()>;
     async fn fast_sessions(&self) -> Result<Vec<FastSession>>;
-
-    /// Groups (docs/GROUPS.md); a persona has at most one.
-    async fn group_info(&self) -> Result<Option<GroupInfo>>;
-    async fn create_group(&self, name: &str, my_name: &str, transport: GroupTransport) -> Result<GroupInfo>;
-    /// Admins: an invite for up to `max_uses` people, valid 7 days.
-    async fn group_invite(&self, max_uses: u8, manual: bool) -> Result<String>;
-    /// Returns the group's name; [`sealtor_core::Event::GroupJoined`] follows.
-    async fn join_group(&self, code: &str, my_name: &str) -> Result<String>;
-    async fn group_send(&self, text: &str) -> Result<Uuid>;
-    /// Newest `limit` group messages, oldest first, with the senders' names.
-    async fn group_history(&self, limit: u32) -> Result<Vec<MessageInfo>>;
-    async fn group_admin(&self, action: GroupAction) -> Result<Vec<GroupChange>>;
-    async fn group_leave(&self) -> Result<()>;
-    /// Our own onion service in a group with direct connections.
-    async fn group_set_direct(&self, on: bool) -> Result<()>;
-    /// Sends members of this group (`names`, or everyone) an invite to
-    /// another group. Returns how many.
-    async fn group_offer(&self, code: &str, names: Vec<String>) -> Result<usize>;
-    /// A file for every member (up to the group's limit).
-    async fn group_send_file(&self, name: &str, data: Vec<u8>) -> Result<FileInfo>;
-    async fn group_files(&self) -> Result<Vec<FileInfo>>;
-}
-
-/// The main account and its personas.
-#[async_trait]
-pub trait Accounts: Send + Sync {
-    /// The main account's personas, oldest first.
-    async fn personas(&self) -> Result<Vec<PersonaInfo>>;
-    /// Creates a persona and opens it (and starts it, if the network is up),
-    /// with mailboxes on `relays`, or on the main account's relays if `None`.
-    async fn create_persona(&self, label: &str, relays: Option<Vec<RelayChoice>>) -> Result<PersonaInfo>;
-    /// Closes a persona and deletes it with everything in it. `persona` is
-    /// its id or label.
-    async fn delete_persona(&self, persona: &str) -> Result<PersonaInfo>;
-    /// The main account (`None`) or a persona (its id or label).
-    fn account(&self, persona: Option<&str>) -> Result<std::sync::Arc<dyn Api>>;
 }
 
 /// Bytes as standard base64 in JSON.

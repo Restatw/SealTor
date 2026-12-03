@@ -102,80 +102,10 @@ pub(crate) enum Content {
     FastOffer(FastOffer),
     /// Reply to one offer: our certificate and addresses, or a decline.
     FastAnswer(FastAnswer),
-    // ---- personas (docs/GROUPS.md §3), between devices of a main account only ----
-    /// "Add this persona too": sent by the device that created it.
-    PersonaAdd {
-        persona_id: [u8; 16],
-        /// The persona's account, which the new copy will be linked into.
-        account: AccountId,
-        label: String,
-    },
-    /// The answer to `PersonaAdd`: a link code for the creator to enter.
-    PersonaLinkCode {
-        persona_id: [u8; 16],
-        code: String,
-    },
-    /// The persona was deleted: delete it here too.
-    PersonaRemoved {
-        persona_id: [u8; 16],
-    },
-    /// Sent by a newly linked device: "add your personas here too".
-    PersonaHello,
-    // ---- groups (docs/GROUPS.md §4), between persona accounts only ----
-    /// A new roster version.
-    GroupRoster(crate::group::Roster),
-    /// "Send me the roster versions after this one."
-    GroupRosterRequest {
-        group_id: [u8; 16],
-        from_version: u64,
-    },
-    /// A newcomer's request, right after redeeming a group invite.
-    GroupJoin {
-        group_id: [u8; 16],
-        name: String,
-    },
-    /// Admin → newcomer: the current roster and the members' devices (in parts).
-    GroupWelcome {
-        roster: crate::group::Roster,
-        cards: Vec<Card>,
-    },
-    /// Admin → members: the devices of new members.
-    GroupCards {
-        group_id: [u8; 16],
-        cards: Vec<Card>,
-    },
-    /// The first message between two members, to open their session.
-    GroupHello {
-        group_id: [u8; 16],
-    },
-    /// A message to the group.
-    GroupText {
-        group_id: [u8; 16],
-        roster: crate::group::RosterRef,
-        text: String,
-    },
-    /// A member leaves (signed, so an admin can drop it from the roster).
-    GroupLeave(crate::group::Leave),
-    /// A member starts a new group and invites us (docs/GROUPS.md §7.3).
-    GroupOffer {
-        group_id: [u8; 16],
-        name: String,
-        code: String,
-    },
-    /// A file for the group; its chunks are ordinary `FileChunk`s.
-    GroupFile {
-        group_id: [u8; 16],
-        roster: crate::group::RosterRef,
-        file: FileOffer,
-    },
-}
-
-/// A member's devices, for other members to reach it: its signed device
-/// list and each device's signed bundle and routes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Card {
-    pub list: DeviceList,
-    pub devices: Vec<DeviceInfo>,
+    // Variants 14–29 were persona and group messages (0.3.x), since removed.
+    // Older clients may still send them; they no longer decode and are
+    // refused. A new variant must not take one of those indexes: add
+    // placeholders up to 29 first.
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

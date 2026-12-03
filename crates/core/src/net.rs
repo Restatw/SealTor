@@ -85,21 +85,8 @@ async fn accept_sealed(inner: &Arc<Inner>, sealed: Sealed) -> Result<bool, Rejec
             new_text,
             rotate,
         }) => {
-            // Joined, or the roster changed (we may have been removed).
-            let joined = events
-                .iter()
-                .any(|e| matches!(e, Event::GroupJoined { .. } | Event::GroupUpdated { .. }));
             for e in events {
                 inner.emit(e);
-            }
-            if joined {
-                // Start (or stop) our onion service for the group.
-                let i = inner.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = i.apply_group_transport().await {
-                        i.emit(Event::Warning(format!("cannot start the group's onion service: {e}")));
-                    }
-                });
             }
             if rotate {
                 // Detached: rotating restarts the listener this message may have come through.
@@ -205,23 +192,11 @@ pub(crate) async fn handle_inbound(inner: &Arc<Inner>, mut s: BoxStream) -> NetR
 // ---------------------------------------------------------------- inbound: relay mailboxes
 
 pub(crate) async fn mailbox_loop(inner: Arc<Inner>) {
-    if inner.persona {
-        // Personas fetch on a schedule of their own (docs/GROUPS.md §3).
-        tokio::select! {
-            _ = inner.mailbox_wake.notified() => {}
-            _ = sleep(crate::persona::first_fetch_delay()) => {}
-        }
-    }
     loop {
         run_mailboxes_once(&inner).await;
-        let wait = if inner.persona {
-            crate::persona::fetch_interval()
-        } else {
-            MAILBOX_POLL
-        };
         tokio::select! {
             _ = inner.mailbox_wake.notified() => {}
-            _ = sleep(wait) => {}
+            _ = sleep(MAILBOX_POLL) => {}
         }
     }
 }
@@ -566,7 +541,7 @@ async fn deliver_batch(inner: &Arc<Inner>, device: [u8; 16], items: Vec<OutboxIt
         }
     }
     // A device we just failed to reach is sent to through its relays for a
-    // while, instead of waiting for every message to time out (GROUPS.md §8.1).
+    // while, instead of waiting for every message to time out.
     let skip_direct = !mailboxes.is_empty()
         && inner
             .unreachable
@@ -710,11 +685,7 @@ async fn try_relays(inner: &Arc<Inner>, mailboxes: &[ContactMailbox], msgs: &[&O
 }
 
 async fn put_all(inner: &Arc<Inner>, mb: &ContactMailbox, msgs: &[&Outgoing]) -> NetResult<Vec<Uuid>> {
-    let lane = if inner.persona {
-        crate::persona::deposit_lane(&inner.me().account_id, &mb.relay_address)
-    } else {
-        deposit_lane(mb)
-    };
+    let lane = deposit_lane(mb);
     let mut s = timeout(CONNECT_TIMEOUT, inner.transport.connect(&mb.relay_address, lane)).await??;
     let mut ok = Vec::new();
     for o in msgs {

@@ -5,16 +5,11 @@ use crate::commands::{self, Arg, COMMANDS, Out, dim};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use sealtor_api::{AppEvent, GroupChange, GroupInfo, GroupState, NetStatus, PersonaInfo, Tagged, TorState};
+use sealtor_api::{AppEvent, NetStatus, TorState};
 use sealtor_app::clean;
 use sealtor_core::{Event, FastState};
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
-
-/// Inside commands: "the group of the account the command runs on". On
-/// screen a group's conversation is `#<its persona's label>` (contact names
-/// never contain `#`), and the main loop maps one to the other.
-pub const GROUP_CHAT: &str = "#group";
 
 /// Oldest transcript entries are dropped beyond this (they stay in the database).
 const MAX_ENTRIES: usize = 5000;
@@ -85,17 +80,6 @@ pub struct App {
     pub device: String,
     pub primary: bool,
     pub mobile: bool,
-    /// The main account runs in mobile mode (personas always do).
-    main_mobile: bool,
-    /// The persona shown, or `None` for the main account.
-    pub persona: Option<PersonaInfo>,
-    /// The main account's personas, as last listed.
-    pub personas: Vec<PersonaInfo>,
-    /// New messages in the accounts not shown: persona id (`None`: main) → count.
-    pub elsewhere: BTreeMap<Option<String>, usize>,
-    /// Every persona's group, as last loaded (persona id → group). Groups
-    /// are conversations like contacts, whatever account is shown.
-    pub groups: BTreeMap<String, GroupInfo>,
     /// Attached to `sealtor daemon`: `Some(true)` while connected,
     /// `Some(false)` once the connection is lost; `None` in process.
     pub daemon: Option<bool>,
@@ -133,11 +117,6 @@ impl App {
             device,
             primary,
             mobile,
-            main_mobile: mobile,
-            persona: None,
-            personas: Vec::new(),
-            elsewhere: BTreeMap::new(),
-            groups: BTreeMap::new(),
             daemon: None,
             fast: Default::default(),
             entries: Vec::new(),
@@ -226,148 +205,10 @@ impl App {
             Out::Contacts(c) => self.contacts = c,
             Out::Chat(name) => {
                 self.unread.remove(&name);
-                let (before, after) = (self.speaker(self.chat.as_deref()), self.speaker(Some(&name)));
                 self.chat = Some(name);
-                if before != after {
-                    // Say who is talking now: a group persona or the account shown.
-                    self.note(after);
-                }
             }
             Out::Copy(text) => self.clipboard = Some(text),
-            Out::Personas(p) => self.personas = p,
-            // Swapping the account and reloading the group are the main loop's job.
-            Out::Switch(_) | Out::GroupChanged => {}
         }
-    }
-
-    fn persona_id(&self) -> Option<&str> {
-        self.persona.as_ref().map(|p| p.id.as_str())
-    }
-
-    /// A group's conversation key.
-    pub fn group_key(&self, persona_id: &str) -> String {
-        format!("#{}", self.account_label(Some(persona_id)))
-    }
-
-    /// The persona whose group a conversation key names.
-    pub fn group_of(&self, key: &str) -> Option<String> {
-        key.strip_prefix('#')?;
-        self.groups.keys().find(|id| self.group_key(id) == key).cloned()
-    }
-
-    /// The persona whose group is the open conversation.
-    pub fn chat_group(&self) -> Option<String> {
-        self.chat.as_deref().and_then(|c| self.group_of(c))
-    }
-
-    /// Who speaks in a conversation, in words.
-    fn speaker(&self, chat: Option<&str>) -> String {
-        match chat.and_then(|c| self.group_of(c)) {
-            Some(id) => {
-                let key = self.group_key(&id);
-                let me = self.groups.get(&id).map(|g| clean(&g.me)).unwrap_or_default();
-                tr!(
-                    "現在在 {key} 以「{me}」發言（虛擬身分，和主帳號無關）",
-                    "now writing in {key} as \"{me}\" (a persona, apart from your main account)"
-                )
-            }
-            None => match &self.persona {
-                Some(p) => {
-                    let label = clean(&p.label);
-                    tr!(
-                        "現在以虛擬身分「{label}」發言",
-                        "now writing as the persona \"{label}\""
-                    )
-                }
-                None => trs!("現在以你的主帳號發言", "now writing as your main account").to_owned(),
-            },
-        }
-    }
-
-    /// The label of an account, for the screen.
-    pub fn account_label(&self, persona: Option<&str>) -> String {
-        match persona {
-            None => trs!("主帳號", "main").to_owned(),
-            Some(id) => self
-                .personas
-                .iter()
-                .find(|p| p.id == id)
-                .map(|p| clean(&p.label))
-                .unwrap_or_else(|| id.chars().take(8).collect()),
-        }
-    }
-
-    /// Shows another account: the transcript and conversation are left for
-    /// that account's own.
-    pub fn switch(&mut self, to: Option<PersonaInfo>) {
-        self.elsewhere.remove(&to.as_ref().map(|p| p.id.clone()));
-        self.persona = to;
-        self.mobile = self.persona.is_some() || self.main_mobile;
-        self.chat = None;
-        // Groups' unread counts stay: they are conversations everywhere.
-        self.unread.retain(|k, _| k.starts_with('#'));
-        self.contacts.clear();
-        self.fast.clear();
-        self.net.relays.clear();
-        self.incoming_files.clear();
-        let label = self.account_label(self.persona_id());
-        self.lines(vec![commands::ok(match &self.persona {
-            Some(_) => tr!(
-                "── 現在使用虛擬身分「{label}」：聯絡人、訊息和邀請碼都屬於它，和主帳號互不相通 ──",
-                "── now using persona \"{label}\": its contacts, messages and invites are its own, apart from your main account ──"
-            ),
-            None => trs!("── 回到主帳號 ──", "── back to your main account ──").to_owned(),
-        })]);
-    }
-
-    /// An event of any account. Returns whether the shown contact list may
-    /// have changed.
-    pub fn tagged(&mut self, t: Tagged) -> bool {
-        // Group conversations belong to no shown account: handled for every persona.
-        if let Some(id) = t.persona.clone()
-            && let AppEvent::Core(ev @ (Event::GroupMessage { .. } | Event::GroupFileReceived { .. })) = t.event
-        {
-            self.group_message(&id, ev);
-            return false;
-        }
-        if t.persona.as_deref() == self.persona_id() {
-            return self.app_event(t.event);
-        }
-        // Other news of a group, from a persona not shown: labelled with its group.
-        if let Some(id) = t.persona.clone()
-            && self.groups.contains_key(&id)
-            && let AppEvent::Core(
-                ev @ (Event::GroupUpdated { .. } | Event::GroupJoinRequest { .. } | Event::GroupOffer { .. }),
-            ) = t.event
-        {
-            let key = self.group_key(&id);
-            self.lines(vec![dim(tr!("── {key} ──", "── {key} ──"))]);
-            self.event(ev);
-            return false;
-        }
-        match t.event {
-            // Tor and start-up belong to the whole device.
-            ev @ (AppEvent::TorProgress { .. } | AppEvent::TorReady) if t.persona.is_none() => {
-                self.app_event(ev);
-            }
-            AppEvent::Core(Event::MessageReceived { .. } | Event::FileReceived { .. }) => {
-                let label = self.account_label(t.persona.as_deref());
-                *self.elsewhere.entry(t.persona).or_default() += 1;
-                self.flash = Some((
-                    tr!("「{label}」有新訊息", "new message for \"{label}\""),
-                    std::time::Instant::now(),
-                ));
-            }
-            AppEvent::NetFailed(e) => {
-                let label = self.account_label(t.persona.as_deref());
-                self.error(tr!(
-                    "「{label}」網路啟動失敗：{e}",
-                    "\"{label}\": network failed to start: {e}"
-                ));
-            }
-            _ => {}
-        }
-        false
     }
 
     /// Turns an event into transcript entries / status changes. Returns
@@ -421,132 +262,6 @@ impl App {
         if let Some(e) = s.error {
             self.error(tr!("網路啟動失敗：{e}", "network failed to start: {e}"));
         }
-    }
-
-    /// A persona's group was (re)loaded. When that persona is the one shown
-    /// and no conversation is open, its group becomes the conversation.
-    pub fn set_group(&mut self, persona: &str, g: Option<GroupInfo>) {
-        let Some(info) = g else {
-            self.groups.remove(persona);
-            return;
-        };
-        let first = !self.groups.contains_key(persona);
-        let member = info.state == GroupState::Member;
-        self.groups.insert(persona.to_owned(), info);
-        if member && self.persona_id() == Some(persona) && self.chat.is_none() {
-            let key = self.group_key(persona);
-            if first {
-                let me = clean(&self.groups[persona].me);
-                self.note(tr!(
-                    "群組 {key}：直接輸入文字就會傳給所有成員（你在群組裡叫 {me}）。/group 看成員",
-                    "group {key}: just type to write to every member (you are {me} there). /group lists them"
-                ));
-            }
-            self.chat = Some(key);
-        }
-    }
-
-    /// How a member of a persona's group appears: name and key fingerprint.
-    pub fn member_label(&self, persona: &str, name: &str) -> String {
-        let fp = self
-            .groups
-            .get(persona)
-            .and_then(|g| g.members.iter().find(|m| m.name == name))
-            .map(|m| m.fingerprint.clone())
-            .unwrap_or_default();
-        let name = clean(name);
-        if fp.is_empty() { name } else { format!("{name} {fp}") }
-    }
-
-    /// A message or file in a persona's group: in its conversation, or
-    /// counted as unread and shown with the group's name.
-    fn group_message(&mut self, persona: &str, ev: Event) {
-        let key = self.group_key(persona);
-        let here = self.chat.as_deref() == Some(key.as_str());
-        if !here {
-            *self.unread.entry(key.clone()).or_default() += 1;
-        }
-        let who = |app: &Self, from: &str| {
-            let m = app.member_label(persona, from);
-            if here { m } else { format!("{key} · {m}") }
-        };
-        match ev {
-            Event::GroupMessage {
-                from,
-                message_id,
-                body,
-                sent_at_ms,
-            } => {
-                let peer = who(self, &from);
-                self.push(Entry::Msg {
-                    time: sent_at_ms,
-                    who: Who::Them,
-                    peer,
-                    body: clean(&body),
-                    status: None,
-                    id: Some(message_id),
-                });
-            }
-            Event::GroupFileReceived {
-                from,
-                message_id,
-                name,
-                size,
-                sent_at_ms,
-            } => {
-                let peer = who(self, &from);
-                self.incoming_files.insert(message_id, (peer.clone(), name.clone()));
-                self.push(Entry::Msg {
-                    time: sent_at_ms,
-                    who: Who::Them,
-                    peer,
-                    body: commands::file_label(&name, size),
-                    status: None,
-                    id: Some(message_id),
-                });
-            }
-            _ => {}
-        }
-    }
-
-    fn group_change(&mut self, c: GroupChange) {
-        let line = match c {
-            GroupChange::Joined { name } => {
-                let name = clean(&name);
-                tr!("{name} 加入了群組", "{name} joined the group")
-            }
-            GroupChange::Left { name } => {
-                let name = clean(&name);
-                tr!("{name} 離開了群組", "{name} left the group")
-            }
-            GroupChange::Removed { name } => {
-                let name = clean(&name);
-                tr!("{name} 已被移出群組", "{name} was removed from the group")
-            }
-            GroupChange::Muted { name, until_min } => {
-                let name = clean(&name);
-                let until = sealtor_app::fmt_time(until_min * 60_000);
-                let until = &until[..5];
-                tr!("{name} 被禁言到 {until}（UTC）", "{name} is muted until {until} (UTC)")
-            }
-            GroupChange::Unmuted { name } => {
-                let name = clean(&name);
-                tr!("{name} 解除禁言", "{name} is no longer muted")
-            }
-            GroupChange::Renamed { name } => {
-                let name = clean(&name);
-                tr!("群組改名為「{name}」", "the group is now called \"{name}\"")
-            }
-            GroupChange::Promoted { name } => {
-                let name = clean(&name);
-                tr!("{name} 成為管理員", "{name} is now an admin")
-            }
-            GroupChange::Demoted { name } => {
-                let name = clean(&name);
-                tr!("{name} 不再是管理員", "{name} is no longer an admin")
-            }
-        };
-        self.note(line);
     }
 
     /// Turns a core event into transcript entries / status changes.
@@ -625,48 +340,6 @@ impl App {
                 }
                 contacts_changed = true;
             }
-            Event::PersonaAdded { label, .. } => {
-                let label = clean(&label);
-                self.note(tr!(
-                    "你的其他裝置建立了虛擬身分「{label}」，已加到本機，正在連結",
-                    "your other device made the persona \"{label}\"; added here, linking"
-                ));
-            }
-            Event::PersonaRemoved { label, .. } => {
-                let label = clean(&label);
-                self.note(tr!(
-                    "虛擬身分「{label}」已在你的其他裝置上刪除，本機也一併刪除",
-                    "the persona \"{label}\" was deleted on your other device, and here too"
-                ));
-            }
-            Event::PersonaLinkRequested { .. } => {}
-            // From `tagged` (every persona's groups), except in tests.
-            ev @ (Event::GroupMessage { .. } | Event::GroupFileReceived { .. }) => {
-                if let Some(id) = self.persona_id().map(str::to_owned) {
-                    self.group_message(&id, ev);
-                }
-            }
-            Event::GroupUpdated { changes } => {
-                changes.into_iter().for_each(|c| self.group_change(c));
-                contacts_changed = true;
-            }
-            Event::GroupJoinRequest { name } => {
-                let name = clean(&name);
-                self.warn(tr!(
-                    "{name} 想加入群組：/group approve {name} 讓他加入，或 /group reject {name}",
-                    "{name} wants to join: /group approve {name} lets them in, /group reject {name} does not"
-                ));
-            }
-            Event::GroupOffer { from, group, code } => {
-                let (from, group) = (clean(&from), clean(&group));
-                self.lines(vec![
-                    commands::ok(tr!(
-                        "{from} 用同一批成員開了新群組「{group}」並邀請你。要加入：/group join <下面的邀請碼> <你的名字>（會用新的虛擬身分）",
-                        "{from} started a new group \"{group}\" with the same members and invites you. To join: /group join <the code below> <your name> (with a new persona)"
-                    )),
-                    commands::code(code),
-                ]);
-            }
             Event::RelayAccessRefused { relay, had_code } => {
                 let relay = clean(&relay);
                 self.warn(if had_code {
@@ -680,11 +353,6 @@ impl App {
                         "relay {relay} is private and needs an access code: /relay code {relay} <code>"
                     )
                 });
-            }
-            Event::GroupJoined { group } => {
-                let group = clean(&group);
-                self.note(tr!("你已加入群組「{group}」", "you are now in the group \"{group}\""));
-                contacts_changed = true;
             }
             Event::Linked { account } => {
                 self.note(tr!(
@@ -814,10 +482,8 @@ impl App {
                 if c.arg != Arg::Contact {
                     return Vec::new();
                 }
-                let groups: Vec<String> = self.groups.keys().map(|id| self.group_key(id)).collect();
                 self.contacts
                     .iter()
-                    .chain(groups.iter().filter(|_| cmd == "/chat"))
                     .filter(|n| n.starts_with(arg) && n.as_str() != arg)
                     .map(|n| {
                         let unread = self
@@ -1133,133 +799,6 @@ mod tests {
         let mut a = App::new("me".into(), true, false);
         a.contacts = vec!["bob".into(), "bobby".into(), "carol".into()];
         a
-    }
-
-    #[test]
-    fn group_messages_and_changes() {
-        use sealtor_api::MemberInfo;
-        let mut a = app();
-        let member = |name: &str, fp: &str| MemberInfo {
-            name: name.into(),
-            fingerprint: fp.into(),
-            admin: false,
-            me: false,
-            muted_until_ms: None,
-            leaving: false,
-        };
-        a.personas = vec![PersonaInfo {
-            id: "c1".into(),
-            label: "club".into(),
-        }];
-        a.set_group(
-            "c1",
-            Some(GroupInfo {
-                name: "Book club".into(),
-                state: GroupState::Member,
-                transport: Default::default(),
-                direct: false,
-                policy: Default::default(),
-                me: "ann".into(),
-                version: 3,
-                members: vec![member("ann", "🦊"), member("bob", "🐢")],
-                requests: vec![],
-                take_over_at_ms: None,
-            }),
-        );
-        // From the main account, the group is a conversation like a contact.
-        assert!(a.chat.is_none(), "not opened by itself while the main account is shown");
-        assert_eq!(a.group_of("#club").as_deref(), Some("c1"));
-        assert_eq!(a.group_of("bob"), None);
-        let msg = |from: &str| Tagged {
-            persona: Some("c1".into()),
-            event: AppEvent::Core(Event::GroupMessage {
-                from: from.into(),
-                message_id: Uuid::new_v4(),
-                body: "hi".into(),
-                sent_at_ms: 0,
-            }),
-        };
-        // Elsewhere: counted under the group and labelled with it.
-        a.tagged(msg("bob"));
-        assert_eq!(a.unread.get("#club"), Some(&1));
-        assert!(a.elsewhere.is_empty(), "a group is not \"another account\"");
-        assert!(matches!(a.entries.last(), Some(Entry::Msg { peer, .. }) if peer == "#club · bob 🐢"));
-
-        // Opened: the persona that speaks is said, then text goes to the group.
-        let before = a.entries.len();
-        a.apply(Out::Chat("#club".into()));
-        assert_eq!(a.entries.len(), before + 1, "who speaks now");
-        assert!(a.unread.is_empty());
-        assert_eq!(a.chat_group().as_deref(), Some("c1"));
-        a.tagged(msg("bob"));
-        assert!(matches!(a.entries.last(), Some(Entry::Msg { peer, .. }) if peer == "bob 🐢"));
-        assert!(matches!(typed(&mut a, "hello"), Action::None));
-        assert!(matches!(enter(&mut a), Action::Send { to, .. } if to == "#club"));
-        // Back to a contact of the main account: said again.
-        let before = a.entries.len();
-        a.apply(Out::Chat("carol".into()));
-        assert_eq!(a.entries.len(), before + 1);
-
-        // Group news from a persona not shown is labelled too.
-        let before = a.entries.len();
-        a.tagged(Tagged {
-            persona: Some("c1".into()),
-            event: AppEvent::Core(Event::GroupJoinRequest { name: "dee".into() }),
-        });
-        assert_eq!(a.entries.len(), before + 2);
-        // `/chat #` completes groups.
-        a.set_input("/chat #c");
-        assert!(a.completions().iter().any(|(r, ..)| r == "/chat #club"));
-    }
-
-    #[test]
-    fn events_of_other_accounts_only_count() {
-        let mut a = app();
-        let club = PersonaInfo {
-            id: "c1".into(),
-            label: "club".into(),
-        };
-        a.personas = vec![club.clone()];
-        let msg = |body: &str| {
-            AppEvent::Core(Event::MessageReceived {
-                from: "x".into(),
-                message_id: Uuid::new_v4(),
-                body: body.into(),
-                sent_at_ms: 0,
-            })
-        };
-        let tag = |p: Option<&str>, event| Tagged {
-            persona: p.map(str::to_owned),
-            event,
-        };
-        let shown = a.entries.len();
-
-        // On the main account, a persona's message is only counted.
-        a.tagged(tag(Some("c1"), msg("secret")));
-        assert_eq!(a.entries.len(), shown);
-        assert_eq!(a.elsewhere.get(&Some("c1".into())), Some(&1));
-        assert_eq!(a.account_label(Some("c1")), "club");
-
-        // Switching shows the persona's own state.
-        a.chat = Some("bob".into());
-        a.switch(Some(club));
-        assert_eq!(a.persona.as_ref().map(|p| p.label.as_str()), Some("club"));
-        assert!(a.elsewhere.is_empty());
-        assert!(a.chat.is_none() && a.contacts.is_empty());
-        assert!(a.mobile, "personas have relay mailboxes only");
-
-        // Now the main account's messages are the other ones; Tor is shared.
-        a.tagged(tag(None, msg("main")));
-        assert_eq!(a.elsewhere.get(&None), Some(&1));
-        a.tagged(tag(None, AppEvent::TorReady));
-        assert!(matches!(a.net.tor, Tor::Ready));
-        let before = a.entries.len();
-        a.tagged(tag(Some("c1"), msg("for the persona")));
-        assert_eq!(a.entries.len(), before + 1);
-
-        a.switch(None);
-        assert!(a.persona.is_none() && !a.mobile);
-        assert!(a.elsewhere.is_empty());
     }
 
     #[test]

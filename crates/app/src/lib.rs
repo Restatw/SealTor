@@ -3,7 +3,7 @@
 //! Tor, and small display helpers. No user interface lives here.
 
 use anyhow::{Context, Result, bail};
-use sealtor_api::{AppEvent, Profiles};
+use sealtor_api::{AppEvent, Local};
 use sealtor_core::DbSecret;
 use sealtor_transport::{LazyTransport, TcpTransport, Transport};
 use std::path::{Path, PathBuf};
@@ -68,12 +68,10 @@ pub struct NetConfig {
     pub arti_config: Option<PathBuf>,
 }
 
-/// Tor (or TCP), then the relay, then [`sealtor_core::Core::start`] for the
-/// main account and then for its personas; progress and the outcome go out as
-/// [`AppEvent`]s on the main account. `lazy` must be the transport the cores
-/// were opened with.
-pub async fn start_network(profiles: &Arc<Profiles>, lazy: &LazyTransport, cfg: NetConfig) -> Result<()> {
-    let local = profiles.main();
+/// Tor (or TCP), then the relay, then [`sealtor_core::Core::start`];
+/// progress and the outcome go out as [`AppEvent`]s. `lazy` must be the
+/// transport the core was opened with.
+pub async fn start_network(local: &Arc<Local>, lazy: &LazyTransport, cfg: NetConfig) -> Result<()> {
     let res: Result<()> = async {
         if cfg.tor {
             let l = local.clone();
@@ -93,7 +91,6 @@ pub async fn start_network(profiles: &Arc<Profiles>, lazy: &LazyTransport, cfg: 
         }
         local.core().start().await?;
         local.emit(AppEvent::Started);
-        profiles.start_personas().await;
         Ok(())
     }
     .await;

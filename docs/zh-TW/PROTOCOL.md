@@ -121,20 +121,7 @@ Content =
   FileChunk { file_id, index: u32, data }   寄件帳號某個檔案的第 [index × 48 KiB, …) 位元組
   FastOffer(FastOffer)                      ┐ 快速通道協商（FAST_PATH.md）；只限聯絡人之間，
   FastAnswer(FastAnswer)                    ┘ 自己的裝置之間不使用
-  PersonaAdd { persona_id, account, label } ┐
-  PersonaLinkCode { persona_id, code }      │ 虛擬身分（GROUPS.md §3）；只限主帳號自己的裝置之間，
-  PersonaRemoved { persona_id }             │ 虛擬身分帳號內一律不用
-  PersonaHello                              ┘
-  GroupRoster(Roster)                       ┐
-  GroupRosterRequest { group_id, from_version }
-  GroupJoin { group_id, name }              │
-  GroupWelcome { roster, cards: [Card] }    │ 群組（§8）；只限虛擬身分之間
-  GroupCards { group_id, cards: [Card] }    │
-  GroupHello { group_id }                   │
-  GroupText { group_id, roster: RosterRef, text }
-  GroupLeave(Leave)                         │
-  GroupFile { group_id, roster, file }      │
-  GroupOffer { group_id, name, code }       ┘
+  （編號 14–29 原本是 0.3.x 的虛擬身分與群組訊息，已移除；現在無法解碼，一律拒收）
 FastOffer   { session: [u8;16], cert: QUIC 憑證的 SHA-256, candidates: [FastCandidate]（≤ 16）, expires_ms }
 FastAnswer  { session, cert: Option<…>（None = 拒絕）, candidates: [FastCandidate] }
 FastCandidate { path: lan|upnp|direct|relayed, addr: "ip:port"（≤ 64 位元組；`lan` 必須是私有或 loopback IPv4） }
@@ -212,7 +199,6 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
 - `FileChunk`：不可為空、≤ 48 KiB、`index` < 342；已知描述時，`index` < `chunks` 且長度必須剛好等於該塊應有的長度；
 - `DeviceList` 的 account_pub 必須等於寄件帳號公鑰且簽章有效；
 - `Link` 走 §4.2，出現在這裡一律拒收；
-- `PersonaAdd`、`PersonaLinkCode`、`PersonaRemoved`、`PersonaHello` 只能來自自己的裝置，而且本帳號不能是虛擬身分；`PersonaAdd.label` 為 1–32 個字元，不含控制字元、前後沒有空白；`PersonaLinkCode.code` 最多 8 KiB。
 
 ### 4.4 套用（同一交易內）
 1. 陌生帳號：建立聯絡人（名稱取自裝置名稱，只留英數與 `-_`、最長 32 字，重名加後綴）。
@@ -222,17 +208,12 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
    - `DeviceList`：`apply_device_list`，若自己帳號的新清單不含本裝置，發出「本裝置已被移除」事件；
    - `Contact`：合併——帳號公鑰前 16 位元組須等於 `account`，裝置須通過 bundle 簽章、屬於該帳號且在清單上；新認識的裝置會收到我們的自我介紹；
    - `ContactRemoved`：刪除該聯絡人，並輪換自己的路由（§5）；
-   - `PersonaAdd`：若尚未知道這個虛擬身分，就記錄下來（新的隨機資料庫金鑰、之後要連結進去的帳號、寄件裝置；名稱已被使用時加上 ` 2`、` 3`…）。負責開啟虛擬身分的程式接著建立它的資料庫、開啟它，並從它產生一組 `PersonaLinkCode` 寄給寄件裝置（7 天內有效，永不顯示）；
-   - `PersonaLinkCode`：只接受本機建立、且未刪除的虛擬身分；連結碼暫存在記憶體，由負責開啟虛擬身分的程式用一般的連結流程（§4.2）輸入該虛擬身分；
-   - `PersonaRemoved`：把虛擬身分標記為已刪除，關閉後清除（最晚在下次啟動時）；
-   - `PersonaHello`：對本機建立的每個虛擬身分，各寄一則 `PersonaAdd` 給寄件裝置；
    - `File` / `SentFile`：存描述（先前收到、超出 `chunks` 的區塊會刪除）；`FileChunk`：存區塊。
-   - 來自在本機被封鎖的帳號（`blocked` 資料表）：`Text`、`File`、`FileChunk` 和 `GroupText` 照常確認收到，但不儲存（只留去重用的空紀錄）也不顯示；其他內容照常處理。
+   - 來自在本機被封鎖的帳號（`blocked` 資料表）：`Text`、`File` 和 `FileChunk` 照常確認收到，但不儲存（只留去重用的空紀錄）也不顯示；其他內容照常處理。
 4. 存 Olm session（與更新後的 Olm account），存訊息（`SentText` 與 `SentFile` 存成該對話中的「我送出的」訊息；`FileChunk` 只存訊息本身、不存資料，用來辨認重送）。
    若這則訊息讓某個檔案到齊，就檢查雜湊並回報完整或損壞。
 5. 若寄件裝置原本未知：回送我們的路由（同時確認 session）。
 6. 若聯絡人（非自己帳號）的裝置集合有變：把該聯絡人同步給自己的其他裝置。
-7. 剛被連結（§4.2）進主帳號的裝置，會寄 `PersonaHello` 給該帳號的其他裝置。
 
 ---
 
@@ -245,8 +226,6 @@ Link        { token, cert: DeviceCert, list: DeviceList, devices: [DeviceInfo] }
 - 線路：取信、確認和關閉自己的某個信箱時，使用該信箱專屬的 Tor 線路（隔離鍵為 `fetch`、relay、mailbox_id）；存信時每個目標信箱各用一條（`deposit`、relay、mailbox_id）；直連則每個位址各用一條。隔離鍵不同的連線永遠不會共用線路。
 - 直連不上的裝置，如果有 relay 信箱，接下來 5 分鐘直接投到它的信箱，不先試直連。
 - 送往同一台裝置的訊息依序送出（依 HLC）：同一台裝置有較早的訊息在等重試時，較晚的都不送；relay 拒收某一則時，這一輪就不再存入它之後的訊息。因此即將被連結的裝置一定會先收到 `Link`（§4.2），才收到帳號的其他訊息；否則它會把那些訊息當成陌生人寄來的而拒收。
-- 虛擬身分（GROUPS.md §3）存信時每台 relay 只用一條線路（`persona-deposit`、虛擬身分帳號 id、relay），而不是每個目標信箱一條；取信同上。虛擬身分不用快速通道，只在允許直連的群組裡才有 onion 位址（§8），依自己的排程每 10–15 秒隨機取信一次（第一次在隨機 0–10 秒後）；它的訊息立即送出。
-- 虛擬身分 `Payload` 中的 `sent_at_ms` 會向下取整到分鐘，`hlc` 為 `(該分鐘 << 16) | (counter & 0xffff)`。
 
 ## 6. Relay 限制（預設值）
 
@@ -280,52 +259,5 @@ Client 端 onion listener：同時 32 條連線；每連線突發 200、每秒 2
 - 更換密碼：先寫 `sealtor.kdf.new` → rekey → rename，中途當機下次開啟時自動復原。
 - 所有寫入以 SAVEPOINT 包成交易；訊息與其 Olm 狀態一起提交或一起回滾。
 - 檔案（送出與收到的）存在資料庫內，和訊息一樣靜態加密；另存出去的副本就是一般檔案，不再受 SealTor 保護。刪除聯絡人時，該對話的檔案一併刪除。
-- 虛擬身分：每個是一個資料目錄 `personas/<hex id>/`，有自己的資料庫，用隨機的 32 bytes raw key 開啟。主資料庫的 `personas` 資料表保存 `(persona_id, label, db_key)`；虛擬身分自己的資料庫標記為 `persona = 1`，不能再管理虛擬身分。刪除虛擬身分會移除那一列和它的目錄（必須先關閉）。
-- 群組（§8），存在虛擬身分的資料庫：`groups`（狀態：加入中、成員、已離開）、`group_rosters`（每個版本）、`group_invites` 與 `group_invite_uses`、`group_requests`（手動核准的加入申請）、`group_leaves`（保留到名冊移出該成員）。
+- 0.3.x 的資料庫可能還留有虛擬身分與群組的資料表（`personas`、`groups`、`group_*`）以及 `local_account.persona` 欄位。這些都保留下來，讓虛擬身分的資料仍能用舊版讀取，但程式已不再讀取它們。
 
----
-
-## 8. 群組（只限虛擬身分；模型與規則見 GROUPS.md）
-
-群組存在虛擬身分裡；虛擬身分的聯絡人就是其他成員。有簽章的聲明使用虛擬身分的帳號金鑰，所以只有建立或加入時用的那台裝置能簽署（邀請碼、管理員變更、離開）。
-
-```
-Roster      { body: RosterBody, signer: 帳號金鑰, signature }
-RosterBody  { group_id, version, at（分鐘）, name, members: [Member]（1–50，依加入順序）, policy, departures: [Leave] }
-Member      { 帳號金鑰, name（1–32 字元）, role: Admin|Member, since, muted_until }
-Policy      { file_max_mib, transport: relay|mixed|tor }   在第 1 版決定，之後不變
-Leave       { group_id, account, at, signature }        簽署 "sealtor-group-leave-v1" ‖ group_id ‖ account ‖ BE64(at)
-簽署內容    "sealtor-roster-v2" ‖ group_id ‖ BE64(version) ‖ postcard(body)
-GroupInvite { group_id, name, invite: Invite, max_uses（1–50）, expires_at_ms（≤ 7 天）, manual, signature }
-            代碼 "sealtor-group2:" + base64url(postcard)，由邀請的帳號簽署 "sealtor-group-invite-v2" ‖ postcard(欄位)
-Card        { list: DeviceList, devices: [DeviceInfo] }
-```
-
-**第 1 版**只有建立者一人，身分為管理員，由他自己簽署。**新成員的第一份名冊**（在 `GroupWelcome` 裡）必須格式正確、由其中一位管理員簽署，並且列出新成員。**之後每個版本** n+1，只有在以下條件都成立時才接受（GROUPS.md §5.1–5.2）：`at` 不早於第 n 版，且最多比本機時鐘快 60 分鐘；設定未改變；保留的成員維持原順序並排在所有新成員之前；沒有人的名稱或 `since` 被改；而且簽署者是第 n 版的成員，並有權做出每一項差異：
-
-- **管理員：** 新增成員（一般成員、加入時間不早於 `at`、沒有任何設定）；修改群組名稱；對順位在他之後的成員（包括管理員）變更角色、設定或解除禁言（最多 24 小時後），或把他們移出；
-- **接手者：** 第 n 版中第 k 位非管理員成員（k = 0, 1, …），在 `at` ≥ 第 n 版的 `at` + (k + 1) × 30 天之後；只能讓自己成為管理員。
-
-其他成員只有在 `departures` 附有他有效的 `Leave` 時，才能移出。版本不連續時不套用，改向寄件人送 `GroupRosterRequest`。同一個版本號有兩份不同的名冊時，SHA-256 較小者勝出。收件人發現自己已不在名冊上時，把群組標記為已離開。
-
-收件規則（否則拒收，且在任何寫入之前）：
-
-| 內容 | 接受條件 |
-|---|---|
-| `GroupRoster` | 屬於我們的群組（也接受自己的裝置寄來的；還沒有群組的裝置，如果名冊列出自己，就當成第一份名冊） |
-| `GroupRosterRequest` | 來自成員；回覆最多 20 個之後的版本 |
-| `GroupJoin { name }` | 我們是管理員且是成員，寄件人兌換過本群組的邀請碼，名稱有效。自動邀請：把寄件人加進名冊（名稱自動避免重複），把它的 `Card` 寄給成員（`GroupCards`），把名冊和成員的名片寄給寄件人（`GroupWelcome`，每則 8 張名片）。手動邀請：保留到管理員核准 |
-| `GroupWelcome` | 加入中時，只接受我們透過他加入的帳號；成為成員後，只接受管理員 |
-| `GroupCards`、`GroupHello` | 來自成員 |
-| `GroupText { roster: RosterRef, text }` | 我們是成員；寄件人是成員，未離開、未被禁言；文字 ≤ 16 KiB。`RosterRef` 較新或不同時，向寄件人要它的名冊 |
-| `GroupFile { roster, file }` | 同 `GroupText`，且 `file.size` ≤ 群組設定的 `file_max_mib`；檔案區塊是寄件帳號的一般 `FileChunk`，檔案屬於群組的對話 |
-| `GroupOffer { name, code }` | 來自成員，且我們仍是成員；`code`（≤ 8 KiB）是有效的群組邀請碼。顯示給使用者，由他決定是否用新的虛擬身分加入 |
-| `GroupLeave(Leave)` | 簽章有效，且是寄件人自己的離開聲明。能簽署的管理員會立刻把該成員移出 |
-
-**新增的授權情況**（§4.3）：虛擬身分接受兌換了它某個群組邀請碼的陌生帳號（每個 token 依帳號計數，上限 `max_uses`），或是名冊上的成員。這類聯絡人以名冊上的名稱命名。成員之間雙向建立 session：新成員對 `Welcome` 裡的每張名片送 `GroupHello`，每位成員也對新成員的名片送；哪一則在收件人已有名冊之後送達，就由哪一則建立 session。
-
-**傳輸方式**（`Policy.transport`，GROUPS.md §8.1）：`relay`（預設）、`mixed` 或 `tor`，在第 1 版設定，之後不能更改。傳輸方式為 `tor`，或為 `mixed` 且成員沒有關閉時，虛擬身分會為群組開 onion 服務；否則沒有，它的路由也不帶位址。邀請碼帶有傳輸方式，並以邀請者虛擬身分的 relay 作為建議；`relay` 群組的邀請碼永遠不帶 onion 位址。`tor` 群組的虛擬身分沒有信箱。
-
-**送出：** 一則群組訊息是一筆訊息紀錄，對話鍵是群組 id；每位會收到訊息的成員的每台裝置，以及我們自己的其他裝置（`SentText { peer: group_id }`）各有一筆 outbox。每份副本各自加密、各自封裝。
-
-**整理：** 套用名冊後，虛擬身分裡不在名冊上（也不在等待核准）的聯絡人，等 outbox 裡沒有要寄給他的東西後就會被移除（被移除的成員仍然必須收到移除他的那份名冊）。套用群組訊息時發生錯誤會回滾並回報，不會卡住信箱。

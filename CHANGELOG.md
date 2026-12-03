@@ -7,22 +7,13 @@ break compatibility).
 
 ## [Unreleased]
 
-**Upgrading from 0.3.0:** groups made with 0.3.0 cannot be carried over (their rosters had votes and suspensions). Upgrading removes them from their personas, keeping their messages; delete those personas (`/persona delete`) and make the groups again. Every member needs this version: 0.3.0 and this version do not see each other's groups or invites (`sealtor-group2:` now). Database schema v14.
-
-### Changed
-- Groups are simpler (docs/GROUPS.md §5–§6): no votes. Admins mute, remove, promote and demote members who joined after them (admins too), and rename the group; the settings (transport, file limit) are fixed when the group is made. When every admin is gone, the earliest member who is not an admin can make itself one once the group has been unchanged for 30 days (the next one after 60, and so on): `/group takeover`, with the date shown in `/group`. It ranks after the admins already there, so it can do nothing to them. Against an abusive admin, `/group fork` starts a new group with the other members. New TUI commands `/group admin <name>` and `/group demote <name>`; `/group remove` removes at once, and the removed member's persona learns it and leaves.
-- Personas no longer slow messages down: copies are sent at once (no random 0–30 s delay: deposits of a persona share a circuit per relay, so the delay hid little) and personas fetch every 10–15 s on their own random schedule instead of every 1–3 minutes, so group messages arrive as fast as one-to-one ones. `Api::focus` and the daemon's `Focus` request are gone. docs/GROUPS.md §3 and §9 state what a relay can now see.
-- TUI: groups are conversations like contacts. `/chat #<persona label>` opens a group from any account and writes to it as its persona, without switching to it (`/persona use` stays for the persona's own contacts and settings). The input box names the persona and name you write as, in magenta, and moving between a group and another conversation says who speaks now. Group messages arriving elsewhere are shown with the group's name and counted as `#label(n)`; `/file`, `/files` and `/save` in a group conversation use the group's files.
+**Upgrading from 0.3.0:** personas and groups are gone. A 0.3.0 data directory opens as before, with the main account only: the personas' directories (`personas/<id>/`) and their keys in the main database are left alone, so an older release can still read them, but this version never opens them. Delete `personas/` by hand once you no longer need it. The daemon protocol is version 3, so the TUI and the daemon must be the same release.
 
 ### Added
 - Relay: `sealtor-relay monitor` is a management screen with five tabs. **Overview:** the onion service's state (from Arti), a self-test that reaches the relay from outside through Tor the way clients do (`t`), warnings (state not on tmpfs, swap on for the relay, nearly full, refusals), use and the day's activity. **Traffic:** deposits, fetches, refusals and connections over the last hour or day, five minutes at a time. **Settings:** the limits, running and in `relay.toml`, changed in place (comments kept, checked before the file is replaced) and reloaded. **Access:** make the relay private or open, show, copy or replace the access code. **Log:** recent warnings and notices. The relay keeps that history (24 hours) and the last 200 log lines in memory only, aggregate numbers only; the admin socket gains `history`, `logs` and `selftest`. `sealtor-relay status` shows the onion state, the self-test and the warnings too.
 
 ### Removed
-- Group votes, vetoes, freezes, suspensions and appeals (`/group propose`, `/group vote`, `/group proposals`, `/group reinstate`), and the group policy fields for them. They were the most complex part of groups and most groups never need them; docs/GROUPS.md §6 explains.
-- Reports of missing group messages: one-to-one messages have none either, and a missing message could not be recovered anyway.
-
-### Fixed
-- A member removed from a group never learned it: its contact was deleted, with the roster still waiting to be sent to it, in the same step. Contacts with something still to send now stay until the next change.
+- Personas and group chats (`/persona`, `/group`, `#label` conversations), with everything that served only them: the persona and group messages between clients (a 0.3.0 client's are refused), the persona sync between your own devices, personas' own fetch schedules and circuits, and `sealtor-api`'s `Accounts` and `Profiles`. The daemon serves one account again: requests no longer name a persona, and events are no longer tagged (protocol version 3). docs/GROUPS.md is removed; its history keeps the design.
 
 ## [0.3.0] - 2026-12-02
 

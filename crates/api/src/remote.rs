@@ -3,9 +3,8 @@
 use crate::ipc::{self, BoxConn};
 use crate::wire::{self, ClientFrame, PROTOCOL_VERSION, Reply, Request, ServerFrame};
 use crate::{
-    Accounts, Api, ApiError, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo,
-    GroupAction, GroupChange, GroupInfo, GroupTransport, Info, MessageInfo, NetStatus, OwnDevice, PersonaInfo,
-    RelayChoice, Result, Tagged,
+    Api, ApiError, AppEvent, ContactInfo, FastOption, FastOverride, FastSession, FastSettings, FileData, FileInfo,
+    Info, MessageInfo, NetStatus, OwnDevice, Result,
 };
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -29,11 +28,9 @@ struct Conn {
     next_id: AtomicU64,
 }
 
-/// A connection to `sealtor daemon`, speaking for the main account or, from
-/// [`Accounts::account`], for one persona (on the same connection).
+/// A connection to `sealtor daemon`.
 pub struct RemoteClient {
     conn: Arc<Conn>,
-    persona: Option<String>,
     /// What the daemon said it is, e.g. `sealtor 0.1.0`.
     pub server: String,
 }
@@ -41,12 +38,12 @@ pub struct RemoteClient {
 impl RemoteClient {
     /// Connects to the daemon serving `data_dir`. Its events arrive on the
     /// returned channel, which closes when the connection does.
-    pub async fn connect(data_dir: &Path) -> io::Result<(Self, mpsc::UnboundedReceiver<Tagged>)> {
+    pub async fn connect(data_dir: &Path) -> io::Result<(Self, mpsc::UnboundedReceiver<AppEvent>)> {
         Self::over(ipc::connect(data_dir).await?).await
     }
 
     /// The client side of the protocol on an already open connection.
-    pub async fn over(conn: BoxConn) -> io::Result<(Self, mpsc::UnboundedReceiver<Tagged>)> {
+    pub async fn over(conn: BoxConn) -> io::Result<(Self, mpsc::UnboundedReceiver<AppEvent>)> {
         let (r, w) = tokio::io::split(conn);
         let mut reader = BufReader::new(r);
         let mut line = Vec::new();
@@ -73,7 +70,6 @@ impl RemoteClient {
                     pending,
                     next_id: AtomicU64::new(1),
                 }),
-                persona: None,
                 server,
             },
             events,
@@ -86,11 +82,7 @@ impl RemoteClient {
         let id = c.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         c.pending.lock().unwrap().as_mut().ok_or_else(gone)?.insert(id, tx);
-        let line = wire::encode(&ClientFrame {
-            id,
-            persona: self.persona.clone(),
-            req,
-        })?;
+        let line = wire::encode(&ClientFrame { id, req })?;
         if let Err(e) = c.writer.lock().await.write_all(&line).await {
             if let Some(p) = c.pending.lock().unwrap().as_mut() {
                 p.remove(&id);
@@ -106,7 +98,11 @@ impl RemoteClient {
     }
 }
 
-async fn read_loop(mut reader: BufReader<ReadHalf<BoxConn>>, pending: Pending, events: mpsc::UnboundedSender<Tagged>) {
+async fn read_loop(
+    mut reader: BufReader<ReadHalf<BoxConn>>,
+    pending: Pending,
+    events: mpsc::UnboundedSender<AppEvent>,
+) {
     let mut line = Vec::new();
     while let Ok(true) = wire::read_line(&mut reader, &mut line).await {
         match serde_json::from_slice(&line) {
@@ -125,48 +121,6 @@ async fn read_loop(mut reader: BufReader<ReadHalf<BoxConn>>, pending: Pending, e
     }
     // Fail every call still waiting, and any made from now on.
     pending.lock().unwrap().take();
-}
-
-#[async_trait]
-impl Accounts for RemoteClient {
-    async fn personas(&self) -> Result<Vec<PersonaInfo>> {
-        self.main().call(Request::Personas).await
-    }
-
-    async fn create_persona(&self, label: &str, relays: Option<Vec<RelayChoice>>) -> Result<PersonaInfo> {
-        self.main()
-            .call(Request::CreatePersona {
-                label: label.into(),
-                relays,
-            })
-            .await
-    }
-
-    async fn delete_persona(&self, persona: &str) -> Result<PersonaInfo> {
-        self.main()
-            .call(Request::DeletePersona {
-                persona: persona.into(),
-            })
-            .await
-    }
-
-    fn account(&self, persona: Option<&str>) -> Result<Arc<dyn Api>> {
-        Ok(Arc::new(Self {
-            conn: self.conn.clone(),
-            persona: persona.map(str::to_owned),
-            server: self.server.clone(),
-        }))
-    }
-}
-
-impl RemoteClient {
-    fn main(&self) -> Self {
-        Self {
-            conn: self.conn.clone(),
-            persona: None,
-            server: self.server.clone(),
-        }
-    }
 }
 
 #[async_trait]
@@ -360,70 +314,5 @@ impl Api for RemoteClient {
 
     async fn fast_sessions(&self) -> Result<Vec<FastSession>> {
         self.call(Request::FastSessions).await
-    }
-
-    async fn group_info(&self) -> Result<Option<GroupInfo>> {
-        self.call(Request::GroupInfo).await
-    }
-
-    async fn create_group(&self, name: &str, my_name: &str, transport: GroupTransport) -> Result<GroupInfo> {
-        self.call(Request::CreateGroup {
-            name: name.into(),
-            my_name: my_name.into(),
-            transport,
-        })
-        .await
-    }
-
-    async fn group_invite(&self, max_uses: u8, manual: bool) -> Result<String> {
-        self.call(Request::GroupInvite { max_uses, manual }).await
-    }
-
-    async fn join_group(&self, code: &str, my_name: &str) -> Result<String> {
-        self.call(Request::JoinGroup {
-            code: code.into(),
-            my_name: my_name.into(),
-        })
-        .await
-    }
-
-    async fn group_send(&self, text: &str) -> Result<Uuid> {
-        self.call(Request::GroupSend { text: text.into() }).await
-    }
-
-    async fn group_history(&self, limit: u32) -> Result<Vec<MessageInfo>> {
-        self.call(Request::GroupHistory { limit }).await
-    }
-
-    async fn group_admin(&self, action: GroupAction) -> Result<Vec<GroupChange>> {
-        self.call(Request::GroupAdmin { action }).await
-    }
-
-    async fn group_leave(&self) -> Result<()> {
-        self.call(Request::GroupLeave).await
-    }
-
-    async fn group_set_direct(&self, on: bool) -> Result<()> {
-        self.call(Request::GroupSetDirect { on }).await
-    }
-
-    async fn group_offer(&self, code: &str, names: Vec<String>) -> Result<usize> {
-        self.call(Request::GroupOffer {
-            code: code.into(),
-            names,
-        })
-        .await
-    }
-
-    async fn group_send_file(&self, name: &str, data: Vec<u8>) -> Result<FileInfo> {
-        self.call(Request::GroupSendFile {
-            name: name.into(),
-            data,
-        })
-        .await
-    }
-
-    async fn group_files(&self) -> Result<Vec<FileInfo>> {
-        self.call(Request::GroupFiles).await
     }
 }

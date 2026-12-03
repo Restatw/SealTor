@@ -20,7 +20,6 @@ os-keystore = ["sealtor-app/os-keystore"]
 [dependencies]
 sealtor-core.workspace = true
 sealtor-api.workspace = true
-sealtor-proto.workspace = true
 sealtor-app.workspace = true
 sealtor-transport.workspace = true
 sealtor-platform.workspace = true

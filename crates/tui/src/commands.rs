@@ -3,15 +3,12 @@
 //! database run as background tasks and report back as [`Out`] values, so the
 //! screen never freezes.
 
-use crate::app::{Entry, GROUP_CHAT, Status, Who};
+use crate::app::{Entry, Status, Who};
 use crate::ui::pad;
 use anyhow::{Context, Result, bail};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use sealtor_api::{
-    Accounts, Api, FileData, FileInfo, FileStatus, GroupAction, GroupState, GroupTransport, MessageInfo, MessageKind,
-    MessageState, PersonaInfo, RelayChoice,
-};
+use sealtor_api::{Api, FileData, FileInfo, FileStatus, MessageInfo, MessageKind, MessageState};
 use sealtor_app::{clean, human_size};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -151,8 +148,8 @@ pub const COMMANDS: &[Command] = &[
         name: "/block",
         usage: ["/block <名字>", "/block <name>"],
         help: [
-            "封鎖聯絡人或群組成員：在這台裝置上丟棄他的訊息（/unblock 解除）",
-            "block a contact or group member: drop their messages on this device (/unblock undoes it)",
+            "封鎖聯絡人：在這台裝置上丟棄他的訊息（/unblock 解除）",
+            "block a contact: drop their messages on this device (/unblock undoes it)",
         ],
         arg: Arg::Contact,
     },
@@ -262,24 +259,6 @@ pub const COMMANDS: &[Command] = &[
         arg: Arg::Other,
     },
     Command {
-        name: "/group",
-        usage: ["/group [new|join|invite|leave …]", "/group [new|join|invite|leave …]"],
-        help: [
-            "群組：每個群組一個虛擬身分。/group help 看所有子指令",
-            "groups: one persona per group. /group help lists the subcommands",
-        ],
-        arg: Arg::Other,
-    },
-    Command {
-        name: "/persona",
-        usage: ["/persona [new|use|delete] <名稱>", "/persona [new|use|delete] <label>"],
-        help: [
-            "虛擬身分：和主帳號完全分開的帳號（use main 回到主帳號）",
-            "personas: accounts kept apart from your main one (use main to go back)",
-        ],
-        arg: Arg::Other,
-    },
-    Command {
         name: "/lang",
         usage: ["/lang <en|zh>", "/lang <en|zh>"],
         help: [
@@ -332,12 +311,6 @@ pub enum Out {
     Chat(String),
     /// Put this text on the clipboard (OSC 52).
     Copy(String),
-    /// The personas changed.
-    Personas(Vec<PersonaInfo>),
-    /// Show this persona (`None`: the main account).
-    Switch(Option<PersonaInfo>),
-    /// The shown persona's group changed: load it again.
-    GroupChanged,
 }
 
 pub fn dim(s: impl Into<String>) -> Line<'static> {
@@ -449,642 +422,12 @@ fn squash(s: &str) -> String {
     s.split_whitespace().collect()
 }
 
-/// `/persona …`. `current` is the persona shown (its id), if any.
-pub async fn persona(accounts: &dyn Accounts, current: Option<&str>, rest: &str) -> Result<Vec<Out>> {
-    let mut lines = Vec::new();
-    let mut out = Vec::new();
-    let (sub, arg) = rest.split_once(' ').map(|(s, a)| (s, a.trim())).unwrap_or((rest, ""));
-    let find = |all: &[PersonaInfo], name: &str| {
-        all.iter()
-            .find(|p| p.label == name || p.id == name)
-            .cloned()
-            .with_context(|| tr!("沒有叫「{name}」的虛擬身分", "no persona called \"{name}\""))
-    };
-    match sub {
-        "" | "list" => {
-            let all = accounts.personas().await?;
-            lines.push(Line::from(vec![
-                Span::raw(if current.is_none() { "▶ " } else { "  " }),
-                Span::raw(trs!("main（主帳號）", "main (your account)")),
-            ]));
-            for p in &all {
-                let here = current == Some(p.id.as_str());
-                lines.push(Line::from(vec![
-                    Span::raw(if here { "▶ " } else { "  " }),
-                    Span::styled(clean(&p.label), Style::new().fg(Color::Magenta)),
-                ]));
-            }
-            if all.is_empty() {
-                lines.push(dim(trs!(
-                    "（還沒有虛擬身分：/persona new <名稱> 建立一個。別人不會知道它和你的主帳號有關）",
-                    "(no personas yet: /persona new <label> makes one. Nobody can tell it is yours)"
-                )));
-            }
-            out.push(Out::Personas(all));
-        }
-        "new" if !arg.is_empty() => {
-            let p = accounts.create_persona(arg, None).await?;
-            let label = clean(&p.label);
-            lines.push(ok(tr!(
-                "已建立虛擬身分「{label}」：新的金鑰、信箱和 Tor 線路。用 /persona use {label} 切換過去",
-                "created persona \"{label}\": new keys, mailboxes and Tor circuits. Switch with /persona use {label}"
-            )));
-            out.push(Out::Personas(accounts.personas().await?));
-        }
-        "use" if arg == "main" => out.push(Out::Switch(None)),
-        "use" if !arg.is_empty() => {
-            let all = accounts.personas().await?;
-            out.push(Out::Switch(Some(find(&all, arg)?)));
-            out.push(Out::Personas(all));
-        }
-        "delete" if !arg.is_empty() => {
-            let (name, confirm) = match arg.rsplit_once(' ') {
-                Some((n, "yes")) => (n.trim(), true),
-                _ => (arg, false),
-            };
-            let all = accounts.personas().await?;
-            let p = find(&all, name)?;
-            let label = clean(&p.label);
-            if !confirm {
-                bail!(tr!(
-                    "刪除會永久清除「{label}」的金鑰、聯絡人和訊息，無法復原。確定的話輸入：/persona delete {label} yes",
-                    "deleting erases the keys, contacts and messages of \"{label}\" for good. If you are sure: /persona delete {label} yes"
-                ));
-            }
-            if current == Some(p.id.as_str()) {
-                bail!(trs!(
-                    "這是目前使用中的虛擬身分：先用 /persona use main 切換出去，再刪除",
-                    "this persona is in use: switch away first (/persona use main), then delete it"
-                ));
-            }
-            accounts.delete_persona(&p.id).await?;
-            lines.push(ok(tr!("已刪除虛擬身分「{label}」", "deleted persona \"{label}\"")));
-            out.push(Out::Personas(accounts.personas().await?));
-        }
-        _ => bail!(trs!(
-            "用法：/persona、/persona new <名稱>、/persona use <名稱|main>、/persona delete <名稱>",
-            "usage: /persona, /persona new <label>, /persona use <label|main>, /persona delete <label>"
-        )),
-    }
-    out.insert(0, Out::Lines(lines));
-    Ok(out)
-}
-
-const GROUP_HELP: [[&str; 2]; 16] = [
-    ["/group", "/group"],
-    ["/group new <我的名字> <群組名稱>", "/group new <my name> <group name>"],
-    ["/group join <邀請碼> <我的名字>", "/group join <code> <my name>"],
-    [
-        "/group fork <我的名字> <新群組名稱>",
-        "/group fork <my name> <new group name>",
-    ],
-    ["/group invite [人數] [manual]", "/group invite [uses] [manual]"],
-    ["/group mute <名字> [分鐘]", "/group mute <name> [minutes]"],
-    ["/group unmute <名字>", "/group unmute <name>"],
-    ["/group remove <名字>", "/group remove <name>"],
-    ["/group admin <名字>", "/group admin <name>"],
-    ["/group demote <名字>", "/group demote <name>"],
-    ["/group approve <名字>", "/group approve <name>"],
-    ["/group reject <名字>", "/group reject <name>"],
-    ["/group rename <新名稱>", "/group rename <new name>"],
-    ["/group direct on|off", "/group direct on|off"],
-    ["/group takeover", "/group takeover"],
-    ["/group leave", "/group leave"],
-];
-
-const GROUP_HELP_TEXT: [[&str; 2]; 16] = [
-    ["成員、管理員與禁言狀態", "members, admins and mutes"],
-    [
-        "建立群組：新的虛擬身分，你是管理員",
-        "start a group: a new persona, you are its admin",
-    ],
-    [
-        "用邀請碼加入：新的虛擬身分，等管理員放行",
-        "join with a code: a new persona, wait for an admin",
-    ],
-    [
-        "用同一批成員另開新群組（--only a,b 只邀部分人），邀請碼私下寄給他們",
-        "a new group with the same members (--only a,b for some), the invite sent to them privately",
-    ],
-    [
-        "管理員：邀請碼（預設 1 人；manual 要逐一核准）",
-        "admins: an invite (1 person by default; manual: approve each)",
-    ],
-    [
-        "管理員：禁言（最多 24 小時，可續）",
-        "admins: mute (up to 24 hours, renewable)",
-    ],
-    ["管理員：解除禁言", "admins: unmute"],
-    [
-        "管理員：移出群組（可以再邀請回來）",
-        "admins: remove (they can be invited again)",
-    ],
-    ["管理員：升為管理員", "admins: make an admin"],
-    ["管理員：撤除管理員身分", "admins: take the admin role away"],
-    ["管理員：核准加入申請", "admins: let a request in"],
-    ["管理員：拒絕加入申請", "admins: turn a request down"],
-    ["管理員：群組改名", "admins: rename the group"],
-    [
-        "混合群組：自己的直連開關（開啟時成員看得到你何時在線）",
-        "mixed groups: your own direct connections (on: members see when you are online)",
-    ],
-    [
-        "群組 30 天沒有任何變動時，最資深的非管理員可以接手成為管理員",
-        "after 30 days without any change, the most senior non-admin may become an admin",
-    ],
-    [
-        "離開群組（之後可以 /persona delete 刪掉這個虛擬身分）",
-        "leave (then /persona delete removes the persona)",
-    ],
-];
-
-/// A free persona label based on `name` (`name`, `name 2`, …).
-async fn persona_for(accounts: &dyn Accounts, name: &str, relays: Option<Vec<RelayChoice>>) -> Result<PersonaInfo> {
-    let base: String = name.chars().take(sealtor_core::MAX_LABEL_CHARS - 3).collect();
-    let mut label = base.trim().to_owned();
-    for n in 2..100 {
-        match accounts.create_persona(&label, relays.clone()).await {
-            Err(e) if e.message.contains("already a persona") => label = format!("{} {n}", base.trim()),
-            r => return Ok(r?),
-        }
-    }
-    bail!(trs!("找不到可用的名稱", "no free persona name"))
-}
-
-/// `YYYY-MM-DD` (UTC) of a time in milliseconds since the epoch.
-fn utc_date(ms: u64) -> String {
-    // Days to a civil date (Howard Hinnant's algorithm).
-    let z = (ms / 86_400_000) as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
-}
-
-/// Takes `--name value` out of `words`.
-fn take_flag(words: &mut Vec<String>, name: &str) -> Option<String> {
-    let i = words.iter().position(|w| w == name)?;
-    words.remove(i);
-    (i < words.len()).then(|| words.remove(i))
-}
-
-fn transport_name(t: GroupTransport) -> &'static str {
-    match t {
-        GroupTransport::Relay => trs!("只用 relay", "relay only"),
-        GroupTransport::Mixed => trs!(
-            "混合（在線時直連，否則經 relay）",
-            "mixed (direct when online, relays otherwise)"
-        ),
-        GroupTransport::Tor => trs!("只用 Tor 直連（不經 relay）", "Tor only (no relays)"),
-    }
-}
-
-/// Relays for a group persona: `--relay a,b` (`address#code` for a private
-/// one), else `fallback` (if any). Warns when they are the main account's
-/// (docs/GROUPS.md §8.2).
-async fn group_relays(
-    accounts: &dyn Accounts,
-    flag: Option<String>,
-    fallback: Vec<RelayChoice>,
-    lines: &mut Vec<Line<'static>>,
-) -> Result<Option<Vec<RelayChoice>>> {
-    let chosen: Option<Vec<RelayChoice>> = match flag {
-        Some(list) => Some(
-            list.split(',')
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-                .map(|r| match r.split_once('#') {
-                    Some((a, c)) => RelayChoice {
-                        address: a.to_owned(),
-                        code: Some(c.to_owned()),
-                    },
-                    None => RelayChoice {
-                        address: r.to_owned(),
-                        code: None,
-                    },
-                })
-                .collect(),
-        ),
-        None if !fallback.is_empty() => Some(fallback),
-        None => None,
-    };
-    let main = accounts.account(None)?.relays().await.unwrap_or_default();
-    let shared: Vec<String> = match &chosen {
-        Some(c) => c
-            .iter()
-            .filter(|r| main.contains(&r.address))
-            .map(|r| r.address.clone())
-            .collect(),
-        None => main.clone(),
-    };
-    if !shared.is_empty() {
-        let list = shared.join(", ");
-        lines.push(Line::styled(
-            tr!(
-                "注意：這個群組的虛擬身分和你的主帳號用同一台 relay（{list}）。如果它很少人用，認識你主帳號的成員可能從這裡推測是你；可以用 --relay 指定其他台",
-                "note: this group's persona uses the same relay as your main account ({list}). If few people use it, members who know your main account could guess it is you; --relay picks others"
-            ),
-            Style::new().fg(Color::Yellow),
-        ));
-    }
-    Ok(chosen)
-}
-
-/// `/group …`. Runs on the shown account (`api`); `new` and `join` make a
-/// persona first and switch to it.
-pub async fn group(accounts: &dyn Accounts, api: &dyn Api, rest: &str) -> Result<Vec<Out>> {
-    let mut lines = Vec::new();
-    let mut out = Vec::new();
-    let (sub, arg) = rest.split_once(' ').map(|(s, a)| (s, a.trim())).unwrap_or((rest, ""));
-    let name_arg = |usage: &str| -> Result<String> {
-        if arg.is_empty() {
-            bail!(tr!("用法：{usage}", "usage: {usage}"));
-        }
-        Ok(arg.to_owned())
-    };
-    let admin = |action: GroupAction| async move { api.group_admin(action).await };
-    match sub {
-        "help" => {
-            lines.push(title(trs!("群組指令", "Group commands")));
-            for (u, h) in GROUP_HELP.iter().zip(GROUP_HELP_TEXT) {
-                lines.push(Line::from(vec![
-                    Span::styled(format!("  {}", pad(u[lang_index()], 34)), Style::new().fg(Color::Cyan)),
-                    Span::raw(h[lang_index()]),
-                ]));
-            }
-        }
-        "" => {
-            let Some(g) = api.group_info().await? else {
-                bail!(trs!(
-                    "這個帳號沒有群組：/group new 建立，或 /group join 加入（都會建立新的虛擬身分）",
-                    "no group here: /group new starts one, /group join joins one (each makes a new persona)"
-                ));
-            };
-            let name = clean(&g.name);
-            lines.push(title(&match g.state {
-                GroupState::Joining => tr!("等待管理員放行……", "waiting for an admin to let you in…"),
-                GroupState::Left => tr!("群組「{name}」（你已離開）", "group \"{name}\" (you left)"),
-                GroupState::Member => {
-                    let n = g.members.len();
-                    tr!("群組「{name}」，{n} 位成員", "group \"{name}\", {n} members")
-                }
-            }));
-            lines.push(kv(trs!("傳輸方式", "transport"), transport_name(g.transport), 10));
-            if g.transport == GroupTransport::Mixed {
-                lines.push(kv(
-                    trs!("我的直連", "my direct"),
-                    if g.direct {
-                        trs!(
-                            "開啟（成員看得到你何時在線；/group direct off 關閉）",
-                            "on (members see when you are online; /group direct off)"
-                        )
-                    } else {
-                        trs!(
-                            "關閉（別人經 relay 寄給你；/group direct on 開啟）",
-                            "off (others send through your relays; /group direct on)"
-                        )
-                    },
-                    10,
-                ));
-            }
-            for (rank, m) in g.members.iter().enumerate() {
-                let mut tags = Vec::new();
-                if m.admin {
-                    tags.push(trs!("管理員", "admin").to_owned());
-                }
-                if m.me {
-                    tags.push(trs!("你", "you").to_owned());
-                }
-                if let Some(t) = m.muted_until_ms {
-                    let t = &sealtor_app::fmt_time(t)[..5];
-                    tags.push(tr!("禁言到 {t}", "muted until {t}"));
-                }
-                if m.leaving {
-                    tags.push(trs!("已離開", "left").to_owned());
-                }
-                lines.push(Line::from(vec![
-                    Span::styled(format!("  {:>2}. ", rank + 1), Style::new().fg(Color::DarkGray)),
-                    Span::styled(clean(&m.name), Style::new().fg(Color::Cyan)),
-                    Span::raw(format!(" {} ", m.fingerprint)),
-                    Span::styled(tags.join(" · "), Style::new().fg(Color::DarkGray)),
-                ]));
-            }
-            for r in &g.requests {
-                let r = clean(r);
-                lines.push(Line::styled(
-                    tr!(
-                        "  等待核准：{r}（/group approve {r}）",
-                        "  waiting: {r} (/group approve {r})"
-                    ),
-                    Style::new().fg(Color::Yellow),
-                ));
-            }
-            if let Some(t) = g.take_over_at_ms {
-                let t = utc_date(t);
-                lines.push(dim(tr!(
-                    "如果群組到 {t} 都沒有變動（例如管理員全部失聯），你可以用 /group takeover 成為管理員",
-                    "if the group stays unchanged until {t} (say, every admin is gone), /group takeover makes you an admin"
-                )));
-            }
-            lines.push(dim(trs!(
-                "數字是加入順序（越前面越資深）；名字旁的圖案是金鑰指紋，名字看起來一樣但圖案不同就是不同的人",
-                "numbers are the joining order (earlier is more senior); the symbols are key fingerprints: same-looking names with different symbols are different people"
-            )));
-        }
-        "new" | "fork" => {
-            let mut words: Vec<String> = arg.split_whitespace().map(str::to_owned).collect();
-            let relay_flag = take_flag(&mut words, "--relay");
-            // fork: the members of this group (or --only a,b) are invited too.
-            let only: Vec<String> = take_flag(&mut words, "--only")
-                .map(|l| {
-                    l.split(',')
-                        .map(|n| n.trim().to_owned())
-                        .filter(|n| !n.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let invitees = if sub == "fork" {
-                let g = api.group_info().await?.context(trs!(
-                    "/group fork 要在群組的虛擬身分裡使用",
-                    "/group fork works from a group's persona"
-                ))?;
-                let others = g.members.iter().filter(|m| !m.me && !m.leaving).count();
-                Some(if only.is_empty() { others } else { only.len() })
-            } else {
-                None
-            };
-            let transport = match take_flag(&mut words, "--mode").as_deref() {
-                None | Some("relay") => GroupTransport::Relay,
-                Some("mixed") => GroupTransport::Mixed,
-                Some("tor") => GroupTransport::Tor,
-                Some(_) => bail!(trs!(
-                    "--mode 只能是 relay、mixed 或 tor",
-                    "--mode is relay, mixed or tor"
-                )),
-            };
-            let (me, name) = match words.split_first() {
-                Some((me, rest)) if !rest.is_empty() => (me.clone(), rest.join(" ")),
-                _ => bail!(trs!(
-                    "用法：/group new <我的名字> <群組名稱> [--mode relay|mixed|tor] [--relay 位址,…]",
-                    "usage: /group new <my name> <group name> [--mode relay|mixed|tor] [--relay addr,…]"
-                )),
-            };
-            let (me, name) = (me.as_str(), name.as_str());
-            let relays = if transport == GroupTransport::Tor {
-                Some(Vec::new())
-            } else {
-                group_relays(accounts, relay_flag, Vec::new(), &mut lines).await?
-            };
-            let p = persona_for(accounts, name, relays).await?;
-            let a = accounts.account(Some(&p.id))?;
-            if let Err(e) = a.create_group(name, me, transport).await {
-                let _ = accounts.delete_persona(&p.id).await;
-                return Err(e.into());
-            }
-            let name = clean(name);
-            lines.push(ok(tr!(
-                "已建立群組「{name}」，用的是新的虛擬身分。/group invite 產生邀請碼",
-                "started the group \"{name}\" with a new persona. /group invite makes an invite"
-            )));
-            if let Some(n) = invitees.filter(|n| *n > 0) {
-                let code = a.group_invite(n.min(50) as u8, false).await?;
-                let sent = api.group_offer(&code, only.clone()).await?;
-                lines.push(ok(tr!(
-                    "已把新群組的邀請碼私下寄給舊群組的 {sent} 位成員（不經過管理員）",
-                    "sent the new group's invite privately to {sent} member(s) of the old group (no admin involved)"
-                )));
-            }
-            let mode = transport_name(transport);
-            lines.push(dim(tr!(
-                "傳輸方式：{mode}（建立後不能修改）。其他選項：--mode relay|mixed|tor",
-                "transport: {mode} (fixed once created). Options: --mode relay|mixed|tor"
-            )));
-            out.push(Out::Switch(Some(p)));
-            out.push(Out::Personas(accounts.personas().await?));
-        }
-        "join" => {
-            let mut words: Vec<String> = arg.split_whitespace().map(str::to_owned).collect();
-            let relay_flag = take_flag(&mut words, "--relay");
-            let confirmed = words.last().is_some_and(|w| w == "yes");
-            if confirmed {
-                words.pop();
-            }
-            let (code, me) = match words.split_first() {
-                Some((code, rest)) if !rest.is_empty() => (squash(code), rest.join(" ")),
-                _ => bail!(trs!(
-                    "用法：/group join <邀請碼> <我的名字> [--relay 位址,…]",
-                    "usage: /group join <code> <my name> [--relay addr,…]"
-                )),
-            };
-            let me = me.as_str();
-            let invite = sealtor_core::group::GroupInvite::decode(&code, now_ms())
-                .map_err(|e| anyhow::anyhow!(tr!("邀請碼無效：{e}", "invalid invite: {e}")))?;
-            if invite.transport.direct() && !confirmed {
-                let mode = transport_name(invite.transport);
-                bail!(tr!(
-                    "這個群組的傳輸方式是「{mode}」：成員會直接連到你，看得到你的裝置何時在線。確定要加入的話，在指令最後加上 yes",
-                    "this group's transport is \"{mode}\": members connect to you directly and can see when your device is online. To join anyway, add yes at the end"
-                ));
-            }
-            let relays = if invite.transport == GroupTransport::Tor {
-                Some(Vec::new())
-            } else {
-                let hints = invite
-                    .relays
-                    .iter()
-                    .map(|h| RelayChoice {
-                        address: h.address.clone(),
-                        code: h.code.as_ref().map(sealtor_proto::access_code_text),
-                    })
-                    .collect();
-                group_relays(accounts, relay_flag, hints, &mut lines).await?
-            };
-            let p = persona_for(accounts, &invite.name, relays).await?;
-            let a = accounts.account(Some(&p.id))?;
-            if let Err(e) = a.join_group(&code, me).await {
-                let _ = accounts.delete_persona(&p.id).await;
-                return Err(e.into());
-            }
-            let name = clean(&invite.name);
-            lines.push(ok(tr!(
-                "已用新的虛擬身分申請加入「{name}」，等管理員放行（對方不在線時會久一點）",
-                "asked to join \"{name}\" with a new persona; waiting for an admin (longer if they are offline)"
-            )));
-            out.push(Out::Switch(Some(p)));
-            out.push(Out::Personas(accounts.personas().await?));
-        }
-        "invite" => {
-            let mut uses = 1u8;
-            let mut manual = false;
-            for w in arg.split_whitespace() {
-                match w {
-                    "manual" => manual = true,
-                    n => {
-                        uses = n.parse().ok().filter(|n| (1..=50).contains(n)).context(trs!(
-                            "用法：/group invite [1–50] [manual]",
-                            "usage: /group invite [1–50] [manual]"
-                        ))?
-                    }
-                }
-            }
-            let code = api.group_invite(uses, manual).await?;
-            lines.push(ok(tr!(
-                "邀請碼（{uses} 人可用，7 天內有效）：",
-                "invite ({uses} people, valid 7 days):"
-            )));
-            lines.push(self::code(code.clone()));
-            lines.push(dim(copied()));
-            out.push(Out::Copy(code));
-        }
-        "mute" => {
-            let a = name_arg("/group mute <name> [minutes]")?;
-            let (name, minutes) = match a.rsplit_once(' ') {
-                Some((n, m)) if m.parse::<u64>().is_ok() => (n.trim().to_owned(), m.parse().unwrap_or(60)),
-                _ => (a, 60),
-            };
-            admin(GroupAction::Mute { name, minutes }).await?;
-            out.push(Out::GroupChanged);
-        }
-        "unmute" => {
-            admin(GroupAction::Unmute {
-                name: name_arg("/group unmute <name>")?,
-            })
-            .await?;
-            out.push(Out::GroupChanged);
-        }
-        "remove" => {
-            admin(GroupAction::Remove {
-                name: name_arg("/group remove <name>")?,
-            })
-            .await?;
-            out.push(Out::GroupChanged);
-        }
-        "admin" => {
-            admin(GroupAction::Promote {
-                name: name_arg("/group admin <name>")?,
-            })
-            .await?;
-            out.push(Out::GroupChanged);
-        }
-        "demote" => {
-            admin(GroupAction::Demote {
-                name: name_arg("/group demote <name>")?,
-            })
-            .await?;
-            out.push(Out::GroupChanged);
-        }
-        "takeover" => {
-            admin(GroupAction::TakeOver).await?;
-            lines.push(ok(trs!(
-                "你現在是管理員了（排在原有管理員之後，動不了他們）",
-                "you are an admin now (after the admins already there: you cannot act on them)"
-            )));
-            out.push(Out::GroupChanged);
-        }
-        "approve" => {
-            admin(GroupAction::Approve {
-                name: name_arg("/group approve <name>")?,
-            })
-            .await?;
-            out.push(Out::GroupChanged);
-        }
-        "reject" => {
-            admin(GroupAction::Reject {
-                name: name_arg("/group reject <name>")?,
-            })
-            .await?;
-            out.push(Out::GroupChanged);
-        }
-        "rename" => {
-            admin(GroupAction::Rename {
-                name: name_arg("/group rename <name>")?,
-            })
-            .await?;
-            out.push(Out::GroupChanged);
-        }
-        "direct" => {
-            let on = match arg {
-                "on" => true,
-                "off" => false,
-                _ => bail!(trs!("用法：/group direct on|off", "usage: /group direct on|off")),
-            };
-            api.group_set_direct(on).await?;
-            lines.push(ok(if on {
-                trs!(
-                    "已開啟直連：在線時成員可以直接連到你（約一分鐘後生效），也看得到你何時在線",
-                    "direct connections on: members reach you directly while you are online (in about a minute), and see when you are"
-                )
-            } else {
-                trs!(
-                    "已關閉直連：成員改經過你的 relay 寄給你",
-                    "direct connections off: members send to you through your relays"
-                )
-            }));
-            out.push(Out::GroupChanged);
-        }
-        "leave" => {
-            api.group_leave().await?;
-            lines.push(ok(trs!(
-                "已離開群組。訊息送出後，可以用 /persona delete 刪掉這個虛擬身分",
-                "you left the group. Once that has gone out, /persona delete removes this persona"
-            )));
-            out.push(Out::GroupChanged);
-        }
-        _ => bail!(trs!("不認得的子指令：/group help", "unknown subcommand: /group help")),
-    }
-    if out.iter().any(|o| matches!(o, Out::GroupChanged)) && lines.is_empty() {
-        lines.push(ok(trs!(
-            "已更新名冊，正在通知成員",
-            "roster updated; telling the members"
-        )));
-    }
-    out.insert(0, Out::Lines(lines));
-    Ok(out)
-}
-
-/// Sends `text` to the group and returns the entry to show.
-pub async fn group_send(api: &dyn Api, text: &str) -> Result<Out> {
-    if text.is_empty() {
-        bail!(trs!("訊息是空的", "the message is empty"));
-    }
-    let id = api.group_send(text).await?;
-    Ok(Out::Entries(vec![Entry::Msg {
-        time: now_ms(),
-        who: Who::Me,
-        peer: GROUP_CHAT.to_owned(),
-        body: text.to_owned(),
-        status: Some(Status::Pending),
-        id: Some(id),
-    }]))
-}
-
 /// Runs one command that needs the api. `line` is the full input.
 pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Result<Vec<Out>> {
     let (cmd, rest) = line.split_once(' ').map(|(c, r)| (c, r.trim())).unwrap_or((&line, ""));
     let mut out = Vec::new();
     let mut lines = Vec::new();
     match cmd {
-        "/chat" if rest == GROUP_CHAT => {
-            let msgs = api.group_history(30).await?;
-            out.push(Out::Chat(GROUP_CHAT.to_owned()));
-            let entries = msgs
-                .into_iter()
-                .map(|m| Entry::Msg {
-                    time: m.sent_at_ms,
-                    who: if m.outgoing { Who::Me } else { Who::Them },
-                    peer: m.from.as_deref().map(clean).unwrap_or_else(|| GROUP_CHAT.to_owned()),
-                    status: status_of(&m),
-                    body: clean(&m.body),
-                    id: Some(m.message_id),
-                })
-                .collect();
-            out.push(Out::Entries(entries));
-        }
         "/chat" => {
             let name = rest
                 .split_whitespace()
@@ -1174,11 +517,7 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let f = if to == GROUP_CHAT {
-                api.group_send_file(&name, data).await?
-            } else {
-                api.send_file(&to, &name, data).await?
-            };
+            let f = api.send_file(&to, &name, data).await?;
             out.push(Out::Entries(vec![Entry::Msg {
                 time: now_ms(),
                 who: Who::Me,
@@ -1195,11 +534,7 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                 .map(str::to_owned)
                 .or(chat)
                 .context(trs!("用法：/files <名字>", "usage: /files <name>"))?;
-            let files = if name == GROUP_CHAT {
-                api.group_files().await?
-            } else {
-                api.files(&name).await?
-            };
+            let files = api.files(&name).await?;
             if files.is_empty() {
                 lines.push(dim(tr!("（和 {name} 之間還沒有檔案）", "(no files with {name} yet)")));
             }
@@ -1236,11 +571,7 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
                 "用法：/save <編號> [目的地]（編號見 /files）",
                 "usage: /save <n> [dest] (numbers from /files)"
             ))?;
-            let files = if peer == GROUP_CHAT {
-                api.group_files().await?
-            } else {
-                api.files(&peer).await?
-            };
+            let files = api.files(&peer).await?;
             let f = files
                 .get(n - 1)
                 .with_context(|| tr!("沒有第 {n} 個檔案（/files 查看）", "there is no file {n} (see /files)"))?;
@@ -1413,8 +744,8 @@ pub async fn run(api: Arc<dyn Api>, chat: Option<String>, line: String) -> Resul
             let name = clean(&api.set_blocked(name, on).await?);
             lines.push(ok(if on {
                 tr!(
-                    "已封鎖 {name}：他的訊息和檔案在這台裝置上一律丟棄（他看不出被封鎖）。群組的名冊照常處理",
-                    "blocked {name}: their messages and files are dropped on this device (they cannot tell). Group rosters still count"
+                    "已封鎖 {name}：他的訊息和檔案在這台裝置上一律丟棄（他看不出被封鎖）",
+                    "blocked {name}: their messages and files are dropped on this device (they cannot tell)"
                 )
             } else {
                 tr!("已解除封鎖 {name}", "unblocked {name}")
@@ -1793,14 +1124,4 @@ pub fn help() -> Vec<Line<'static>> {
         ]));
     }
     lines
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn utc_dates() {
-        assert_eq!(super::utc_date(0), "1970-01-01");
-        assert_eq!(super::utc_date(951_782_400_000), "2000-02-29");
-        assert_eq!(super::utc_date(1_798_761_599_000), "2026-12-31");
-    }
 }

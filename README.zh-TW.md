@@ -65,6 +65,7 @@ sealtor-tui --relay <relay.onion:7100>   # 第一次執行會詢問裝置名稱�
 3. 雙方：`/verify bob`（或 `alice`），當面或電話比對安全碼；一致就 `/verify bob ok`。
 4. `/chat bob` 之後直接打字。按 `/` 開啟指令選單。
 5. 檔案：`/file <路徑>`（或直接把檔案拖進視窗）傳給目前的對話對象；`/files` 列出對話中的檔案，`/save <編號> [目的地]` 儲存（預設存到 `~/Downloads`，不會覆蓋同名檔）。
+6. `/block bob` 會在這台裝置上丟棄 bob 的訊息和檔案（他看不出來）；`/unblock bob` 解除。
 
 訊息狀態：`◌ 傳送中`、`✓` 已送達、`✉ 存在 relay`（對方離線）、`✗ 被拒收`。
 底線文字（邀請碼、連結碼、安全碼、id）點一下就會複製；滑鼠滾輪可捲動畫面，要選取文字時多數終端機需按住 Shift。
@@ -136,42 +137,6 @@ WantedBy=default.target
 
 目前只有 `lan` 路徑，打洞和 relay 轉送還在規劃中。詳見 [docs/zh-TW/FAST_PATH.md](docs/zh-TW/FAST_PATH.md)。
 
-### 虛擬身分
-
-虛擬身分是同一台裝置上的另一個帳號，和主帳號完全分開：有自己的金鑰、聯絡人、訊息和 relay 信箱，所以透過它聊天的人無法把它和你連起來。
-它是群組聊天的基礎（[docs/zh-TW/GROUPS.md](docs/zh-TW/GROUPS.md)），現在就能用在一對一聊天。
-
-```sh
-/persona new club        # 建立虛擬身分，在你的 relay 上開好信箱
-/persona use club        # 切換：之後的邀請碼、聯絡人和對話都屬於這個虛擬身分
-/persona use main        # 回到主帳號
-/persona delete club     # 永久刪除（會要求確認）
-```
-
-虛擬身分只用 relay 信箱，永遠不用快速通道。它有自己的 Tor 線路、依自己的隨機排程收信（每 10–15 秒，不會和你的其他帳號同時），而且只讓對方看到「分鐘」，讓 relay 比較難從時間把幾個虛擬身分連在一起。
-daemon 和 TUI 會讓所有虛擬身分保持在線；目前沒在看的帳號收到訊息時，會在標題列顯示數量。
-在一台裝置建立的虛擬身分會自動出現在你的其他裝置上（那些裝置要開著 daemon 或 TUI），在任何一台刪除，所有裝置都會一起刪除。
-
-### 群組
-
-每個群組都有自己的虛擬身分，所以成員永遠不會知道你的真實帳號，relay 看到的也只是一對一訊息（[docs/zh-TW/GROUPS.md](docs/zh-TW/GROUPS.md)）。上限 50 人，可以傳文字和檔案。
-
-```sh
-/group new ann 讀書會             # 以「ann」的名義建立群組（新的虛擬身分；你是管理員）
-                                  #   --mode relay|mixed|tor（預設 relay）、--relay <位址>,…（虛擬身分用的 relay）
-/group invite 5                   # 可供 5 人使用的邀請碼（加上 manual 則要逐一核准）
-/group join <邀請碼> bob          # 以「bob」的名義加入（新的虛擬身分；等管理員放行）
-/group                            # 成員、管理員、禁言狀態；名字旁的圖案是金鑰指紋
-/group mute bob 60 · /group remove bob · /group approve dee · /group leave    # 見 /group help
-/group admin bob · /group demote bob   # 管理員只能處置比自己晚加入的成員
-/group takeover                   # 管理員全部失聯：群組 30 天沒有變動後，最資深的成員可以接手
-/group fork ann 新讀書會          # 另開新群組，邀請碼私下寄給這個群組的成員
-/block bob                        # 在這台裝置上丟棄 bob 的訊息（他看不出來）
-```
-
-群組和好友一樣是一個對話：不論目前在哪個帳號，`/chat #club`（虛擬身分的名稱）就能打開，在裡面打字會以那個虛擬身分傳給所有成員。輸入框會以洋紅色標示你用哪個名字發言；在群組對話裡 `/file`、`/files`、`/save` 處理的是群組的檔案。群組的未讀訊息會在頂端顯示成 `#club(n)`。每份副本各自送出，所以 relay 看到的和一對一訊息一樣。
-群組的傳輸方式在建立時選定：**relay**（成員看不到你何時在線）、**mixed**（雙方都在線時直連，否則經過 relay；`/group direct off` 可以關掉自己的 onion）或 **tor**（完全不用 relay，但只有同時在線的成員能通訊）。加入有直連的群組時會要求確認。
-
 ### 架設 relay
 
 ```sh
@@ -211,7 +176,7 @@ sudo sealtor-relay code        # 顯示通行碼（第一次會自動產生）�
 sudo sealtor-relay reload
 ```
 
-通行碼是 128 位元的隨機數，猜不到；猜錯會直接斷線，`status` 會統計被拒次數。所有人共用同一組通行碼，這是刻意的設計：如果每人一組，營運者就能看出哪些信箱（主帳號與虛擬身分）屬於同一個人。使用者用 `/relay add <位址> <通行碼>` 加入；營運者 `--rotate` 換碼後，已開好的信箱照常運作，需要開新信箱的人（例如 relay 重啟後）會被要求輸入新碼（`/relay code <位址> <通行碼>`）。群組邀請碼會帶上它建議的私人 relay 的通行碼。
+通行碼是 128 位元的隨機數，猜不到；猜錯會直接斷線，`status` 會統計被拒次數。所有人共用同一組通行碼，這是刻意的設計：如果每人一組，營運者就能看出哪些信箱屬於同一個人。使用者用 `/relay add <位址> <通行碼>` 加入；營運者 `--rotate` 換碼後，已開好的信箱照常運作，需要開新信箱的人（例如 relay 重啟後）會被要求輸入新碼（`/relay code <位址> <通行碼>`）。
 
 ## 運作方式
 
@@ -322,7 +287,6 @@ docker compose -f docker-compose.yml -f docker-compose.tor.yml up -d --build rel
 | `sealtor-tui.log` | TUI 記錄檔 |
 | `sealtor.lock` | 有行程開著帳號時會被鎖住 |
 | `sealtor.sock` | `sealtor daemon` 的本機 socket（Unix），執行期間存在 |
-| `personas/<id>/` | 每個虛擬身分一個資料目錄（有自己的 `sealtor.db`；金鑰存在主資料庫裡） |
 
 ## 進度與規劃
 
@@ -336,7 +300,7 @@ M1–M7 全部完成：CLI 傳訊、Argon2id 與更換密碼、relay 信箱、Ar
 - Android 與 iOS App（UniFFI 綁定、平台金鑰庫、背景收信）；
 - Arti 的 onion client authorization 穩定後啟用；
 - 更多平台的可重現建置；
-- 群組聊天：每個群組使用專屬、用完即丟的虛擬身分，relay 只看到一對一流量（設計：[docs/zh-TW/GROUPS.md](docs/zh-TW/GROUPS.md)）。
+- 群組聊天（0.3.0 曾有一版以「每個群組一個虛擬身分」為基礎的實作，之後已移除；可參考 `docs/GROUPS.md` 的歷史紀錄）。
 
 ## 貢獻與安全
 

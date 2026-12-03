@@ -127,20 +127,7 @@ Content =
   FileChunk { file_id, index: u32, data }   bytes [index × 48 KiB, …) of a file of the sender's account
   FastOffer(FastOffer)                      ┐ fast path negotiation (FAST_PATH.md); contacts only,
   FastAnswer(FastAnswer)                    ┘ never between own devices
-  PersonaAdd { persona_id, account, label } ┐
-  PersonaLinkCode { persona_id, code }      │ personas (GROUPS.md §3); only between devices
-  PersonaRemoved { persona_id }             │ of a main account, never in a persona
-  PersonaHello                              ┘
-  GroupRoster(Roster)                       ┐
-  GroupRosterRequest { group_id, from_version }
-  GroupJoin { group_id, name }              │
-  GroupWelcome { roster, cards: [Card] }    │ groups (§8); only between personas
-  GroupCards { group_id, cards: [Card] }    │
-  GroupHello { group_id }                   │
-  GroupText { group_id, roster: RosterRef, text }
-  GroupLeave(Leave)                         │
-  GroupFile { group_id, roster, file }      │
-  GroupOffer { group_id, name, code }       ┘
+  (variants 14–29 were the persona and group messages of 0.3.x; they were removed and no longer decode, so they are refused)
 FastOffer   { session: [u8;16], cert: SHA-256 of the QUIC certificate, candidates: [FastCandidate] (≤ 16), expires_ms }
 FastAnswer  { session, cert: Option<…> (None = declined), candidates: [FastCandidate] }
 FastCandidate { path: lan|upnp|direct|relayed, addr: "ip:port" (≤ 64 bytes; `lan` must be a private or loopback IPv4) }
@@ -232,7 +219,6 @@ Content restrictions:
 - `FileChunk`: non-empty, ≤ 48 KiB, `index` < 342; once the description is known, `index` < `chunks` and the length is exactly that chunk's;
 - `DeviceList`: its account_pub must equal the sender account key and its signature must be valid;
 - `Link` is handled by §4.2 and always refused here;
-- `PersonaAdd`, `PersonaLinkCode`, `PersonaRemoved`, `PersonaHello` only from our own devices and only when this account is not a persona; `PersonaAdd.label` 1–32 characters without control characters or surrounding spaces; `PersonaLinkCode.code` at most 8 KiB.
 
 ### 4.4 Applying (in the same transaction)
 1. Unknown account: create the contact (name taken from the device name, keeping only alphanumerics and `-_`, at most 32 characters, with a suffix on collisions).
@@ -242,17 +228,12 @@ Content restrictions:
    - `DeviceList`: `apply_device_list`; if a new list of our own account no longer contains this device, emit a "this device was removed" event;
    - `Contact`: merge — the first 16 bytes of the account key must equal `account`; devices must pass the bundle signature check, belong to that account and be on its list; newly learned devices receive our introduction;
    - `ContactRemoved`: delete that contact and rotate our own routes (§5);
-   - `PersonaAdd`: unless the persona is known, record it (a new random database key, the account it will be linked into, the sending device; the label gets ` 2`, ` 3`, … if taken). Whoever opens the personas then creates its database, opens it and sends the sending device a `PersonaLinkCode` from it, valid 7 days and never shown;
-   - `PersonaLinkCode`: only for a persona created on this device and not deleted; the code is kept in memory for whoever opens the personas, which enters it into the persona with the ordinary link flow (§4.2);
-   - `PersonaRemoved`: mark the persona deleted; it is erased once closed (at the latest on the next start);
-   - `PersonaHello`: send the sending device a `PersonaAdd` for every persona created on this device;
    - `File` / `SentFile`: store the description (chunks stored earlier beyond `chunks` are dropped); `FileChunk`: store the chunk.
-   - From an account blocked on this device (`blocked` table): `Text`, `File`, `FileChunk` and `GroupText` are acknowledged but neither stored (beyond a bodiless record for de-duplication) nor shown; everything else is handled as usual.
+   - From an account blocked on this device (`blocked` table): `Text`, `File` and `FileChunk` are acknowledged but neither stored (beyond a bodiless record for de-duplication) nor shown; everything else is handled as usual.
 4. Store the Olm session (and the updated Olm account) and the message (`SentText` and `SentFile` are stored as messages "sent by me" in that conversation; a `FileChunk` is stored without its data, only to recognize redeliveries).
    If this completed a file, check its hash and report it complete or corrupt.
 5. If the sender device was previously unknown: send back our routes (this also confirms the session).
 6. If the device set of a contact (not our own account) changed: sync that contact to our other devices.
-7. A device that has just been linked (§4.2) into a main account sends `PersonaHello` to the account's other devices.
 
 ---
 
@@ -265,8 +246,6 @@ Content restrictions:
 - Circuits: fetching, acking and closing one of our mailboxes uses a Tor circuit of its own (isolation key `fetch`, relay, mailbox_id); deposits use one circuit per target mailbox (`deposit`, relay, mailbox_id); direct connections one per address. Connections with different keys never share a circuit.
 - A device we could not reach directly is sent to through its relay mailboxes (if it has any) for the next 5 minutes, without trying directly first.
 - Messages to one device leave in order (by HLC): none is sent while an earlier one for the same device waits for its retry, and when a relay refuses a deposit, the ones after it are not deposited in that round. A device about to be linked thus always gets the `Link` (§4.2) before anything else of the account, which it would otherwise refuse as coming from a stranger.
-- Personas (GROUPS.md §3) deposit over one circuit per relay (`persona-deposit`, persona account id, relay) instead of one per target mailbox; fetching is as above. They use no fast path, have an onion address only in groups with direct connections (§8), and fetch every 10–15 s at random, on a schedule of their own (first fetch after a random 0–10 s). Their messages are sent at once.
-- In a persona's `Payload`, `sent_at_ms` is rounded down to the minute and `hlc` is `(that minute << 16) | (counter & 0xffff)`.
 
 ## 6. Relay limits (defaults)
 
@@ -310,86 +289,5 @@ Client onion listener: 32 concurrent connections; per connection burst 200, 20 e
 - All writes are wrapped in SAVEPOINT transactions; a message and its Olm state commit or roll back together.
 - Files (sent and received) are kept in the database, so they are encrypted at rest like messages; a saved copy is an ordinary file outside SealTor's control.
   Removing a contact deletes the files of that conversation.
-- Personas: each is a data directory `personas/<hex id>/` with its own database, opened with a random 32-byte raw key. The main database keeps `(persona_id, label, db_key)` in the table `personas`; a persona's database is marked `persona = 1` and refuses to manage personas itself. Deleting a persona removes its row and its directory (only while it is closed).
-- Groups (§8), in the persona's database: `groups` (state: joining, member, left), `group_rosters` (every version), `group_invites` and `group_invite_uses`, `group_requests` (manual joins), `group_leaves` (until the roster drops the member).
+- Databases from 0.3.x may still hold the persona and group tables (`personas`, `groups`, `group_*`) and the column `local_account.persona`. They are kept, so that a persona's data stays readable with an older release, but nothing reads them any more.
 
----
-
-## 8. Groups (personas only; model and rules in GROUPS.md)
-
-A group lives in a persona; the persona's contacts are the other members.
-Signed statements use the persona's account key, so only the device that
-created or joined with the persona signs (invites, admin changes, leaving).
-
-```
-Roster      { body: RosterBody, signer: account key, signature }
-RosterBody  { group_id, version, at (minutes), name, members: [Member] (1–50, joining order), policy, departures: [Leave] }
-Member      { account key, name (1–32 chars), role: Admin|Member, since, muted_until }
-Policy      { file_max_mib, transport: relay|mixed|tor }   fixed in version 1
-Leave       { group_id, account, at, signature }        signed "sealtor-group-leave-v1" ‖ group_id ‖ account ‖ BE64(at)
-signed      "sealtor-roster-v2" ‖ group_id ‖ BE64(version) ‖ postcard(body)
-GroupInvite { group_id, name, invite: Invite, max_uses (1–50), expires_at_ms (≤ 7 days), manual, signature }
-            code "sealtor-group2:" + base64url(postcard), signed "sealtor-group-invite-v2" ‖ postcard(fields) by the invite's account
-Card        { list: DeviceList, devices: [DeviceInfo] }
-```
-
-**Version 1** has the creator alone, as admin, signed by it. **The first
-roster of a newcomer** (in `GroupWelcome`) must be well formed, signed by one
-of its admins and list the newcomer. **Every later version** n+1 is accepted
-only if (GROUPS.md §5.1–5.2): `at` is not earlier than n's and at most 60
-minutes ahead of the local clock; the policy is unchanged; members kept are in
-their old order and before any newcomer; nobody's name or `since` changed; and
-the signer is a member of version n that may make every difference:
-
-- **an admin:** adds newcomers (plain members, joined at `at` or later, nothing
-  set); renames the group; and, only for members (admins too) ranked after it,
-  changes the role, sets or lifts a mute (at most 24 hours ahead) or drops them;
-- **a successor:** the k-th member of version n that is not an admin (k = 0,
-  1, …), once `at` ≥ n's `at` + (k + 1) × 30 days; it only makes itself an
-  admin.
-
-Anybody else is dropped only with its valid `Leave` in `departures`. A version
-with a gap is not applied: the receiver asks the sender with
-`GroupRosterRequest`. Two different versions with the same number: the lower
-SHA-256 wins. A receiver no longer in the roster sets its group to left.
-
-Receiver rules (refused otherwise, before any write):
-
-| Content | Accepted when |
-|---|---|
-| `GroupRoster` | for our group (also from our own devices; a device without the group takes it as its first roster if it lists us) |
-| `GroupRosterRequest` | from a member; answered with up to 20 later versions |
-| `GroupJoin { name }` | we are an admin and a member, the sender redeemed one of our group invites, the name is valid. Automatic invites: we add the sender to the roster (name made unique), send the members its `Card` (`GroupCards`) and the sender the roster and the members' cards (`GroupWelcome`, 8 cards per message). Manual: kept until an admin approves |
-| `GroupWelcome` | while joining, from the account we joined through; once a member, from an admin |
-| `GroupCards`, `GroupHello` | from a member |
-| `GroupText { roster: RosterRef, text }` | we are a member; the sender is a member, not leaving, not muted; text ≤ 16 KiB. A newer or different `RosterRef` makes us ask the sender for its roster |
-| `GroupFile { roster, file }` | as `GroupText`, and `file.size` ≤ the policy's `file_max_mib`; its chunks are ordinary `FileChunk`s of the sender's account, and the file belongs to the group's conversation |
-| `GroupOffer { name, code }` | from a member, while we are one; `code` (≤ 8 KiB) is a valid group invite. Shown to the user, who may join that group with a new persona |
-| `GroupLeave(Leave)` | the signature is valid and the leave is the sender's own. An admin that can sign drops the member at once |
-
-**New authorization case** (§4.3): a persona accepts an unknown account that
-redeems one of its group invites (each token counts accounts up to
-`max_uses`), or that is a member of its group's roster. Such
-a contact is named as in the roster. Members open sessions both ways: the
-newcomer says `GroupHello` to every card in the `Welcome`, and every member to
-the newcomer's card, so whichever arrives after the receiver has the roster
-opens it.
-
-**Transport** (`Policy.transport`, GROUPS.md §8.1): `relay` (default),
-`mixed` or `tor`, set in version 1 and never changed. A persona runs
-an onion service for its group when the transport is `tor`, or `mixed` and the
-member has not switched it off; otherwise it has none, and its routes carry no
-address. Invites carry the transport and, as suggestions, the inviting
-persona's relays; an invite of a `relay` group never carries an onion address.
-A persona of a `tor` group has no mailboxes.
-
-**Sending:** a group message is one message row whose conversation key is the
-group id, with an outbox entry for every device of every member that receives
-messages and for our own other devices (`SentText { peer: group_id }`). Each
-copy is encrypted and sealed on its own.
-
-**Housekeeping:** after a roster is applied, contacts of the persona that are
-not in it (and not waiting for approval) are removed, once nothing waits in the
-outbox for them (a removed member must still get the roster that removes it).
-A failure while applying a group message is rolled back and reported; it never
-blocks the mailbox.

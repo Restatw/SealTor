@@ -73,9 +73,6 @@ pub struct MessageInfo {
     pub sent_at_ms: u64,
     pub state: MessageState,
     pub kind: MessageKind,
-    /// In a group: the sender's name (`None` for our own messages).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<String>,
 }
 
 impl From<StoredMessage> for MessageInfo {
@@ -90,7 +87,6 @@ impl From<StoredMessage> for MessageInfo {
             sent_at_ms: m.sent_at_ms,
             state: m.state,
             kind: m.kind,
-            from: None,
         }
     }
 }
@@ -123,23 +119,6 @@ pub enum AppEvent {
     Started,
     /// Networking could not start.
     NetFailed(String),
-}
-
-/// A relay to use, with the access code of a private one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayChoice {
-    pub address: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
-}
-
-/// An event and the account it belongs to: a persona's id, or `None` for
-/// the main account (and the network as a whole).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tagged {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub persona: Option<String>,
-    pub event: AppEvent,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
